@@ -3,6 +3,22 @@
 All notable changes to AivoCode (`aivocode` / `aivo`) are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] — 2026-12-11
+
+SHA-256 verified auto-updates, cost & turn budget guardrails, live OTLP/HTTP trace export, and TUI Ergonomics v2.
+
+### Added
+- **SHA-256 Verified Auto-Update & Async TUI Badge:** `aivo update` now downloads the release tarball into a private temp directory, verifies SHA-256 (`timingSafeEqual`) and byte size before running `npm install -g --force` on the verified local archive (without `shell: true` on Windows, eliminating `DEP0190`), supports `--dry-run` and `--allow-unverified`, and checks for newer releases asynchronously after TUI startup with a persistent header pill (`↑ vX.Y.Z`) and `/update`.
+- **Cost & Turn Budget Guardrails:** Added `src/budget.ts`, `--max-cost-usd` (`AIVO_MAX_COST_USD`), `--max-turns` (`AIVO_MAX_TURNS`), `budgets` config (strictly bounded against workspace loosening), `/budget` slash command, sidebar budget gauge, interactive budget-exceeded modal in TUI (`Continue`, `Stop`, `Remove cap`), and exit code `2` + `budget_warning`/`budget_exceeded` events in `--events-json` headless runs.
+- **Live OTLP/HTTP Trace Exporter:** Added zero-dependency `OtlpHttpExporter` in `src/telemetry.ts` supporting `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `OTEL_EXPORTER_OTLP_HEADERS`, automatic `/v1/traces` normalization, batched POST with retry on 429/5xx, secret redaction, Workspace Trust gating (`telemetry.otlpHeaders` global/env-only), and graceful `tracer.flush()` on exit.
+- **TUI Ergonomics v2:**
+  - **Follow-Up Prompt Queue (`src/ui/tui/prompt-queue.ts`):** Submit follow-up instructions with `Enter` while the agent is busy (`Queued (N)` header badge, auto-drain after turn completion, `Esc` restores the next queued prompt to the composer so typed text is never lost, plus `/queue [list|clear]`).
+  - **Live Transcript Search (`src/ui/tui/search.ts`):** `Ctrl+F` / `/find` inline search strip with ANSI-safe match highlighting, centered scroll jump, and `Enter`/`Shift+Enter` navigation (available both idle and busy).
+  - **Quick Copy Shortcuts:** Added `Alt+C` to copy the last code block immediately (idle & busy) and `/copy diff` to copy the current git diff to clipboard.
+  - **Interactive Worktree Conflict Resolution Modal:** When `mergeWorktree()` encounters conflicts, TUI now presents `[Ask Agent to Resolve]`, `[Inspect Diff]` (scrollable unified diff preview), `[Keep Worktree (Manual)]`, and `[Discard Worktree]`.
+  - **Live Multi-Agent Progress Panel:** Enriched `SubagentRunRecord` with live elapsed timers, active tool names, tool call counts, cumulative cost, and `[CONFLICT]` badges in both the right sidebar and the live-refreshing `Alt+U` modal.
+- **Tests:** Added `test/budget-and-otlp.test.ts` and `test/tui-ergonomics-v13.test.ts`, and expanded `test/update.test.ts` (45 test files / 326 tests).
+
 ## [1.2.0] — 2026-12-11
 
 Security hardening, runtime stability, protocol/TUI correctness, and modularization release.

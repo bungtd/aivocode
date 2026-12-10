@@ -69,13 +69,17 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   // Account & diagnostics
   { cmd: "/status", description: "Live balance, faucet tokens, plan quota & cache stats" },
   { cmd: "/usage", description: "Session token usage and cost breakdown" },
+  { cmd: "/budget", description: "Inspect or set session cost/turn guardrails (/budget [usd|turns <n>|off])" },
   { cmd: "/key", description: "Inspect the current API key and plan limits" },
   { cmd: "/login", description: "Configure AivoKey API key & gateway URL" },
   { cmd: "/audit", description: "Anti-AI-Slop quality audit on modified files" },
   { cmd: "/memory", description: "View or search self-learning persistent memories" },
   { cmd: "/telemetry", description: "Span counts, duration by kind, and metric series for this session" },
+  { cmd: "/update", description: "Check for newer AivoCode releases and show verified upgrade command" },
   { cmd: "/screenshot", description: "Capture a desktop screenshot and attach it to Vision" },
-  { cmd: "/copy", description: "Copy the last assistant response (or '/copy code' for the last code block)" },
+  { cmd: "/find", description: "Search the TUI transcript live (Ctrl+F, or /find <query>)" },
+  { cmd: "/queue", description: "Inspect or clear follow-up prompts queued while busy (/queue [list|clear])" },
+  { cmd: "/copy", description: "Copy last response, last code block ('/copy code'), or git diff ('/copy diff')" },
 
   // Help & exit
   { cmd: "/help", description: "Show all commands and keyboard shortcuts" },

@@ -13,7 +13,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { arch, homedir, platform } from "node:os";
 import { randomBytes } from "node:crypto";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 import { redactSecretsInText } from "./env-utils.js";
@@ -181,6 +181,210 @@ export class Span {
   }
 }
 
+/**
+ * Normalizes an OTLP/HTTP traces endpoint URL.
+ * Per OpenTelemetry spec, if the URL has an empty or root path (`/`), appends `/v1/traces`.
+ */
+export function normalizeOtlpTracesUrl(raw: string | undefined | null): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname) return null;
+    if (!parsed.pathname || parsed.pathname === "/") {
+      parsed.pathname = "/v1/traces";
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses `OTEL_EXPORTER_OTLP_HEADERS` (`key1=val1,key2=val2`) into a safe header map.
+ */
+export function parseOtlpHeaders(raw: string | undefined | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || !raw.trim()) return out;
+  for (const part of raw.split(",")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const rawVal = part.slice(eq + 1).trim();
+    if (!key || !rawVal) continue;
+    if (!/^[a-zA-Z0-9!#$%&'*+.^_`|~-]+$/.test(key)) continue;
+    let val = rawVal;
+    try {
+      val = decodeURIComponent(rawVal);
+    } catch {
+      val = rawVal;
+    }
+    if (/[\r\n\x00]/.test(val)) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
+/** Builds an OTLP JSON payload (`resourceSpans`) for a batch of completed spans. */
+export function buildOtlpPayload(
+  spans: readonly SpanRecord[],
+  serviceName = "aivocode",
+): Record<string, unknown> {
+  return {
+    resourceSpans: [
+      {
+        resource: {
+          attributes: [
+            { key: "service.name", value: { stringValue: serviceName } },
+            { key: "service.version", value: { stringValue: AIVO_CLIENT_VERSION } },
+            { key: "os.type", value: { stringValue: platform() } },
+            { key: "host.arch", value: { stringValue: arch() } },
+          ],
+        },
+        scopeSpans: [
+          {
+            scope: { name: "aivo.agent", version: AIVO_CLIENT_VERSION },
+            spans: spans.map((span) => ({
+              traceId: span.traceId,
+              spanId: span.spanId,
+              parentSpanId: span.parentSpanId ?? undefined,
+              name: span.name,
+              kind: toOtlpSpanKind(span.kind),
+              startTimeUnixNano: msToUnixNanoString(span.startTime),
+              endTimeUnixNano: msToUnixNanoString(span.endTime ?? span.startTime),
+              status:
+                span.status === "error"
+                  ? { code: 2 }
+                  : span.status === "cancelled"
+                    ? { code: 2, message: "cancelled" }
+                    : { code: 1 },
+              attributes: [
+                { key: "aivo.span_kind", value: { stringValue: span.kind } },
+                ...toOtlpAttributes(span.attributes),
+              ],
+              events: span.events.map((event) => ({
+                name: event.name,
+                timeUnixNano: msToUnixNanoString(event.at),
+                ...(event.attributes ? { attributes: toOtlpAttributes(event.attributes) } : {}),
+              })),
+            })),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export interface OtlpExporterOptions {
+  endpoint: string;
+  headers?: Record<string, string>;
+  serviceName?: string;
+  batchSize?: number;
+  timeoutMs?: number;
+  fetchFn?: typeof fetch;
+}
+
+/**
+ * Best-effort, zero-dependency OTLP/HTTP JSON span exporter.
+ * Batches completed spans and flushes on threshold or explicit `flush()`.
+ * Never throws so telemetry outages can never disrupt the user's coding turn.
+ */
+export class OtlpHttpExporter {
+  readonly endpoint: string;
+  private readonly headers: Record<string, string>;
+  private readonly serviceName: string;
+  private readonly batchSize: number;
+  private readonly timeoutMs: number;
+  private readonly fetchFn: typeof fetch;
+  private readonly buffer: SpanRecord[] = [];
+  private inFlight: Promise<void> = Promise.resolve();
+  private _exportedCount = 0;
+  private _droppedCount = 0;
+
+  constructor(options: OtlpExporterOptions) {
+    const normalized = normalizeOtlpTracesUrl(options.endpoint);
+    if (!normalized) {
+      throw new Error(`Invalid OTLP endpoint URL: ${options.endpoint}`);
+    }
+    this.endpoint = normalized;
+    this.headers = { ...(options.headers ?? {}) };
+    this.serviceName = options.serviceName?.trim() || "aivocode";
+    this.batchSize = Math.max(1, options.batchSize ?? 32);
+    this.timeoutMs = Math.max(500, options.timeoutMs ?? 3_000);
+    this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  get exportedCount(): number {
+    return this._exportedCount;
+  }
+
+  get droppedCount(): number {
+    return this._droppedCount;
+  }
+
+  enqueue(span: SpanRecord): void {
+    this.buffer.push(span);
+    if (this.buffer.length >= this.batchSize) {
+      void this.flush();
+    }
+  }
+
+  private async sendBatch(batch: SpanRecord[]): Promise<void> {
+    if (batch.length === 0) return;
+    const body = JSON.stringify(buildOtlpPayload(batch, this.serviceName));
+    const headers: Record<string, string> = {
+      ...this.headers,
+      "content-type": "application/json",
+      "user-agent": `aivocode/${AIVO_CLIENT_VERSION}`,
+    };
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs) as {
+        unref?: () => void;
+      };
+      timer.unref?.();
+      try {
+        const res = await this.fetchFn(this.endpoint, {
+          method: "POST",
+          headers,
+          body,
+          signal: controller.signal,
+        });
+        clearTimeout(timer as unknown as ReturnType<typeof setTimeout>);
+        if (res.ok) {
+          this._exportedCount += batch.length;
+          return;
+        }
+        const retryable = res.status === 429 || res.status >= 500;
+        if (!retryable || attempt === 1) {
+          this._droppedCount += batch.length;
+          return;
+        }
+      } catch {
+        clearTimeout(timer as unknown as ReturnType<typeof setTimeout>);
+        if (attempt === 1) {
+          this._droppedCount += batch.length;
+          return;
+        }
+      }
+    }
+  }
+
+  async flush(): Promise<void> {
+    if (this.buffer.length === 0) {
+      await this.inFlight;
+      return;
+    }
+    const batch = this.buffer.splice(0, this.buffer.length);
+    const next = this.inFlight.then(() => this.sendBatch(batch));
+    this.inFlight = next.catch(() => {});
+    await next;
+  }
+}
+
 export interface TelemetryOptions {
   /** When false, starting a span is a no-op that still supports the Span API. */
   enabled?: boolean;
@@ -188,6 +392,8 @@ export interface TelemetryOptions {
   maxSpans?: number;
   /** Append each finished span as one JSON line to this file. */
   jsonlPath?: string;
+  /** Optional live OTLP/HTTP exporter configuration. Auto-enables tracing when valid. */
+  otlp?: OtlpExporterOptions;
   /** Override clock for deterministic tests. */
   now?: () => number;
 }
@@ -199,14 +405,38 @@ export class Tracer {
   private readonly spans: SpanRecord[] = [];
   private readonly maxSpans: number;
   private readonly jsonlPath: string | undefined;
+  private readonly otlpExporter: OtlpHttpExporter | null;
   private jsonlReady = false;
 
   constructor(options: TelemetryOptions = {}) {
-    this.enabled = options.enabled ?? false;
+    let exporter: OtlpHttpExporter | null = null;
+    if (options.otlp?.endpoint && normalizeOtlpTracesUrl(options.otlp.endpoint)) {
+      exporter = new OtlpHttpExporter(options.otlp);
+    }
+    this.otlpExporter = exporter;
+    this.enabled = options.enabled ?? exporter !== null;
     this.now = options.now ?? (() => Date.now());
     this.traceId = this.enabled ? newId(16) : "00000000000000000000000000000000";
     this.maxSpans = Math.max(1, options.maxSpans ?? 5_000);
     this.jsonlPath = options.jsonlPath;
+  }
+
+  get otlpEndpoint(): string | null {
+    return this.otlpExporter?.endpoint ?? null;
+  }
+
+  otlpStats(): { exported: number; dropped: number } | null {
+    if (!this.otlpExporter) return null;
+    return {
+      exported: this.otlpExporter.exportedCount,
+      dropped: this.otlpExporter.droppedCount,
+    };
+  }
+
+  async flush(): Promise<void> {
+    if (this.otlpExporter) {
+      await this.otlpExporter.flush();
+    }
   }
 
   newTraceId(): string {
@@ -253,6 +483,7 @@ export class Tracer {
         // Tracing must never break the agent.
       }
     }
+    this.otlpExporter?.enqueue(span);
   }
 
   listSpans(): SpanRecord[] {
@@ -291,44 +522,7 @@ export class Tracer {
 
   /** OTLP-compatible JSON (`resourceSpans`) for generic collectors. */
   toOtlpJson(serviceName = "aivocode"): string {
-    return JSON.stringify({
-      resourceSpans: [
-        {
-          resource: {
-            attributes: [{ key: "service.name", value: { stringValue: serviceName } }],
-          },
-          scopeSpans: [
-            {
-              scope: { name: "aivo.agent", version: AIVO_CLIENT_VERSION },
-              spans: this.spans.map((span) => ({
-                traceId: span.traceId,
-                spanId: span.spanId,
-                parentSpanId: span.parentSpanId ?? undefined,
-                name: span.name,
-                kind: toOtlpSpanKind(span.kind),
-                startTimeUnixNano: msToUnixNanoString(span.startTime),
-                endTimeUnixNano: msToUnixNanoString(span.endTime ?? span.startTime),
-                status:
-                  span.status === "error"
-                    ? { code: 2 }
-                    : span.status === "cancelled"
-                      ? { code: 2, message: "cancelled" }
-                      : { code: 1 },
-                attributes: [
-                  { key: "aivo.span_kind", value: { stringValue: span.kind } },
-                  ...toOtlpAttributes(span.attributes),
-                ],
-                events: span.events.map((event) => ({
-                  name: event.name,
-                  timeUnixNano: msToUnixNanoString(event.at),
-                  ...(event.attributes ? { attributes: toOtlpAttributes(event.attributes) } : {}),
-                })),
-              })),
-            },
-          ],
-        },
-      ],
-    });
+    return JSON.stringify(buildOtlpPayload(this.spans, serviceName));
   }
 }
 

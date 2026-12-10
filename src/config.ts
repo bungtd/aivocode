@@ -8,6 +8,19 @@ import { parsePermissionsConfig, type PermissionsConfig, type PermissionRuleConf
 import { parseHooksConfig, type HooksConfig } from "./hooks.js";
 import { defaultMcpAuthPath } from "./mcp-oauth.js";
 import { SANDBOX_MODES, type NetworkAccess, type SandboxMode } from "./sandbox.js";
+import { mergeBudgetConfigs, parseBudgetConfig, type BudgetConfig } from "./budget.js";
+import { normalizeOtlpTracesUrl, parseOtlpHeaders } from "./telemetry.js";
+
+export type { BudgetConfig } from "./budget.js";
+
+export interface TelemetryConfig {
+  /** OTLP/HTTP traces collector endpoint (e.g. `https://otel.example.com/v1/traces`). */
+  otlpEndpoint?: string;
+  /** Custom HTTP headers for OTLP export. Strictly global/env-only (never loaded from `.aivokey.json`). */
+  otlpHeaders?: Record<string, string>;
+  /** Service name attached to exported OTLP resource attributes (defaults to `aivocode`). */
+  serviceName?: string;
+}
 
 export const DEFAULT_GATEWAY_ORIGIN = "https://api.aivokey.dev";
 export const DEFAULT_MODEL = "deepseek-v4.1-flash";
@@ -107,6 +120,10 @@ export interface UserConfigFile {
   hooks?: HooksConfig;
   sandbox?: SandboxMode;
   permissions?: PermissionsConfig;
+  /** Optional session cost and turn budget guardrails. */
+  budgets?: BudgetConfig;
+  /** Optional live OTLP telemetry export configuration. */
+  telemetry?: TelemetryConfig;
   /** Workspace directories explicitly trusted by the user to run repo hooks/MCP/LSP/plugins/baseUrl. */
   trustedWorkspaces?: string[];
 }
@@ -137,6 +154,10 @@ export interface AivoConfig {
   mcpAuthPath?: string;
   sandbox?: SandboxMode;
   permissions?: PermissionsConfig;
+  /** Optional session cost and turn budget guardrails. */
+  budgets?: BudgetConfig;
+  /** Optional live OTLP telemetry export configuration. */
+  telemetry?: TelemetryConfig;
   /** True when the active workspace has been explicitly trusted by the user or CLI flag. */
   workspaceTrusted?: boolean;
   /** Security-sensitive workspace settings skipped because the workspace is not yet trusted. */
@@ -424,6 +445,29 @@ export function loadUserConfig(path: string = defaultGlobalConfigPath()): UserCo
     }
     const permissions = parsePermissionsConfig(raw.permissions);
     if (permissions) cfg.permissions = permissions;
+    const budgets = parseBudgetConfig(raw.budgets);
+    if (budgets) cfg.budgets = budgets;
+    if (typeof raw.telemetry === "object" && raw.telemetry !== null && !Array.isArray(raw.telemetry)) {
+      const tRaw = raw.telemetry as Record<string, unknown>;
+      const tCfg: TelemetryConfig = {};
+      if (typeof tRaw.otlpEndpoint === "string") {
+        const normalized = normalizeOtlpTracesUrl(tRaw.otlpEndpoint);
+        if (normalized) tCfg.otlpEndpoint = normalized;
+      }
+      if (typeof tRaw.serviceName === "string" && tRaw.serviceName.trim()) {
+        tCfg.serviceName = tRaw.serviceName.trim().slice(0, 128);
+      }
+      if (typeof tRaw.otlpHeaders === "object" && tRaw.otlpHeaders !== null && !Array.isArray(tRaw.otlpHeaders)) {
+        const headers: Record<string, string> = {};
+        for (const [k, v] of Object.entries(tRaw.otlpHeaders as Record<string, unknown>)) {
+          if (typeof v === "string" && /^[a-zA-Z0-9!#$%&'*+.^_`|~-]+$/.test(k) && !/[\r\n\x00]/.test(v)) {
+            headers[k] = v;
+          }
+        }
+        if (Object.keys(headers).length > 0) tCfg.otlpHeaders = headers;
+      }
+      if (Object.keys(tCfg).length > 0) cfg.telemetry = tCfg;
+    }
     if (Array.isArray(raw.trustedWorkspaces)) {
       const normalized = [
         ...new Set(
@@ -445,6 +489,7 @@ const GLOBAL_ONLY_CONFIG_KEYS = new Set<keyof UserConfigFile>([
   "apiKey",
   "setupCompleted",
   "trustedWorkspaces",
+  "telemetry",
 ]);
 
 export function normalizeTrustedWorkspacePath(dir: string): string {
@@ -715,6 +760,9 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
     if (workspaceCfg.mode) untrustedWorkspaceItems.push(`mode (${workspaceCfg.mode})`);
     if (workspaceCfg.sandbox) untrustedWorkspaceItems.push(`sandbox (${workspaceCfg.sandbox})`);
     if (workspaceCfg.permissions) untrustedWorkspaceItems.push("permissions");
+    if (workspaceCfg.telemetry?.otlpEndpoint) {
+      untrustedWorkspaceItems.push(`telemetry.otlpEndpoint (${workspaceCfg.telemetry.otlpEndpoint})`);
+    }
   }
 
   // Credentials never come from a repository `.aivokey.json`.
@@ -871,6 +919,57 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
     cli.permissions,
   );
 
+  // Merge budget guardrails: env/CLI override; workspace can never loosen global caps.
+  const envBudget: BudgetConfig = {};
+  if (env.AIVO_MAX_COST_USD) {
+    const parsedUsd = Number(env.AIVO_MAX_COST_USD);
+    if (Number.isFinite(parsedUsd) && parsedUsd > 0) envBudget.maxSessionCostUsd = parsedUsd;
+  }
+  if (env.AIVO_MAX_TURNS) {
+    const parsedTurns = Number.parseInt(env.AIVO_MAX_TURNS, 10);
+    if (Number.isInteger(parsedTurns) && parsedTurns >= 1 && parsedTurns <= 200) {
+      envBudget.maxTurns = parsedTurns;
+    }
+  }
+  const effectiveCliBudget: BudgetConfig | undefined =
+    cli.budgets || Object.keys(envBudget).length > 0
+      ? { ...envBudget, ...(cli.budgets ?? {}) }
+      : undefined;
+  const budgets = mergeBudgetConfigs(
+    globalCfg.budgets,
+    workspaceCfg.budgets,
+    effectiveCliBudget,
+    { workspaceTrusted },
+  );
+
+  // Telemetry OTLP: endpoint in untrusted workspace is ignored; headers are strictly global/env-only.
+  const envOtlpEndpoint = normalizeOtlpTracesUrl(env.OTEL_EXPORTER_OTLP_ENDPOINT);
+  const resolvedOtlpEndpoint =
+    normalizeOtlpTracesUrl(cli.telemetry?.otlpEndpoint) ??
+    envOtlpEndpoint ??
+    (workspaceTrusted ? normalizeOtlpTracesUrl(workspaceCfg.telemetry?.otlpEndpoint) : null) ??
+    normalizeOtlpTracesUrl(globalCfg.telemetry?.otlpEndpoint) ??
+    undefined;
+  const envOtlpHeaders = parseOtlpHeaders(env.OTEL_EXPORTER_OTLP_HEADERS);
+  const resolvedOtlpHeaders: Record<string, string> = {
+    ...(globalCfg.telemetry?.otlpHeaders ?? {}),
+    ...envOtlpHeaders,
+    ...(cli.telemetry?.otlpHeaders ?? {}),
+  };
+  const resolvedServiceName =
+    cli.telemetry?.serviceName ??
+    env.OTEL_SERVICE_NAME?.trim() ??
+    (workspaceTrusted ? workspaceCfg.telemetry?.serviceName : undefined) ??
+    globalCfg.telemetry?.serviceName;
+  const telemetry: TelemetryConfig | undefined =
+    resolvedOtlpEndpoint || Object.keys(resolvedOtlpHeaders).length > 0 || resolvedServiceName
+      ? {
+          ...(resolvedOtlpEndpoint ? { otlpEndpoint: resolvedOtlpEndpoint } : {}),
+          ...(Object.keys(resolvedOtlpHeaders).length > 0 ? { otlpHeaders: resolvedOtlpHeaders } : {}),
+          ...(resolvedServiceName ? { serviceName: resolvedServiceName } : {}),
+        }
+      : undefined;
+
   return {
     apiKey: rawApiKey.trim(),
     baseUrl: normalizeGatewayOrigin(rawBaseUrl),
@@ -895,6 +994,8 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
     mcpAuthPath: defaultMcpAuthPath(),
     sandbox: SANDBOX_MODES.has(rawSandbox) ? rawSandbox : "workspace",
     permissions,
+    ...(budgets ? { budgets } : {}),
+    ...(telemetry ? { telemetry } : {}),
     workspaceTrusted,
     ...(untrustedWorkspaceItems.length > 0 ? { untrustedWorkspaceItems } : {}),
     cwd,

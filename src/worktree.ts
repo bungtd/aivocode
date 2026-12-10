@@ -38,6 +38,12 @@ export interface WorktreeMergeResult {
   added: string[];
   /** Human-readable summary for the agent/subagent log. */
   summary: string;
+  /** Preserved worktree directory path when conflicts occurred. */
+  worktreePath?: string;
+  /** Preserved branch name when conflicts occurred. */
+  branch?: string;
+  /** Bounded unified diff preview (up to 200 lines / 16 KB) for conflict inspection. */
+  diffPreview?: string;
 }
 
 export interface WorktreeOptions {
@@ -228,11 +234,22 @@ export function mergeWorktree(info: WorktreeInfo): WorktreeMergeResult {
     input: diff,
   });
   if (!apply.ok) {
+    const previewLines = diff.split(/\r?\n/);
+    const cappedLines = previewLines.slice(0, 200).join("\n");
+    const diffPreview =
+      cappedLines.length > 16_384
+        ? cappedLines.slice(0, 16_384) + "\n… (diff truncated)"
+        : previewLines.length > 200
+          ? cappedLines + `\n… (+${previewLines.length - 200} more lines)`
+          : cappedLines;
     return {
       merged: [],
       conflicts: changes,
       added: [],
       summary: `Could not merge ${changes.length} file(s) automatically (preserved worktree at ${info.path} on branch ${info.branch}): ${apply.stderr || "patch rejected"}`,
+      worktreePath: info.path,
+      branch: info.branch,
+      diffPreview,
     };
   }
 

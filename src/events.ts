@@ -35,6 +35,21 @@ export type AgentStreamEvent =
   | { type: "todo"; todos: Array<{ id: string; content: string; status: string }> }
   | { type: "notice"; message: string; level: "info" | "warning" | "error" }
   | {
+      type: "budget_warning";
+      reason: "cost" | "turns";
+      pct: number;
+      message: string;
+    }
+  | {
+      type: "budget_exceeded";
+      reason: "cost" | "turns";
+      spentMicro: string;
+      limitMicro: string | null;
+      steps: number;
+      maxTurns: number | null;
+      message: string;
+    }
+  | {
       type: "result";
       text: string;
       steps: number;

@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   checkForUpdate,
   compareVersions,
+  downloadAndVerifyTarball,
   formatUpdateNotice,
   manualUpdateInstructions,
   parseUpdateManifest,
@@ -15,12 +17,30 @@ import {
 } from "../src/update.js";
 import { parseCliArgs, runCli } from "../src/cli.js";
 
+const FAKE_TARBALL = Buffer.from("fake-gzip-tarball-payload-for-aivocode-v1.3.0");
+const FAKE_TARBALL_SHA256 = createHash("sha256").update(FAKE_TARBALL).digest("hex");
+
 const MANIFEST = {
   version: "1.2.0",
   downloadUrl: "https://aivokey.dev/cli/download/aivocode-1.2.0.tgz",
   changelogUrl: "https://github.com/bungtd/aivocode/releases/tag/v1.2.0",
   publishedAt: "2026-01-01T00:00:00.000Z",
+  sha256: FAKE_TARBALL_SHA256,
+  sizeBytes: FAKE_TARBALL.byteLength,
 };
+
+function mockUpdateFetch(manifestBody: unknown = MANIFEST, tarballBytes: Buffer = FAKE_TARBALL): typeof fetch {
+  return (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith(".tgz")) {
+      return new Response(new Uint8Array(tarballBytes), {
+        status: 200,
+        headers: { "content-type": "application/gzip" },
+      });
+    }
+    return jsonResponse(manifestBody);
+  }) as unknown as typeof fetch;
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -265,15 +285,20 @@ describe("runUpdate", () => {
     });
   });
 
-  it("installs the counted tarball with npm and refreshes the cache", async () => {
+  it("downloads, verifies SHA-256, installs local tarball with npm, and cleans up temp dir", async () => {
     await withTempDir(async (dir) => {
       const cachePath = join(dir, "update-check.json");
-      const spawn = vi.fn(() => ({ status: 0 }));
+      let installedLocalPath = "";
+      const spawn = vi.fn((_cmd: string, args: string[]) => {
+        installedLocalPath = args[args.length - 1] ?? "";
+        expect(existsSync(installedLocalPath)).toBe(true);
+        return { status: 0 };
+      });
       const lines: string[] = [];
       const result = await runUpdate({
         currentVersion: "1.0.2",
         platform: "linux",
-        fetchFn: (async () => jsonResponse(MANIFEST)) as unknown as typeof fetch,
+        fetchFn: mockUpdateFetch(),
         cachePath,
         writeOut: (line) => lines.push(line),
         spawn: spawn as never,
@@ -282,11 +307,16 @@ describe("runUpdate", () => {
 
       expect(result.code).toBe(0);
       expect(result.outcome.updated).toBe(true);
+      expect(result.outcome.verified).toBe(true);
+      expect(result.outcome.sha256).toBe(FAKE_TARBALL_SHA256);
       expect(spawn).toHaveBeenCalledWith(
         "npm",
-        ["install", "-g", "--force", MANIFEST.downloadUrl],
+        ["install", "-g", "--force", installedLocalPath],
         { stdio: "inherit", shell: false },
       );
+      expect(installedLocalPath).toMatch(/aivocode-1\.2\.0\.tgz$/);
+      // Temp tarball must be removed after install completes.
+      expect(existsSync(installedLocalPath)).toBe(false);
       expect(readUpdateCache(cachePath)).toEqual({
         checkedAt: 9_000,
         latest: "1.2.0",
@@ -296,23 +326,110 @@ describe("runUpdate", () => {
     });
   });
 
-  it("uses the Windows command shim", async () => {
+  it("never passes shell:true on Windows (no DEP0190)", async () => {
     await withTempDir(async (dir) => {
       const spawn = vi.fn(() => ({ status: 0 }));
-      await runUpdate({
+      const result = await runUpdate({
         currentVersion: "1.0.2",
         platform: "win32",
-        fetchFn: (async () => jsonResponse(MANIFEST)) as unknown as typeof fetch,
+        fetchFn: mockUpdateFetch(),
         cachePath: join(dir, "update-check.json"),
         writeOut: () => {},
         spawn: spawn as never,
       });
-      expect(spawn).toHaveBeenCalledWith(
-        "npm.cmd",
-        ["install", "-g", "--force", MANIFEST.downloadUrl],
-        { stdio: "inherit", shell: true },
-      );
+      expect(result.code).toBe(0);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const call = spawn.mock.calls[0] as unknown as [string, string[], { shell: boolean }];
+      expect(call[2].shell).toBe(false);
+      expect(call[1].some((a) => a.endsWith("aivocode-1.2.0.tgz"))).toBe(true);
     });
+  });
+
+  it("aborts installation on SHA-256 mismatch without calling npm", async () => {
+    await withTempDir(async (dir) => {
+      const spawn = vi.fn(() => ({ status: 0 }));
+      const lines: string[] = [];
+      const result = await runUpdate({
+        currentVersion: "1.0.2",
+        platform: "linux",
+        fetchFn: mockUpdateFetch(MANIFEST, Buffer.from("tampered-bytes")),
+        cachePath: join(dir, "update-check.json"),
+        writeOut: (line) => lines.push(line),
+        spawn: spawn as never,
+      });
+      expect(result.code).toBe(1);
+      expect(result.outcome.updated).toBe(false);
+      expect(result.outcome.verified).toBe(false);
+      expect(result.outcome.error).toMatch(/size mismatch|checksum mismatch/i);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it("fails closed when manifest omits sha256 unless --allow-unverified is passed", async () => {
+    await withTempDir(async (dir) => {
+      const unsignedManifest = { ...MANIFEST, sha256: undefined, sizeBytes: undefined };
+      const spawn = vi.fn(() => ({ status: 0 }));
+      const blocked = await runUpdate({
+        currentVersion: "1.0.2",
+        platform: "linux",
+        fetchFn: mockUpdateFetch(unsignedManifest),
+        cachePath: join(dir, "update-check.json"),
+        writeOut: () => {},
+        spawn: spawn as never,
+      });
+      expect(blocked.code).toBe(1);
+      expect(blocked.outcome.error).toContain("--allow-unverified");
+      expect(spawn).not.toHaveBeenCalled();
+
+      const allowed = await runUpdate({
+        currentVersion: "1.0.2",
+        platform: "linux",
+        allowUnverified: true,
+        fetchFn: mockUpdateFetch(unsignedManifest),
+        cachePath: join(dir, "update-check.json"),
+        writeOut: () => {},
+        spawn: spawn as never,
+      });
+      expect(allowed.code).toBe(0);
+      expect(allowed.outcome.updated).toBe(true);
+      expect(allowed.outcome.verified).toBe(false);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("supports --dry-run without downloading or running npm", async () => {
+    await withTempDir(async (dir) => {
+      const fetchFn = vi.fn(mockUpdateFetch()) as unknown as typeof fetch;
+      const spawn = vi.fn();
+      const lines: string[] = [];
+      const result = await runUpdate({
+        currentVersion: "1.0.2",
+        dryRun: true,
+        fetchFn,
+        cachePath: join(dir, "update-check.json"),
+        writeOut: (line) => lines.push(line),
+        spawn: spawn as never,
+      });
+      expect(result.code).toBe(0);
+      expect(result.outcome.dryRun).toBe(true);
+      expect(result.outcome.updated).toBe(false);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(lines.join("\n")).toContain(FAKE_TARBALL_SHA256);
+    });
+  });
+
+  it("enforces maxBytes limit in downloadAndVerifyTarball", async () => {
+    await expect(
+      downloadAndVerifyTarball(
+        { ...MANIFEST, sha256: null, sizeBytes: null },
+        {
+          fetchFn: mockUpdateFetch(MANIFEST, Buffer.alloc(1024, 0x61)),
+          allowUnverified: true,
+          maxBytes: 128,
+        },
+      ),
+    ).rejects.toThrow(/exceeds maximum allowed size/);
   });
 
   it("falls back to manual instructions when npm fails", async () => {
@@ -320,7 +437,7 @@ describe("runUpdate", () => {
       const lines: string[] = [];
       const result = await runUpdate({
         currentVersion: "1.0.2",
-        fetchFn: (async () => jsonResponse(MANIFEST)) as unknown as typeof fetch,
+        fetchFn: mockUpdateFetch(),
         cachePath: join(dir, "update-check.json"),
         writeOut: (line) => lines.push(line),
         spawn: (() => ({ status: 1 })) as never,
@@ -354,7 +471,7 @@ describe("runUpdate", () => {
         currentVersion: "1.0.2",
         json: true,
         platform: "linux",
-        fetchFn: (async () => jsonResponse(MANIFEST)) as unknown as typeof fetch,
+        fetchFn: mockUpdateFetch(),
         cachePath: join(dir, "update-check.json"),
         writeOut: (line) => lines.push(line),
         spawn: (() => ({ status: 0 })) as never,
@@ -362,17 +479,22 @@ describe("runUpdate", () => {
       expect(result.code).toBe(0);
       const payload = JSON.parse(lines[0]!) as Record<string, unknown>;
       expect(payload.updated).toBe(true);
+      expect(payload.verified).toBe(true);
       expect(payload.latest).toBe("1.2.0");
     });
   });
 });
 describe("aivo update command wiring", () => {
-  it("parses update and upgrade aliases, with --check and --json", () => {
+  it("parses update and upgrade aliases, with --check, --dry-run, --allow-unverified, and --json", () => {
     const update = parseCliArgs(["update"]);
     expect(update.command).toBe("update");
     expect(update.checkUpdate).toBe(false);
+    expect(update.dryRun).toBe(false);
+    expect(update.allowUnverified).toBe(false);
     expect(parseCliArgs(["upgrade", "--check"]).command).toBe("update");
     expect(parseCliArgs(["update", "--check"]).checkUpdate).toBe(true);
+    expect(parseCliArgs(["update", "--dry-run"]).dryRun).toBe(true);
+    expect(parseCliArgs(["update", "--allow-unverified"]).allowUnverified).toBe(true);
     expect(parseCliArgs(["update", "--json"]).json).toBe(true);
   });
 

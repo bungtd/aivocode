@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 import { defaultGlobalConfigPath } from "./config.js";
@@ -27,7 +29,12 @@ export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** A notice must never make startup feel slow, so the check is short. */
 const CHECK_TIMEOUT_MS = 1_500;
 
+/** Maximum allowed tarball size when downloading a CLI update (50 MiB). */
+export const MAX_UPDATE_TARBALL_BYTES = 50 * 1024 * 1024;
+
+const DOWNLOAD_TIMEOUT_MS = 60_000;
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export interface UpdateManifest {
   /** Semantic version, no leading `v`. */
@@ -36,6 +43,10 @@ export interface UpdateManifest {
   downloadUrl: string;
   changelogUrl: string | null;
   publishedAt: string | null;
+  /** Lowercase hex SHA-256 checksum of the tarball when advertised by the release server. */
+  sha256: string | null;
+  /** Expected byte length of the tarball when advertised by the release server. */
+  sizeBytes: number | null;
 }
 
 export interface UpdateCache {
@@ -132,7 +143,16 @@ export function parseUpdateManifest(value: unknown): UpdateManifest | null {
       ? raw.changelogUrl.trim()
       : null;
   const publishedAt = typeof raw.publishedAt === "string" ? raw.publishedAt : null;
-  return { version, downloadUrl, changelogUrl, publishedAt };
+  const sha256Raw = typeof raw.sha256 === "string" ? raw.sha256.trim() : "";
+  const sha256 = SHA256_HEX_RE.test(sha256Raw) ? sha256Raw.toLowerCase() : null;
+  const sizeBytes =
+    typeof raw.sizeBytes === "number" &&
+    Number.isInteger(raw.sizeBytes) &&
+    raw.sizeBytes > 0 &&
+    raw.sizeBytes <= MAX_UPDATE_TARBALL_BYTES
+      ? raw.sizeBytes
+      : null;
+  return { version, downloadUrl, changelogUrl, publishedAt, sha256, sizeBytes };
 }
 
 /**
@@ -261,14 +281,158 @@ export function manualUpdateInstructions(downloadUrl: string): string {
   return [
     "Update manually instead:",
     `  npm install -g --force ${downloadUrl}`,
-    "  Windows (PowerShell): irm https://aivokey.dev/cli/download/install.ps1 | iex",
-    "  macOS / Linux:        curl -fsSL https://aivokey.dev/cli/download/install.sh | sh",
+    "  Windows (PowerShell): irm https://aivokey.dev/cli/install.ps1 | iex",
+    "  macOS / Linux:        curl -fsSL https://aivokey.dev/cli/install.sh | sh",
   ].join("\n");
+}
+
+export interface VerifiedTarballResult {
+  tempDir: string;
+  filePath: string;
+  sha256: string;
+  sizeBytes: number;
+  verified: boolean;
+}
+
+/**
+ * Downloads the release tarball into a private temporary directory, enforces a
+ * strict byte cap, and verifies SHA-256 (and optional byte size) before install.
+ */
+export async function downloadAndVerifyTarball(
+  manifest: UpdateManifest,
+  options: {
+    fetchFn?: typeof fetch;
+    allowUnverified?: boolean;
+    maxBytes?: number;
+    timeoutMs?: number;
+  } = {},
+): Promise<VerifiedTarballResult> {
+  if (!manifest.sha256 && !options.allowUnverified) {
+    throw new Error(
+      "Release manifest is missing required SHA-256 checksum (pass --allow-unverified to override).",
+    );
+  }
+
+  const maxBytes = options.maxBytes ?? MAX_UPDATE_TARBALL_BYTES;
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    options.timeoutMs ?? DOWNLOAD_TIMEOUT_MS,
+  ) as { unref?: () => void };
+  timer.unref?.();
+
+  let res: Response;
+  try {
+    res = await (options.fetchFn ?? fetch)(manifest.downloadUrl, {
+      headers: { "user-agent": `aivocode/${AIVO_CLIENT_VERSION}` },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer as unknown as ReturnType<typeof setTimeout>);
+    throw new Error(
+      `Failed to download release tarball: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!res.ok) {
+    clearTimeout(timer as unknown as ReturnType<typeof setTimeout>);
+    throw new Error(`Failed to download release tarball (HTTP ${res.status}).`);
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  const hash = createHash("sha256");
+
+  try {
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(
+              `Release tarball exceeds maximum allowed size (${maxBytes} bytes).`,
+            );
+          }
+          const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          hash.update(buf);
+          chunks.push(buf);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength > maxBytes) {
+        throw new Error(
+          `Release tarball exceeds maximum allowed size (${maxBytes} bytes).`,
+        );
+      }
+      const buf = Buffer.from(ab);
+      totalBytes = buf.byteLength;
+      hash.update(buf);
+      chunks.push(buf);
+    }
+  } finally {
+    clearTimeout(timer as unknown as ReturnType<typeof setTimeout>);
+  }
+
+  if (totalBytes === 0) {
+    throw new Error("Downloaded release tarball is empty.");
+  }
+  if (manifest.sizeBytes !== null && totalBytes !== manifest.sizeBytes) {
+    throw new Error(
+      `Release tarball size mismatch (expected ${manifest.sizeBytes} bytes, got ${totalBytes} bytes).`,
+    );
+  }
+
+  const actualSha256 = hash.digest("hex");
+  if (manifest.sha256 !== null) {
+    const expectedBuf = Buffer.from(manifest.sha256, "hex");
+    const actualBuf = Buffer.from(actualSha256, "hex");
+    if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
+      throw new Error(
+        `SHA-256 checksum mismatch for v${manifest.version} (expected ${manifest.sha256}, got ${actualSha256}).`,
+      );
+    }
+  }
+
+  const tempDir = mkdtempSync(join(tmpdir(), "aivo-update-"));
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(tempDir, 0o700);
+    } catch {
+      /* best effort */
+    }
+  }
+  const filePath = join(tempDir, `aivocode-${manifest.version}.tgz`);
+  try {
+    writeFileSync(filePath, Buffer.concat(chunks, totalBytes), { mode: 0o600 });
+  } catch (err) {
+    rmSync(tempDir, { recursive: true, force: true });
+    throw err;
+  }
+
+  return {
+    tempDir,
+    filePath,
+    sha256: actualSha256,
+    sizeBytes: totalBytes,
+    verified: manifest.sha256 !== null,
+  };
 }
 
 export interface RunUpdateOptions {
   /** Only report what is available; never install. */
   checkOnly?: boolean;
+  /** Preview manifest version, URL, SHA-256, and size without downloading or installing. */
+  dryRun?: boolean;
+  /** Opt-in override when a custom release manifest does not include a SHA-256 checksum. */
+  allowUnverified?: boolean;
   /** Machine-readable output (`aivo update --json`). */
   json?: boolean;
   currentVersion?: string;
@@ -287,16 +451,40 @@ export interface UpdateOutcome {
   latest: string | null;
   updateAvailable: boolean;
   updated: boolean;
+  dryRun?: boolean;
+  verified?: boolean;
+  sha256?: string | null;
+  sizeBytes?: number | null;
   error?: string;
 }
 
+function buildNpmInstallCommand(
+  localTarballPath: string,
+  platform: NodeJS.Platform,
+): { command: string; args: string[] } {
+  if (platform !== "win32") {
+    return { command: "npm", args: ["install", "-g", "--force", localTarballPath] };
+  }
+  // Prefer invoking npm-cli.js directly via the current Node binary on Windows when present
+  // (zero cmd.exe invocation and zero Node DEP0190 shell-option warning).
+  if (process.platform === "win32") {
+    const bundledNpmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+    if (existsSync(bundledNpmCli)) {
+      return {
+        command: process.execPath,
+        args: [bundledNpmCli, "install", "-g", "--force", localTarballPath],
+      };
+    }
+  }
+  const comSpec = process.env.ComSpec || "cmd.exe";
+  return {
+    command: comSpec,
+    args: ["/d", "/c", "npm.cmd", "install", "-g", "--force", localTarballPath],
+  };
+}
+
 /**
- * Upgrade the global install in place.
- *
- * `npm install -g --force <tarball>` is the same path the one-line installer
- * uses, so it also refreshes the bin links and works on Windows, macOS, and
- * Linux without a separate updater binary. The running process keeps the old
- * code; the next `aivo` invocation is the new version.
+ * Upgrade the global install in place from a SHA-256 verified local tarball.
  */
 export async function runUpdate(options: RunUpdateOptions = {}): Promise<{
   code: number;
@@ -304,8 +492,9 @@ export async function runUpdate(options: RunUpdateOptions = {}): Promise<{
 }> {
   const current = options.currentVersion ?? AIVO_CLIENT_VERSION;
   const out = options.writeOut ?? ((line: string) => process.stdout.write(line + "\n"));
+  const fetchFn = options.fetchFn ?? fetch;
   const manifest = await fetchUpdateManifest(
-    options.fetchFn ?? fetch,
+    fetchFn,
     options.manifestUrl ?? UPDATE_MANIFEST_URL,
     8_000,
   );
@@ -322,7 +511,7 @@ export async function runUpdate(options: RunUpdateOptions = {}): Promise<{
     else
       out(
         "Could not reach the AivoCode release server. Check your connection, or install manually:\n" +
-          "  npm install -g --force https://aivokey.dev/cli/download/aivocode-latest.tgz",
+          "  npm install -g --force https://aivokey.dev/cli/download/aivo-latest.tgz",
       );
     return { code: 1, outcome };
   }
@@ -333,7 +522,29 @@ export async function runUpdate(options: RunUpdateOptions = {}): Promise<{
     latest: manifest.version,
     updateAvailable,
     updated: false,
+    ...(options.dryRun ? { dryRun: true } : {}),
+    sha256: manifest.sha256,
+    sizeBytes: manifest.sizeBytes,
   };
+
+  if (options.dryRun) {
+    if (options.json) {
+      out(JSON.stringify(outcome));
+    } else if (!updateAvailable) {
+      out(`Dry run: AivoCode v${current} is already up to date (latest is v${manifest.version}).`);
+    } else {
+      out(`Dry run: would update AivoCode v${current} → v${manifest.version}`);
+      out(`  Download URL : ${manifest.downloadUrl}`);
+      out(
+        `  SHA-256      : ${manifest.sha256 ?? "(missing — requires --allow-unverified)"}`,
+      );
+      if (manifest.sizeBytes !== null) {
+        out(`  Size         : ${(manifest.sizeBytes / 1024).toFixed(1)} KB (${manifest.sizeBytes} bytes)`);
+      }
+      if (manifest.changelogUrl) out(`  Release notes: ${manifest.changelogUrl}`);
+    }
+    return { code: 0, outcome };
+  }
 
   if (options.json) {
     if (options.checkOnly || !updateAvailable) {
@@ -348,21 +559,59 @@ export async function runUpdate(options: RunUpdateOptions = {}): Promise<{
     return { code: 0, outcome };
   }
 
-  if (!options.json) out(`Updating AivoCode v${current} → v${manifest.version}…`);
+  if (!options.json) out(`Downloading and verifying AivoCode v${current} → v${manifest.version}…`);
+
+  let downloaded: VerifiedTarballResult;
+  try {
+    downloaded = await downloadAndVerifyTarball(manifest, {
+      fetchFn,
+      allowUnverified: options.allowUnverified,
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    outcome.error = reason;
+    outcome.verified = false;
+    if (options.json) out(JSON.stringify(outcome));
+    else {
+      out(`Update aborted: ${reason}`);
+    }
+    return { code: 1, outcome };
+  }
+
+  outcome.verified = downloaded.verified;
+  outcome.sha256 = downloaded.sha256;
+  outcome.sizeBytes = downloaded.sizeBytes;
+
+  if (!options.json) {
+    out(
+      downloaded.verified
+        ? `Verified SHA-256 (${downloaded.sha256.slice(0, 12)}…, ${(downloaded.sizeBytes / 1024).toFixed(1)} KB). Installing…`
+        : `Warning: installing unverified tarball (${(downloaded.sizeBytes / 1024).toFixed(1)} KB)…`,
+    );
+  }
 
   const spawn: SpawnFn =
     options.spawn ??
     ((command, args, spawnOptions) => spawnSync(command, args, spawnOptions) as SpawnResult);
-  const isWin = (options.platform ?? process.platform) === "win32";
-  const npm = isWin ? "npm.cmd" : "npm";
+  const targetPlatform = options.platform ?? process.platform;
+  const { command, args } = buildNpmInstallCommand(downloaded.filePath, targetPlatform);
+
   let result: SpawnResult;
   try {
-    result = spawn(npm, ["install", "-g", "--force", manifest.downloadUrl], {
-      stdio: options.json ? "pipe" : "inherit",
-      shell: isWin,
-    });
-  } catch (err) {
-    result = { status: null, error: err instanceof Error ? err : new Error(String(err)) };
+    try {
+      result = spawn(command, args, {
+        stdio: options.json ? "pipe" : "inherit",
+        shell: false,
+      });
+    } catch (err) {
+      result = { status: null, error: err instanceof Error ? err : new Error(String(err)) };
+    }
+  } finally {
+    try {
+      rmSync(downloaded.tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      /* best effort temp cleanup */
+    }
   }
 
   if (result.error || result.status !== 0) {

@@ -21,6 +21,7 @@ import { clampSelection, filterModalItems, visibleModalRange } from "../modal-na
 import { scrollWindow, type ComposerSuggestions } from "../composer.js";
 import { MIN_COLS, MIN_ROWS, computeComposerLayout, viewportGeometry } from "../layout.js";
 import { fitLineToWidth, truncateLineToWidth, wrapTranscriptLines } from "./wrap.js";
+import { highlightSearchRow } from "./search.js";
 import {
   endCharIndexAtCellInclusive,
   normalizeSelection,
@@ -58,7 +59,10 @@ export interface FullScreenModalState {
     | "command"
     | "sessions"
     | "confirm"
-    | "strategy";
+    | "strategy"
+    | "budget_exceeded"
+    | "worktree_conflict"
+    | "worktree_diff";
   title: string;
   filter: string;
   selectedIdx: number;
@@ -107,6 +111,24 @@ export interface FullScreenTuiState {
   notice: string | null;
   selection?: PaneSelectionRange | null;
   inputSelection?: InputSelectionRange | null;
+  /** Optional newer release version discovered asynchronously in the background. */
+  updateAvailableVersion?: string | null;
+  /** Optional session cost cap in micro-USD for sidebar telemetry display. */
+  budgetMaxCostMicro?: bigint | null;
+  /** Number of follow-up prompts currently queued behind an active turn. */
+  queuedPromptsCount?: number;
+  /** Short one-line preview of the next queued prompt. */
+  queuedPromptPreview?: string | null;
+  /** Active inline transcript search strip (`Ctrl+F`). */
+  searchBar?: {
+    query: string;
+    matchCount: number;
+    activeMatchIdx: number;
+    activeLineIdx: number | null;
+    activeStartChar: number | null;
+  } | null;
+  /** Optional clock override for deterministic tests of live subagent timers. */
+  nowMs?: number;
 }
 
 export interface SessionExitBannerOptions {
@@ -158,6 +180,20 @@ function buildSidebarLines(state: FullScreenTuiState, width: number, height: num
   addRow(
     `${c.slate("Cache   :")} ${c.teal(`${state.cacheHitPct}% hit`)} · ${c.white(formatMicroUsd(state.sessionCostMicro))}`,
   );
+  if (state.budgetMaxCostMicro !== undefined && state.budgetMaxCostMicro !== null && state.budgetMaxCostMicro > 0n) {
+    const pct = Math.round(
+      (Number(state.sessionCostMicro) / Number(state.budgetMaxCostMicro)) * 100,
+    );
+    const pctColored =
+      pct >= 100
+        ? c.rose(`${pct}%`)
+        : pct >= 80
+          ? c.amber(`${pct}%`)
+          : c.emerald(`${pct}%`);
+    addRow(
+      `${c.slate("Budget  :")} ${c.white(`${formatMicroUsd(state.sessionCostMicro)}/${formatMicroUsd(state.budgetMaxCostMicro)}`)} ${pctColored}`,
+    );
+  }
 
   if (state.keyStatus && state.keyStatus.freeTokens.length > 0) {
     const freeTotal = state.keyStatus.freeTokens.reduce((a, b) => a + b.remainingTokens, 0n);
@@ -209,16 +245,36 @@ function buildSidebarLines(state: FullScreenTuiState, width: number, height: num
 
   if (state.subagentRuns && state.subagentRuns.length > 0) {
     addDivider();
-    addSection(`Subagents (${state.subagentRuns.length}) [Alt+U]`);
+    const activeRuns = state.subagentRuns.filter((r) => r.status === "running").length;
+    const subHeader =
+      activeRuns > 0
+        ? `Subagents (${activeRuns}/${state.subagentRuns.length} run) [Alt+U]`
+        : `Subagents (${state.subagentRuns.length}) [Alt+U]`;
+    addSection(subHeader);
+    const now = state.nowMs ?? Date.now();
     for (const sub of state.subagentRuns.slice(-3)) {
-      const stIcon =
-        sub.status === "completed"
+      const hasConflicts = Boolean(sub.worktreeConflicts && sub.worktreeConflicts.length > 0);
+      const stIcon = hasConflicts
+        ? c.rose("!")
+        : sub.status === "completed"
           ? c.emerald("✓")
           : sub.status === "running"
             ? c.amber("▸")
             : c.rose("✗");
+      const elapsedSec =
+        typeof sub.startedAt === "number" && sub.startedAt > 0
+          ? `${Math.max(0, ((sub.endedAt ?? now) - sub.startedAt) / 1000).toFixed(0)}s`
+          : "";
+      const detailTag = hasConflicts
+        ? c.rose("[CONFLICT]")
+        : sub.status === "running" && sub.activeTool
+          ? c.cyan(`▸${sanitizeTerminalText(sub.activeTool)}`)
+          : typeof sub.costMicro === "bigint" && sub.costMicro > 0n
+            ? c.dim(formatMicroUsd(sub.costMicro))
+            : c.dim(sanitizeTerminalText(sub.model));
+      const timeTag = elapsedSec ? ` ${c.slate(elapsedSec)}` : "";
       addRow(
-        `${stIcon} ${c.cyan(sanitizeTerminalText(sub.id))} ${sanitizeTerminalText(sub.name)} (${sanitizeTerminalText(sub.model)})`,
+        `${stIcon} ${c.cyan(sanitizeTerminalText(sub.id))}${timeTag} ${sanitizeTerminalText(sub.name)} ${detailTag}`,
       );
     }
   }
@@ -272,7 +328,10 @@ export function renderFullScreenViewport(state: FullScreenTuiState): string {
   const gitPart = state.gitBranch
     ? ` ${c.violet(`(⎇ ${sanitizeTerminalText(state.gitBranch)})`)}`
     : "";
-  const leftHdr = ` ${c.cyan(c.bold("◆ AIVO CODE"))} ${c.slate(`v${state.version}`)} ${c.slate("│")} ${c.white(shortCwd)}${gitPart}`;
+  const updatePill = state.updateAvailableVersion
+    ? ` ${c.amber(`↑ v${sanitizeTerminalText(state.updateAvailableVersion)}`)}`
+    : "";
+  const leftHdr = ` ${c.cyan(c.bold("◆ AIVO CODE"))} ${c.slate(`v${state.version}`)}${updatePill} ${c.slate("│")} ${c.white(shortCwd)}${gitPart}`;
   const rightHdr = `${modeBadge(state.mode)} ${c.slate("│")} ${c.emerald(c.bold(sanitizeTerminalText(state.model)))} `;
   const hdrGap = Math.max(1, cols - visibleLength(leftHdr) - visibleLength(rightHdr));
   const row0 = fitLineToWidth(`${leftHdr}${" ".repeat(hdrGap)}${rightHdr}`, cols);
@@ -285,7 +344,7 @@ export function renderFullScreenViewport(state: FullScreenTuiState): string {
   const mainInnerWidth = Math.max(20, mainWidth - 2);
   const wrappedTranscript = wrapTranscriptLines(state.transcriptLines, mainInnerWidth);
 
-  const reservedBusyRows = state.busyLabel ? 1 : 0;
+  const reservedBusyRows = (state.busyLabel ? 1 : 0) + (state.searchBar ? 1 : 0);
   const availTranscriptRows = Math.max(1, bodyHeight - reservedBusyRows);
 
   const totalLines = wrappedTranscript.length;
@@ -300,6 +359,12 @@ export function renderFullScreenViewport(state: FullScreenTuiState): string {
 
   for (let r = 0; r < visibleSlice.length; r++) {
     let line = visibleSlice[r]!;
+    const absLineIdx = startIdx + r;
+    if (state.searchBar && state.searchBar.query.trim().length > 0) {
+      const activeStart =
+        state.searchBar.activeLineIdx === absLineIdx ? state.searchBar.activeStartChar : null;
+      line = highlightSearchRow(line, state.searchBar.query, activeStart);
+    }
     if (normSel && r >= normSel.startRow && r <= normSel.endRow) {
       const plain = stripAnsi(line);
       const fromCell = r === normSel.startRow ? Math.max(0, normSel.startCol) : 0;
@@ -330,6 +395,21 @@ export function renderFullScreenViewport(state: FullScreenTuiState): string {
       : ` ${c.cyan("⠋")} ${c.amber(cleanBusy)}`;
     leftRows.push(
       hasSidebar ? fitLineToWidth(busyLine, mainWidth) : truncateLineToWidth(busyLine, mainWidth),
+    );
+  }
+
+  if (state.searchBar) {
+    const sb = state.searchBar;
+    const safeQ = sanitizeTerminalText(sb.query);
+    const countLabel =
+      sb.query.trim().length === 0
+        ? c.dim("type to search")
+        : sb.matchCount === 0
+          ? c.rose("0 matches")
+          : c.emerald(`${sb.activeMatchIdx + 1}/${sb.matchCount}`);
+    const searchLine = ` ${c.cyan("Find:")} ${c.white(`${safeQ}▏`)}  ${c.slate("(")}${countLabel}${c.slate(" · Enter next · Shift+Enter prev · Esc close)")}`;
+    leftRows.push(
+      hasSidebar ? fitLineToWidth(searchLine, mainWidth) : truncateLineToWidth(searchLine, mainWidth),
     );
   }
 
@@ -456,8 +536,12 @@ export function renderFullScreenViewport(state: FullScreenTuiState): string {
 
   const scrollTag =
     clampedScroll > 0 ? ` · ↑ Scrolled +${clampedScroll} lines (PgDn)` : "";
+  const queueTag =
+    state.queuedPromptsCount && state.queuedPromptsCount > 0
+      ? ` · Queued (${state.queuedPromptsCount})${state.queuedPromptPreview ? `: "${sanitizeTerminalText(state.queuedPromptPreview)}"` : ""}`
+      : "";
   const noticeTag = state.notice ? ` · ⚡ ${sanitizeTerminalText(state.notice)}` : "";
-  const compHeader = `── ◆ ${modeLabel}${scrollTag}${noticeTag} `;
+  const compHeader = `── ◆ ${modeLabel}${scrollTag}${queueTag}${noticeTag} `;
   const compTopDash = Math.max(2, cols - visibleLength(compHeader));
   const compTop = truncateLineToWidth(
     borderColor(`${compHeader}${"─".repeat(compTopDash)}`),
@@ -533,7 +617,7 @@ export function renderFullScreenViewport(state: FullScreenTuiState): string {
   const compBot = borderColor("─".repeat(Math.max(2, cols)));
 
   const footerBar = truncateLineToWidth(
-    ` ${c.bold("Shift+Enter:")} Newline ${c.slate("│")} ${c.bold("Shift+Tab:")} Mode ${c.slate("│")} ${c.bold("Ctrl+K:")} Model ${c.slate("│")} ${c.bold("Ctrl+R:")} Sessions ${c.slate("│")} ${c.bold("Alt+U:")} Subagents ${c.slate("│")} ${c.bold("Ctrl+P:")} Cmds`,
+    ` ${c.bold("Shift+Enter:")} Newline ${c.slate("│")} ${c.bold("Shift+Tab:")} Mode ${c.slate("│")} ${c.bold("Ctrl+K:")} Model ${c.slate("│")} ${c.bold("Ctrl+F:")} Find ${c.slate("│")} ${c.bold("Alt+C:")} Code ${c.slate("│")} ${c.bold("Alt+U:")} Subagents ${c.slate("│")} ${c.bold("Ctrl+P:")} Cmds`,
     cols,
   );
 

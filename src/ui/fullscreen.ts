@@ -20,7 +20,12 @@ import {
 } from "../aivokey-client.js";
 import { walkWorkspaceFiles } from "../tools/index.js";
 import { buildSystemPrompt, estimateConversationTokens } from "../context.js";
-import type { AivoAgent } from "../agent.js";
+import type {
+  AivoAgent,
+  WorktreeConflictContext,
+  WorktreeConflictResolution,
+} from "../agent.js";
+import type { BudgetExceededInfo } from "../budget.js";
 import {
   c,
   getGitBranchLabel,
@@ -56,6 +61,13 @@ import { applyComposerHotkeys, computeComposerSuggestions } from "./composer.js"
 import { computeComposerLayout, viewportGeometry } from "./layout.js";
 import { handleSlashCommand } from "../repl.js";
 import { fitLineToWidth, truncateLineToWidth, wrapTranscriptLines } from "./tui/wrap.js";
+import { isImmediateOnlyCommand, PromptQueue } from "./tui/prompt-queue.js";
+import {
+  findTranscriptMatches,
+  highlightSearchRow,
+  scrollOffsetForLine,
+  type TranscriptSearchMatch,
+} from "./tui/search.js";
 import {
   copyTextToSystemClipboard,
   extractLastCodeBlock,
@@ -80,11 +92,16 @@ export {
   extractLastCodeBlock,
   extractPaneScopedSelection,
   extractSelectedInputText,
+  findTranscriptMatches,
   fitLineToWidth,
   formatSessionExitBanner,
+  highlightSearchRow,
+  isImmediateOnlyCommand,
   parseSgrMouseEvent,
+  PromptQueue,
   renderFullScreenAnsiBuffer,
   renderFullScreenViewport,
+  scrollOffsetForLine,
   splitMouseAndKeyboardBytes,
   stripMouseEscapeGarbage,
   truncateLineToWidth,
@@ -157,12 +174,18 @@ export const MAX_TRANSCRIPT_LINES = 5_000;
  * The shell keeps only the parts that genuinely need the live terminal: the
  * render loop, the agent callbacks, and the command execution path.
  */
+export interface FullScreenTuiOptions {
+  /** Resolves asynchronously with a newer version string (e.g. "1.3.1") when available. */
+  checkUpdatePromise?: Promise<string | null>;
+}
+
 export async function startFullScreenTui(
   agent: AivoAgent,
   initialKeyStatus: KeyInspectStatus | null,
   fetchFn: typeof fetch = fetch,
   initialPrompt?: string,
   updateNotice?: string | null,
+  options?: FullScreenTuiOptions,
 ): Promise<void> {
   if (!stdin.isTTY || !stdout.isTTY) {
     return;
@@ -181,8 +204,8 @@ export async function startFullScreenTui(
 
   const transcriptLines: string[] = [
     `${c.cyan("◆")} ${c.bold("Welcome to AivoCode Full-Screen Studio")} ${c.slate("(Native AivoKey Harness)")}`,
-    `  ${c.slate("• Type")} ${c.cyan("/")} ${c.slate("for commands,")} ${c.cyan("@")} ${c.slate("to attach files,")} ${c.cyan("!cmd")} ${c.slate("for shell,")} ${c.cyan("/copy")} ${c.slate("or")} ${c.amber("Ctrl+Y")} ${c.slate("to copy response.")}`,
-    `  ${c.slate("• Hotkeys:")} ${c.amber("Shift+Tab")} Mode · ${c.amber("Ctrl+K")} Model · ${c.amber("Ctrl+R")} Sessions · ${c.amber("Alt+U")} Subagents · ${c.amber("Ctrl+P")} Commands · ${c.amber("Ctrl+B")} Sidebar`,
+    `  ${c.slate("• Type")} ${c.cyan("/")} ${c.slate("for commands,")} ${c.cyan("@")} ${c.slate("to attach files,")} ${c.cyan("!cmd")} ${c.slate("for shell,")} ${c.cyan("/copy")} ${c.slate("or")} ${c.amber("Alt+C")} ${c.slate("to copy code.")}`,
+    `  ${c.slate("• Hotkeys:")} ${c.amber("Shift+Tab")} Mode · ${c.amber("Ctrl+K")} Model · ${c.amber("Ctrl+F")} Find · ${c.amber("Alt+U")} Subagents · ${c.amber("Ctrl+P")} Commands · ${c.amber("Ctrl+B")} Sidebar`,
     "",
   ];
   if (updateNotice) {
@@ -243,6 +266,15 @@ export async function startFullScreenTui(
   let streamingToolProgressLineIdx: number | null = null;
   let lastProgressRenderAt = 0;
   let pendingStrategyResolve: ((choice: "subagent-driven" | "native") => void) | null = null;
+  let pendingBudgetResolve: ((choice: "continue" | "unlimited" | "stop") => void) | null = null;
+  let pendingConflictCtx: WorktreeConflictContext | null = null;
+  let pendingConflictResolve: ((choice: WorktreeConflictResolution) => void) | null = null;
+  let updateAvailableVersion: string | null = null;
+  const promptQueue = new PromptQueue();
+  let searchOpen = false;
+  let searchQuery = "";
+  let searchMatches: TranscriptSearchMatch[] = [];
+  let searchActiveIdx = 0;
 
   let cachedSystemPrompt = "";
   let cachedSystemPromptKey = "";
@@ -307,9 +339,58 @@ export async function startFullScreenTui(
     const { mainWidth } = viewportGeometry(cols, rows, showSidebar);
     const compLayout = computeComposerLayout(buffer, cursorPos, rows);
     const wrapped = wrapTranscriptLines(transcriptLines, Math.max(20, mainWidth - 2));
-    const availRows = Math.max(1, compLayout.bodyHeight - (busyBaseLabel ? 1 : 0));
+    const reservedRows = (busyBaseLabel ? 1 : 0) + (searchOpen ? 1 : 0);
+    const availRows = Math.max(1, compLayout.bodyHeight - reservedRows);
     const maxSc = Math.max(0, wrapped.length - availRows);
     return Math.max(0, Math.min(maxSc, next));
+  };
+
+  const recomputeSearchMatches = (jumpToActive = true): void => {
+    const cols = stdout.columns || 110;
+    const rows = stdout.rows || 30;
+    const { mainWidth } = viewportGeometry(cols, rows, showSidebar);
+    const compLayout = computeComposerLayout(buffer, cursorPos, rows);
+    const wrapped = wrapTranscriptLines(transcriptLines, Math.max(20, mainWidth - 2));
+    searchMatches = findTranscriptMatches(wrapped, searchQuery);
+    if (searchMatches.length === 0) {
+      searchActiveIdx = 0;
+      return;
+    }
+    if (searchActiveIdx >= searchMatches.length) searchActiveIdx = 0;
+    if (searchActiveIdx < 0) searchActiveIdx = searchMatches.length - 1;
+    if (jumpToActive) {
+      const target = searchMatches[searchActiveIdx]!;
+      const reservedRows = (busyBaseLabel ? 1 : 0) + (searchOpen ? 1 : 0);
+      const availRows = Math.max(1, compLayout.bodyHeight - reservedRows);
+      scrollOffset = scrollOffsetForLine(wrapped.length, availRows, target.lineIdx);
+    }
+  };
+
+  const openSearchBar = (initialQuery = ""): void => {
+    searchOpen = true;
+    if (initialQuery) searchQuery = initialQuery;
+    searchActiveIdx = 0;
+    recomputeSearchMatches(true);
+    render();
+  };
+
+  const copyLastCodeBlockAction = (): void => {
+    const lastAssistant = [...agent.session.messages]
+      .reverse()
+      .find((m) => m.role === "assistant" && m.content.trim().length > 0);
+    if (!lastAssistant) {
+      notice = "No assistant response to copy code from yet";
+      render();
+      return;
+    }
+    const block = extractLastCodeBlock(lastAssistant.content);
+    const ok = copyTextToSystemClipboard(block);
+    stdout.write(`\x1b]52;c;${Buffer.from(block, "utf8").toString("base64")}\x07`);
+    const linesCount = block.split(/\r?\n/).length;
+    notice = ok
+      ? `Copied last code block (${linesCount} lines, ${block.length} chars) to clipboard!`
+      : "Sent last code block to terminal clipboard (OSC 52)";
+    render();
   };
 
   const computeState = (): FullScreenTuiState => {
@@ -368,6 +449,19 @@ export async function startFullScreenTui(
       notice,
       selection,
       inputSelection,
+      updateAvailableVersion,
+      budgetMaxCostMicro: agent.budget.limitCostMicro,
+      queuedPromptsCount: promptQueue.size,
+      queuedPromptPreview: promptQueue.preview(34),
+      searchBar: searchOpen
+        ? {
+            query: searchQuery,
+            matchCount: searchMatches.length,
+            activeMatchIdx: searchActiveIdx,
+            activeLineIdx: searchMatches[searchActiveIdx]?.lineIdx ?? null,
+            activeStartChar: searchMatches[searchActiveIdx]?.startChar ?? null,
+          }
+        : null,
     };
   };
 
@@ -423,6 +517,9 @@ export async function startFullScreenTui(
     if (!spinnerTimer) {
       spinnerTimer = setInterval(() => {
         spinnerFrameIdx++;
+        if (modal?.id === "subagent_inspect_list") {
+          modal.items = buildSubagentOptions(agent.subagentRuns);
+        }
         render();
       }, 100);
       (spinnerTimer as unknown as { unref?: () => void }).unref?.();
@@ -636,7 +733,107 @@ export async function startFullScreenTui(
       return choice !== "no";
     },
     confirmActionChoice: async (description: string) => showConfirmModal(description),
+    onSubagentUpdate: () => {
+      if (modal?.id === "subagent_inspect_list") {
+        modal.items = buildSubagentOptions(agent.subagentRuns);
+      }
+      const now = Date.now();
+      if (now - lastProgressRenderAt >= 80) {
+        lastProgressRenderAt = now;
+        render();
+      }
+    },
+    onBudgetExceeded: async (info: BudgetExceededInfo) => {
+      if (cleanedUp) return "stop";
+      stopBusy();
+      const continueLabel =
+        info.reason === "cost"
+          ? "Continue (+50% cost cap)"
+          : "Continue (+10 steps)";
+      modal = {
+        id: "budget_exceeded",
+        title: `Budget Limit Reached — ${info.summary}`,
+        filter: "",
+        selectedIdx: 0,
+        items: [
+          {
+            value: "continue",
+            label: continueLabel,
+            badge: "[Extend]",
+            detail: "Extend the active session limit and continue this turn",
+          },
+          {
+            value: "stop",
+            label: "Stop turn here",
+            badge: "[Safe]",
+            detail: "Save partial work and return to the prompt",
+          },
+          {
+            value: "unlimited",
+            label: "Remove cap for session",
+            detail: "Disable budget limits for the rest of this session",
+          },
+        ],
+      };
+      render();
+      return new Promise<"continue" | "unlimited" | "stop">((resBudget) => {
+        pendingBudgetResolve = resBudget;
+      });
+    },
+    onWorktreeConflict: async (ctx: WorktreeConflictContext) => {
+      if (cleanedUp) return "keep";
+      stopBusy();
+      pendingConflictCtx = ctx;
+      modal = {
+        id: "worktree_conflict",
+        title: `Worktree Conflict (${ctx.subagentId}: ${ctx.conflicts.length} file(s))`,
+        filter: "",
+        selectedIdx: 0,
+        items: [
+          {
+            value: "ask_agent",
+            label: "Ask Agent to Resolve",
+            badge: "[Recommended]",
+            detail: `Pass conflict diff (${ctx.conflicts.slice(0, 3).join(", ")}) to parent agent`,
+          },
+          {
+            value: "inspect_diff",
+            label: "Inspect Diff",
+            badge: "[Preview]",
+            detail: `View unified diff from branch ${ctx.branch}`,
+          },
+          {
+            value: "keep",
+            label: "Keep Worktree (Manual)",
+            detail: `Preserve ${ctx.worktreePath} for manual merge`,
+          },
+          {
+            value: "discard",
+            label: "Discard Worktree",
+            badge: "[Delete]",
+            detail: "Delete conflicting worktree & branch permanently",
+          },
+        ],
+      };
+      render();
+      return new Promise<WorktreeConflictResolution>((resConflict) => {
+        pendingConflictResolve = (choice) => {
+          pendingConflictResolve = null;
+          pendingConflictCtx = null;
+          resConflict(choice);
+        };
+      });
+    },
   };
+
+  // Resolve asynchronous background update check without blocking TUI startup.
+  if (options?.checkUpdatePromise) {
+    void options.checkUpdatePromise.then((latest) => {
+      if (cleanedUp || !latest) return;
+      updateAvailableVersion = latest;
+      render();
+    });
+  }
 
   let activeSubagentRoleTarget: "explore" | "architect" | "builder" | "reviewer" | "all" = "explore";
 
@@ -1500,6 +1697,33 @@ export async function startFullScreenTui(
         render();
         return;
       }
+      if (cmdOnly === "/find" || cmdOnly.startsWith("/find ")) {
+        const q = line.slice("/find".length).trim();
+        openSearchBar(q);
+        return;
+      }
+      if (cmdOnly === "/queue" || cmdOnly.startsWith("/queue ")) {
+        const sub = line.slice("/queue".length).trim().toLowerCase();
+        if (sub === "clear") {
+          const cleared = promptQueue.clear();
+          notice = cleared > 0 ? `Cleared ${cleared} queued prompt(s)` : "Prompt queue is empty";
+          render();
+          return;
+        }
+        const items = promptQueue.list();
+        if (items.length === 0) {
+          transcriptLines.push(`${c.slate("Prompt queue is empty.")}`, "");
+        } else {
+          transcriptLines.push(`${c.cyan("◆")} ${c.bold(`Queued Follow-Up Prompts (${items.length}):`)}`);
+          for (const [idx, item] of items.entries()) {
+            transcriptLines.push(`  ${c.amber(`${idx + 1}.`)} ${sanitizeTerminalText(item.replace(/\s+/g, " "))}`);
+          }
+          transcriptLines.push(`  ${c.dim("Use /queue clear to remove all queued prompts.")}`, "");
+        }
+        scrollOffset = 0;
+        render();
+        return;
+      }
       if (cmdOnly.startsWith("/bg ")) {
         const bgCmd = line.slice("/bg ".length).trim();
         if (bgCmd) {
@@ -1551,6 +1775,7 @@ export async function startFullScreenTui(
     scrollOffset = 0;
 
     activeAbort = new AbortController();
+    let turnAborted = false;
     startBusy(`Connecting to ${agent.config.model}`);
 
     try {
@@ -1578,6 +1803,7 @@ export async function startFullScreenTui(
     } catch (err) {
       stopBusy();
       if (activeAbort.signal.aborted) {
+        turnAborted = true;
         transcriptLines.push(`  ${c.amber("⚠ Generation interrupted by user (Esc).")}`);
       } else if (
         err &&
@@ -1601,6 +1827,19 @@ export async function startFullScreenTui(
       streamingReasoningLineIdx = null;
       streamingReasoningBuffer = "";
       streamingToolProgressLineIdx = null;
+      if (!turnAborted && !cleanedUp && !promptQueue.isEmpty()) {
+        const nextQueued = promptQueue.shift();
+        if (nextQueued) {
+          notice =
+            promptQueue.size > 0
+              ? `Running queued prompt (${promptQueue.size} remaining)`
+              : "Running queued follow-up prompt";
+          render();
+          setImmediate(() => {
+            if (!cleanedUp) runPromptSafely(nextQueued);
+          });
+        }
+      }
     }
   };
 
@@ -1863,6 +2102,17 @@ export async function startFullScreenTui(
       pendingStrategyResolve = null;
       fn("native");
     }
+    if (pendingBudgetResolve) {
+      const fn = pendingBudgetResolve;
+      pendingBudgetResolve = null;
+      fn("stop");
+    }
+    if (pendingConflictResolve) {
+      const fn = pendingConflictResolve;
+      pendingConflictResolve = null;
+      pendingConflictCtx = null;
+      fn("keep");
+    }
     if (spinnerTimer) clearInterval(spinnerTimer);
     if (resizeTimer) clearTimeout(resizeTimer);
     if (scheduledRenderTimer) clearTimeout(scheduledRenderTimer);
@@ -1978,6 +2228,59 @@ export async function startFullScreenTui(
           fn("no");
           return;
         }
+        if (m.id === "budget_exceeded" && pendingBudgetResolve) {
+          const fn = pendingBudgetResolve;
+          pendingBudgetResolve = null;
+          modal = null;
+          render();
+          fn("stop");
+          return;
+        }
+        if (m.id === "worktree_diff" && pendingConflictCtx) {
+          const ctx = pendingConflictCtx;
+          modal = {
+            id: "worktree_conflict",
+            title: `Worktree Conflict (${ctx.subagentId}: ${ctx.conflicts.length} file(s))`,
+            filter: "",
+            selectedIdx: 0,
+            items: [
+              {
+                value: "ask_agent",
+                label: "Ask Agent to Resolve",
+                badge: "[Recommended]",
+                detail: `Pass conflict diff (${ctx.conflicts.slice(0, 3).join(", ")}) to parent agent`,
+              },
+              {
+                value: "inspect_diff",
+                label: "Inspect Diff",
+                badge: "[Preview]",
+                detail: `View unified diff from branch ${ctx.branch}`,
+              },
+              {
+                value: "keep",
+                label: "Keep Worktree (Manual)",
+                detail: `Preserve ${ctx.worktreePath} for manual merge`,
+              },
+              {
+                value: "discard",
+                label: "Discard Worktree",
+                badge: "[Delete]",
+                detail: "Delete conflicting worktree & branch permanently",
+              },
+            ],
+          };
+          render();
+          return;
+        }
+        if (m.id === "worktree_conflict" && pendingConflictResolve) {
+          const fn = pendingConflictResolve;
+          pendingConflictResolve = null;
+          pendingConflictCtx = null;
+          modal = null;
+          render();
+          fn("keep");
+          return;
+        }
         modal = null;
         render();
         return;
@@ -2036,6 +2339,84 @@ export async function startFullScreenTui(
                 ? "yes"
                 : "no",
           );
+          return;
+        }
+        if (modalId === "budget_exceeded" && pendingBudgetResolve) {
+          const fn = pendingBudgetResolve;
+          pendingBudgetResolve = null;
+          render();
+          fn(
+            chosen?.value === "continue"
+              ? "continue"
+              : chosen?.value === "unlimited"
+                ? "unlimited"
+                : "stop",
+          );
+          return;
+        }
+        if (modalId === "worktree_conflict" && pendingConflictResolve) {
+          if (chosen?.value === "inspect_diff" && pendingConflictCtx) {
+            const diffLines = (pendingConflictCtx.diffPreview || "(no textual diff available)").split(/\r?\n/);
+            modal = {
+              id: "worktree_diff",
+              title: `Worktree Diff: ${pendingConflictCtx.branch} (${diffLines.length} lines · Esc to go back)`,
+              filter: "",
+              selectedIdx: 0,
+              items: diffLines.map((line, idx) => ({
+                value: String(idx),
+                label: line.slice(0, 72),
+              })),
+            };
+            render();
+            return;
+          }
+          const fn = pendingConflictResolve;
+          pendingConflictResolve = null;
+          pendingConflictCtx = null;
+          render();
+          fn(
+            chosen?.value === "ask_agent"
+              ? "ask_agent"
+              : chosen?.value === "discard"
+                ? "discard"
+                : "keep",
+          );
+          return;
+        }
+        if (modalId === "worktree_diff" && pendingConflictCtx) {
+          const ctx = pendingConflictCtx;
+          modal = {
+            id: "worktree_conflict",
+            title: `Worktree Conflict (${ctx.subagentId}: ${ctx.conflicts.length} file(s))`,
+            filter: "",
+            selectedIdx: 0,
+            items: [
+              {
+                value: "ask_agent",
+                label: "Ask Agent to Resolve",
+                badge: "[Recommended]",
+                detail: `Pass conflict diff (${ctx.conflicts.slice(0, 3).join(", ")}) to parent agent`,
+              },
+              {
+                value: "inspect_diff",
+                label: "Inspect Diff",
+                badge: "[Preview]",
+                detail: `View unified diff from branch ${ctx.branch}`,
+              },
+              {
+                value: "keep",
+                label: "Keep Worktree (Manual)",
+                detail: `Preserve ${ctx.worktreePath} for manual merge`,
+              },
+              {
+                value: "discard",
+                label: "Discard Worktree",
+                badge: "[Delete]",
+                detail: "Delete conflicting worktree & branch permanently",
+              },
+            ],
+          };
+          render();
           return;
         }
         if (!chosen && (modalId === "permissions" || modalId === "permissions_action")) {
@@ -2307,6 +2688,56 @@ export async function startFullScreenTui(
       return;
     }
 
+    // 1b. Inline transcript search bar (`Ctrl+F`) owns typing until Esc closes it.
+    if (searchOpen) {
+      if (key?.name === "escape" || (key?.ctrl && key?.name === "c")) {
+        searchOpen = false;
+        render();
+        return;
+      }
+      if (key?.name === "return" || key?.name === "enter" || key?.name === "down") {
+        if (searchMatches.length > 0) {
+          const delta = key.shift ? -1 : 1;
+          searchActiveIdx = (searchActiveIdx + delta + searchMatches.length) % searchMatches.length;
+          recomputeSearchMatches(true);
+        }
+        render();
+        return;
+      }
+      if (key?.name === "up") {
+        if (searchMatches.length > 0) {
+          searchActiveIdx = (searchActiveIdx - 1 + searchMatches.length) % searchMatches.length;
+          recomputeSearchMatches(true);
+        }
+        render();
+        return;
+      }
+      if (key?.name === "backspace") {
+        searchQuery = searchQuery.slice(0, prevGraphemeOffset(searchQuery, searchQuery.length));
+        searchActiveIdx = 0;
+        recomputeSearchMatches(true);
+        render();
+        return;
+      }
+      if (key?.ctrl && key?.name === "u") {
+        searchQuery = "";
+        searchMatches = [];
+        searchActiveIdx = 0;
+        render();
+        return;
+      }
+      if (str && !key?.ctrl && !key?.meta) {
+        const printable = sanitizeTerminalText(str).replace(/[\x00-\x1f\x7f]/g, "");
+        if (printable) {
+          searchQuery += printable;
+          searchActiveIdx = 0;
+          recomputeSearchMatches(true);
+          render();
+        }
+      }
+      return;
+    }
+
     // Arrow scrolling works at all times (even while the agent is busy).
     // PageUp/PageDown are owned by the keymap so there is a single owner.
     if (
@@ -2343,6 +2774,27 @@ export async function startFullScreenTui(
       switch (action.type) {
         case "interrupt":
           activeAbort?.abort();
+          // Restore the first queued follow-up prompt into the composer if empty so typed text is never lost.
+          if (!promptQueue.isEmpty() && buffer.length === 0) {
+            const restored = promptQueue.shift();
+            if (restored) {
+              buffer = restored;
+              cursorPos = buffer.length;
+              notice =
+                promptQueue.size > 0
+                  ? `Interrupted — restored queued prompt (${promptQueue.size} still queued)`
+                  : "Interrupted — restored queued prompt to editor";
+              render();
+            }
+          }
+          return;
+
+        case "open_search":
+          openSearchBar();
+          return;
+
+        case "copy_code":
+          copyLastCodeBlockAction();
           return;
 
         case "scroll":
@@ -2751,7 +3203,26 @@ export async function startFullScreenTui(
         }
       }
       if (activeAbort !== null) {
-        notice = "Agent is busy — press Esc to interrupt first";
+        const queuedLine = buffer.trim();
+        if (!queuedLine) {
+          notice = "Agent is busy — type a follow-up prompt to queue, or press Esc to interrupt";
+          render();
+          return;
+        }
+        if (isImmediateOnlyCommand(queuedLine)) {
+          notice = `Interrupt active turn (Esc) before running ${queuedLine.split(/\s+/)[0]}`;
+          render();
+          return;
+        }
+        if (promptQueue.enqueue(queuedLine)) {
+          buffer = "";
+          cursorPos = 0;
+          inputSelection = null;
+          selectedSuggestionIdx = 0;
+          notice = `Queued follow-up (#${promptQueue.size}) — runs automatically when turn finishes`;
+        } else {
+          notice = `Prompt queue is full (max ${promptQueue.maxItems}) — use /queue clear`;
+        }
         render();
         return;
       }

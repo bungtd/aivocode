@@ -35,12 +35,18 @@ import {
 } from "./aivokey-client.js";
 import { interactiveSelect } from "./ui/select.js";
 import { AivoAgent } from "./agent.js";
+import { BudgetExceededError } from "./budget.js";
 import { ShellSandbox, type NetworkAccess, type SandboxMode } from "./sandbox.js";
 import { formatDetailedStatus, formatModelsTable, startInteractiveRepl } from "./repl.js";
 import { startFullScreenTui } from "./ui/fullscreen.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 import { EVENT_STREAM_VERSION, createJsonlEventSink, todoEvent, toolEndEvent } from "./events.js";
-import { Tracer, loadPersistedMetrics, persistMetricsSnapshot } from "./telemetry.js";
+import {
+  Tracer,
+  loadPersistedMetrics,
+  normalizeOtlpTracesUrl,
+  persistMetricsSnapshot,
+} from "./telemetry.js";
 import { checkForUpdate, formatUpdateNotice, runUpdate } from "./update.js";
 import { AGENT_TEAMS, type TeamId } from "./teams.js";
 import { SessionStore } from "./session.js";
@@ -104,6 +110,10 @@ export interface ParsedCliArgs {
   metricsProm?: boolean;
   /** `aivo update --check`: report the newest release without installing. */
   checkUpdate?: boolean;
+  /** `aivo update --dry-run`: preview manifest/checksum without downloading or installing. */
+  dryRun?: boolean;
+  /** `aivo update --allow-unverified`: allow installing from a manifest without SHA-256. */
+  allowUnverified?: boolean;
   /** `--trust-workspace`: explicitly trust workspace config/hooks/plugins/MCP/LSP for this invocation. */
   trustWorkspace?: boolean;
   /** Populated when a CLI flag has a missing or invalid value (fail-closed). */
@@ -126,6 +136,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let metricsJson = false;
   let metricsProm = false;
   let checkUpdate = false;
+  let dryRun = false;
+  let allowUnverified = false;
   let trustWorkspaceFlag = false;
   let parseError: string | undefined;
   let explicitPrompt: string | undefined;
@@ -275,8 +287,39 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       metricsJson = true;
     } else if (arg === "--metrics-prom") {
       metricsProm = true;
+    } else if (arg === "--max-cost-usd") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const usd = Number(taken.value);
+      if (Number.isFinite(usd) && usd > 0) {
+        cliConfig.budgets = { ...(cliConfig.budgets ?? {}), maxSessionCostUsd: usd };
+      } else if (!parseError) {
+        parseError = `Invalid --max-cost-usd '${taken.value}'. Expected a positive number (e.g. 0.50).`;
+      }
+    } else if (arg === "--max-turns") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const turns = Number.parseInt(taken.value, 10);
+      if (/^\d+$/.test(taken.value.trim()) && turns >= 1 && turns <= 200) {
+        cliConfig.budgets = { ...(cliConfig.budgets ?? {}), maxTurns: turns };
+      } else if (!parseError) {
+        parseError = `Invalid --max-turns '${taken.value}'. Expected an integer between 1 and 200.`;
+      }
+    } else if (arg === "--otlp-endpoint") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const normalized = normalizeOtlpTracesUrl(taken.value);
+      if (normalized) {
+        cliConfig.telemetry = { ...(cliConfig.telemetry ?? {}), otlpEndpoint: normalized };
+      } else if (!parseError) {
+        parseError = `Invalid --otlp-endpoint '${taken.value}'. Expected an http:// or https:// URL.`;
+      }
     } else if (arg === "--check") {
       checkUpdate = true;
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--allow-unverified") {
+      allowUnverified = true;
     } else if (arg === "--tools") {
       filterFlag = "--tools";
     } else if (arg === "--free") {
@@ -299,6 +342,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     tracePath,
     metricsJson,
     metricsProm,
+    dryRun,
+    allowUnverified,
     trustWorkspace: trustWorkspaceFlag,
     ...(parseError ? { parseError } : {}),
     cliConfig,
@@ -396,7 +441,7 @@ export interface RunCliOptions {
  * (the answer is cached next to the user config), never in CI or when the user
  * opted out, and never on a non-TTY stdout where it would corrupt piped output.
  */
-async function maybeUpdateNotice(
+async function checkAvailableUpdateVersion(
   parsed: ParsedCliArgs,
   options: { env?: Record<string, string | undefined>; fetchFn: typeof fetch; globalConfigPath?: string },
 ): Promise<string | null> {
@@ -411,10 +456,24 @@ async function maybeUpdateNotice(
       fetchFn: options.fetchFn,
       globalConfigPath: options.globalConfigPath,
     });
-    return formatUpdateNotice(status);
+    return status.updateAvailable && status.latest ? status.latest : null;
   } catch {
     return null;
   }
+}
+
+async function maybeUpdateNotice(
+  parsed: ParsedCliArgs,
+  options: { env?: Record<string, string | undefined>; fetchFn: typeof fetch; globalConfigPath?: string },
+): Promise<string | null> {
+  const latest = await checkAvailableUpdateVersion(parsed, options);
+  if (!latest) return null;
+  return formatUpdateNotice({
+    current: AIVO_CLIENT_VERSION,
+    latest,
+    updateAvailable: true,
+    fromCache: false,
+  });
 }
 
 async function readPipedStdin(): Promise<string> {
@@ -574,7 +633,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  aivo acp                      Run the Agent Client Protocol server (editor integration)",
         "  aivo metrics [--json]         Print Prometheus or JSON metrics for the current process",
         "  aivo trace <trace.jsonl>      Summarize or export a recorded trace (--json)",
-        "  aivo update [--check]         Upgrade to the newest release in place (no reinstall)",
+        "  aivo update [--check|--dry-run|--allow-unverified]  Verify SHA-256 & upgrade in place",
         "",
         c.bold("Flags:"),
         `  -m, --model <id>              Canonical model ID (default: ${DEFAULT_MODEL})`,
@@ -602,6 +661,9 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  --events-json                 Newline-delimited JSON event stream (headless/CI)",
         "  --full-output                 Include full tool output in --events-json",
         "  --trace <path>                Write JSONL execution trace to file",
+        "  --otlp-endpoint <url>         Export spans live via OTLP/HTTP (or OTEL_EXPORTER_OTLP_ENDPOINT)",
+        "  --max-cost-usd <usd>          Stop/confirm when cumulative session cost hits USD cap",
+        "  --max-turns <n>               Stop/confirm when steps reach N (1..200)",
         "  --metrics-json / --metrics-prom  Print collected metrics after run",
       ].join("\n"),
     );
@@ -611,6 +673,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   if (parsed.command === "update") {
     const { code } = await runUpdate({
       checkOnly: parsed.checkUpdate,
+      dryRun: parsed.dryRun,
+      allowUnverified: parsed.allowUnverified,
       json: parsed.json,
       currentVersion: AIVO_CLIENT_VERSION,
       fetchFn,
@@ -1144,11 +1208,25 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     ? createJsonlEventSink((line) => writeOut(line.replace(/\n$/, "")))
     : null;
   const streamStartMs = Date.now();
+  const otlpEndpoint = config.telemetry?.otlpEndpoint;
   const traceEnabled =
-    Boolean(parsed.tracePath) || Boolean(parsed.metricsJson) || Boolean(parsed.metricsProm);
+    Boolean(parsed.tracePath) ||
+    Boolean(parsed.metricsJson) ||
+    Boolean(parsed.metricsProm) ||
+    Boolean(otlpEndpoint);
   const tracer = new Tracer({
     enabled: traceEnabled,
     jsonlPath: parsed.tracePath,
+    ...(otlpEndpoint
+      ? {
+          otlp: {
+            endpoint: otlpEndpoint,
+            headers: config.telemetry?.otlpHeaders,
+            serviceName: config.telemetry?.serviceName,
+            fetchFn,
+          },
+        }
+      : {}),
   });
 
   const isEphemeralCommand = parsed.command === "status" || parsed.command === "config";
@@ -1263,6 +1341,16 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           process.stderr.write(`\n${c.amber(`⚡ ${sanitizeTerminalText(msg)}`)}\n`);
         }
       },
+      onBudgetWarning: (warn) => {
+        if (emitEvent) {
+          emitEvent({
+            type: "budget_warning",
+            reason: warn.reason,
+            pct: warn.pct,
+            message: warn.message,
+          });
+        }
+      },
       confirmAction: async (description) => {
         if (emitEvent || parsed.json || !stdin.isTTY) return false;
         turnSpinner.stop();
@@ -1351,6 +1439,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     } finally {
       turnSpinner.stop();
       closeThinkingBlock();
+      await agent.tracer.flush();
       persistMetricsSnapshot(agent.metrics);
       agent.backgroundJobs.stopAll();
       agent.dispose();
@@ -1383,6 +1472,34 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       try {
         res = await agent.runUserPrompt(parsed.prompt);
       } catch (err) {
+        if (err instanceof BudgetExceededError) {
+          flushTextStream();
+          emitEvent?.({
+            type: "budget_exceeded",
+            reason: err.info.reason,
+            spentMicro: err.info.spentMicro.toString(),
+            limitMicro: err.info.limitMicro?.toString() ?? null,
+            steps: err.info.steps,
+            maxTurns: err.info.maxTurns,
+            message: err.message,
+          });
+          if (parsed.json && !parsed.eventsJson) {
+            writeOut(
+              JSON.stringify({
+                error: err.message,
+                code: err.code,
+                reason: err.info.reason,
+                spentMicro: err.info.spentMicro.toString(),
+                limitMicro: err.info.limitMicro?.toString() ?? null,
+                steps: err.info.steps,
+                maxTurns: err.info.maxTurns,
+              }),
+            );
+          } else if (!parsed.eventsJson) {
+            writeErr(c.rose(`Budget exceeded: ${err.message}`));
+          }
+          return 2;
+        }
         emitEvent?.({
           type: "error",
           message: err instanceof Error ? err.message : String(err),
@@ -1436,17 +1553,12 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     } finally {
       turnSpinner.stop();
       closeThinkingBlock();
+      await agent.tracer.flush();
       persistMetricsSnapshot(agent.metrics);
       agent.backgroundJobs.stopAll();
       agent.dispose();
     }
   }
-
-  const updateNotice = await maybeUpdateNotice(parsed, {
-    env: opts.env,
-    fetchFn,
-    globalConfigPath: opts.globalConfigPath,
-  });
 
   if (parsed.command === "mini" || parsed.mini) {
     if ((!stdin.isTTY || !stdout.isTTY) && !opts.writeOut) {
@@ -1457,6 +1569,11 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       agent.dispose();
       return 1;
     }
+    const updateNotice = await maybeUpdateNotice(parsed, {
+      env: opts.env,
+      fetchFn,
+      globalConfigPath: opts.globalConfigPath,
+    });
     if (updateNotice) writeErr(c.amber(`◆ ${updateNotice}`));
     try {
       await startInteractiveRepl(
@@ -1469,6 +1586,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       return 0;
     } finally {
       turnSpinner.stop();
+      await agent.tracer.flush();
       persistMetricsSnapshot(agent.metrics);
       agent.backgroundJobs.stopAll();
       agent.dispose();
@@ -1487,17 +1605,25 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   const noKeyNotice = !config.apiKey
     ? "No AivoKey API key configured. Run `aivo login <key>` or use /login inside the TUI."
     : null;
+  // Launch update check asynchronously in the background so TUI startup is instant!
+  const checkUpdatePromise = checkAvailableUpdateVersion(parsed, {
+    env: opts.env,
+    fetchFn,
+    globalConfigPath: opts.globalConfigPath,
+  });
   try {
     await startFullScreenTui(
       agent,
       keyStatus,
       fetchFn,
       parsed.prompt,
-      [noKeyNotice, updateNotice].filter(Boolean).join(" · ") || null,
+      noKeyNotice,
+      { checkUpdatePromise },
     );
     return 0;
   } finally {
     turnSpinner.stop();
+    await agent.tracer.flush();
     persistMetricsSnapshot(agent.metrics);
     agent.backgroundJobs.stopAll();
     agent.dispose();

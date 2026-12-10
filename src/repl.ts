@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { emitKeypressEvents } from "node:readline";
 import { stdin, stdout } from "node:process";
 import { execShellCapture } from "./shell-util.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
+import { checkForUpdate, formatUpdateNotice } from "./update.js";
 import {
   isWorkspaceTrusted,
   listTrustedWorkspaces,
@@ -205,7 +207,9 @@ export async function handleSlashCommand(
           `${c.cyan("│")}  ${c.bold(c.amber("Alt+U / Alt+J"))}      ${c.slate("Inspect subagent runs (Alt+U) or background terminal jobs (Alt+J)")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+P"))}             ${c.slate("Open the full command palette")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+O"))}             ${c.slate("Toggle expanded tool-call outputs / thinking view")}`,
-          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+Y / Ctrl+X"))}    ${c.slate("Copy last answer/code (Ctrl+Y) or clear/cut input (Ctrl+X)")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+F"))}             ${c.slate("Search transcript live (Enter next · Shift+Enter prev · Esc close)")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+Y / Alt+C"))}     ${c.slate("Copy last answer (Ctrl+Y) or last code block (Alt+C)")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+X / Ctrl+U"))}    ${c.slate("Cut input (Ctrl+X) or clear input line (Ctrl+U)")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+B"))}             ${c.slate("Toggle the telemetry sidebar")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+E"))}             ${c.slate("Cycle Reasoning Effort live: off → minimal → low → medium → high → xhigh → max")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+W"))}             ${c.slate("Cycle AivoKey Wire live: chat → messages → responses")}`,
@@ -1390,8 +1394,129 @@ export async function handleSlashCommand(
       };
     }
 
+    case "/budget": {
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      const sub = (tokens[0] ?? "status").toLowerCase();
+      const spentMicro = BigInt(agent.session.totalCostMicro || "0");
+      if (sub === "status" || sub === "") {
+        const capStr = agent.budget.limitCostMicro !== null
+          ? formatMicroUsd(agent.budget.limitCostMicro)
+          : "unlimited";
+        const turnsStr = agent.budget.limitTurns !== null
+          ? `${agent.budget.limitTurns} steps`
+          : "unlimited (default 30)";
+        const pct =
+          agent.budget.limitCostMicro && agent.budget.limitCostMicro > 0n
+            ? ` (${Math.round((Number(spentMicro) / Number(agent.budget.limitCostMicro)) * 100)}%)`
+            : "";
+        return {
+          output: [
+            `${c.cyan("◆")} ${c.bold("Session Budget Guardrails")}`,
+            `  ${c.slate("Spent       :")} ${c.white(formatMicroUsd(spentMicro))}${pct}`,
+            `  ${c.slate("Cost cap    :")} ${c.emerald(capStr)}`,
+            `  ${c.slate("Max turns   :")} ${c.emerald(turnsStr)}`,
+            `  ${c.slate("Warn at     :")} ${Math.round(agent.budget.warnAtRatio * 100)}%`,
+            `  ${c.dim("Usage: /budget <usd> | /budget turns <n> | /budget off")}`,
+          ].join("\n"),
+        };
+      }
+      if (sub === "off" || sub === "clear" || sub === "unlimited") {
+        agent.budget.clearLimits();
+        return { output: `${c.emerald("✓")} Session cost and turn budget caps removed.` };
+      }
+      if (sub === "turns" || sub === "steps") {
+        const rawN = tokens[1] ?? "";
+        if (rawN.toLowerCase() === "off") {
+          agent.budget.setMaxTurns(null);
+          return { output: `${c.emerald("✓")} Turn cap cleared.` };
+        }
+        const n = Number.parseInt(rawN, 10);
+        if (!/^\d+$/.test(rawN) || n < 1 || n > 200) {
+          return { output: c.rose("Usage: /budget turns <1..200|off>") };
+        }
+        agent.budget.setMaxTurns(n);
+        return { output: `${c.emerald("✓")} Per-prompt turn cap set to ${n} steps.` };
+      }
+      const usd = Number(sub.replace(/^\$/, ""));
+      if (!Number.isFinite(usd) || usd <= 0) {
+        return { output: c.rose("Usage: /budget <usd> | /budget turns <n> | /budget off") };
+      }
+      agent.budget.setCostCapUsd(usd);
+      return {
+        output: `${c.emerald("✓")} Session cost cap set to ${formatMicroUsd(agent.budget.limitCostMicro!)} (spent: ${formatMicroUsd(spentMicro)}).`,
+      };
+    }
+
+    case "/update": {
+      const status = await checkForUpdate({
+        currentVersion: AIVO_CLIENT_VERSION,
+        fetchFn,
+        intervalMs: 0,
+      });
+      const notice = formatUpdateNotice(status);
+      if (notice) {
+        return {
+          output: `${c.amber("◆")} ${notice}\n  ${c.dim("Run `aivo update --dry-run` to inspect SHA-256 checksum first.")}`,
+        };
+      }
+      if (status.latest) {
+        return {
+          output: `${c.emerald("✓")} AivoCode v${status.current} is up to date (latest: v${status.latest}).`,
+        };
+      }
+      return {
+        output: c.slate(
+          `Could not reach https://aivokey.dev/cli/update.json right now (current: v${status.current}).`,
+        ),
+      };
+    }
+
+    case "/find": {
+      return {
+        output: c.slate(
+          "Transcript search (`Ctrl+F` / `/find <query>`) is available in the full-screen TUI Studio (`aivo`).",
+        ),
+      };
+    }
+
+    case "/queue": {
+      return {
+        output: c.slate(
+          "Follow-up prompt queue is available in the full-screen TUI Studio (`aivo`). Type and press Enter while the agent is busy.",
+        ),
+      };
+    }
+
     case "/copy": {
       const { copyTextToSystemClipboard, extractLastCodeBlock } = await import("./ui/fullscreen.js");
+      const mode = arg.trim().toLowerCase();
+      if (mode === "diff") {
+        let diffOut = spawnSync("git", ["diff"], {
+          cwd: agent.config.cwd,
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 10_000,
+          maxBuffer: 8 * 1024 * 1024,
+        }).stdout ?? "";
+        if (!diffOut.trim()) {
+          diffOut = spawnSync("git", ["diff", "--cached"], {
+            cwd: agent.config.cwd,
+            encoding: "utf8",
+            windowsHide: true,
+            timeout: 10_000,
+            maxBuffer: 8 * 1024 * 1024,
+          }).stdout ?? "";
+        }
+        if (!diffOut.trim()) {
+          return { output: c.slate("No uncommitted git diff to copy.") };
+        }
+        const ok = copyTextToSystemClipboard(diffOut);
+        return {
+          output: ok
+            ? `${c.emerald("✓")} Copied git diff (${diffOut.split(/\r?\n/).length} lines, ${diffOut.length} chars) to system clipboard!`
+            : c.rose("Failed to access system clipboard."),
+        };
+      }
       const lastAssistant = [...agent.session.messages]
         .reverse()
         .find((m) => m.role === "assistant" && m.content.trim().length > 0);
@@ -1399,13 +1524,13 @@ export async function handleSlashCommand(
         return { output: c.slate("No assistant response to copy yet.") };
       }
       const targetText =
-        arg.toLowerCase() === "code"
+        mode === "code"
           ? extractLastCodeBlock(lastAssistant.content)
           : lastAssistant.content;
       const ok = copyTextToSystemClipboard(targetText);
       return {
         output: ok
-          ? `${c.emerald("✓")} Copied ${arg.toLowerCase() === "code" ? "last code block" : "last response"} (${targetText.length} chars) to system clipboard!`
+          ? `${c.emerald("✓")} Copied ${mode === "code" ? "last code block" : "last response"} (${targetText.length} chars) to system clipboard!`
           : c.rose("Failed to access system clipboard."),
       };
     }

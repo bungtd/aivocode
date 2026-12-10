@@ -52,8 +52,25 @@ import {
   type CustomCommand,
 } from "./hooks.js";
 import { PluginRuntime } from "./plugins.js";
-import { withWorktree, worktreeChanges } from "./worktree.js";
+import { removeWorktree, withWorktree, worktreeChanges } from "./worktree.js";
 import { MetricsRegistry, Tracer, globalMetrics } from "./telemetry.js";
+import {
+  BudgetExceededError,
+  BudgetTracker,
+  type BudgetExceededInfo,
+} from "./budget.js";
+
+export type WorktreeConflictResolution = "ask_agent" | "keep" | "discard";
+
+export interface WorktreeConflictContext {
+  subagentId: string;
+  subagentName: string;
+  branch: string;
+  worktreePath: string;
+  conflicts: string[];
+  diffPreview: string;
+  summary: string;
+}
 
 export interface SubagentRunRecord {
   id: string;
@@ -61,6 +78,16 @@ export interface SubagentRunRecord {
   description: string;
   model: string;
   status: "running" | "completed" | "error";
+  startedAt?: number;
+  endedAt?: number;
+  activeTool?: string | null;
+  toolCallsCount?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  costMicro?: bigint;
+  worktreeBranch?: string;
+  worktreePath?: string;
+  worktreeConflicts?: string[];
   logs: string[];
 }
 
@@ -83,6 +110,10 @@ export interface AgentCallbacks {
   ) => void;
   onTodoUpdate?: (todos: TodoItem[]) => void;
   onNotice?: (message: string) => void;
+  onBudgetWarning?: (warning: { reason: "cost" | "turns"; pct: number; message: string }) => void;
+  onBudgetExceeded?: (info: BudgetExceededInfo) => Promise<"continue" | "unlimited" | "stop">;
+  onWorktreeConflict?: (ctx: WorktreeConflictContext) => Promise<WorktreeConflictResolution>;
+  onSubagentUpdate?: (runs: readonly SubagentRunRecord[]) => void;
   confirmAction?: (description: string) => Promise<boolean>;
   confirmActionChoice?: (description: string) => Promise<"yes" | "always" | "no">;
   chooseStrategy?: (decision: {
@@ -188,6 +219,7 @@ export class AivoAgent {
   readonly plugins: PluginRuntime;
   readonly tracer: Tracer;
   readonly metrics: MetricsRegistry;
+  readonly budget: BudgetTracker;
   private pluginTools: Array<{
     spec: ToolSpec;
     handler: (args: Record<string, unknown>) => Promise<ToolExecutionResult>;
@@ -317,6 +349,7 @@ export class AivoAgent {
     this.customAgents = loadCustomAgents(this.config.cwd, { includeWorkspace: workspaceTrusted });
     this.tracer = opts.tracer ?? new Tracer({ enabled: false });
     this.metrics = opts.metrics ?? globalMetrics;
+    this.budget = new BudgetTracker(this.isSubagent ? undefined : this.config.budgets);
     this.session =
       opts.session ??
       this.sessionStore.createSession({
@@ -860,9 +893,22 @@ export class AivoAgent {
             description: _stage.title,
             model: stageModel,
             status: "running",
+            startedAt: Date.now(),
+            activeTool: null,
+            toolCallsCount: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            costMicro: 0n,
+            ...(workflowWorktree?.info
+              ? {
+                  worktreeBranch: workflowWorktree.info.branch,
+                  worktreePath: workflowWorktree.info.path,
+                }
+              : {}),
             logs: [`Stage: ${_stage.title}`, `Objective: ${_stage.objective}`],
           };
           this.subagentRuns.push(subRecord);
+          this.callbacks.onSubagentUpdate?.(this.subagentRuns);
           const stageSpan = this.tracer.startSpan(`stage.${role.badge ?? role.id}`, {
             kind: "subagent",
             parent: workflowSpan,
@@ -916,8 +962,16 @@ export class AivoAgent {
             callbacks: {
               ...this.callbacks,
               onToolCall: (name, args) => {
+                subRecord.activeTool = name;
+                subRecord.toolCallsCount = (subRecord.toolCallsCount ?? 0) + 1;
                 subRecord.logs.push(`▸ ${name}(${JSON.stringify(args).slice(0, 80)})`);
+                this.callbacks.onSubagentUpdate?.(this.subagentRuns);
                 this.callbacks.onToolCall?.(name, args);
+              },
+              onToolResult: (name, output, isErr, details, args) => {
+                subRecord.activeTool = null;
+                this.callbacks.onSubagentUpdate?.(this.subagentRuns);
+                this.callbacks.onToolResult?.(name, output, isErr, details, args);
               },
               onTextDelta: (d) => {
                 this.callbacks.onTextDelta?.(d);
@@ -934,8 +988,14 @@ export class AivoAgent {
             totalCostMicro += res.turnCostMicro;
             totalCacheSavedMicro += res.turnCacheSavedMicro;
             this.addSessionUsage(res.turnUsage, res.turnCostMicro);
+            subRecord.inputTokens = (subRecord.inputTokens ?? 0) + res.turnUsage.inputTokens;
+            subRecord.outputTokens = (subRecord.outputTokens ?? 0) + res.turnUsage.outputTokens;
+            subRecord.costMicro = (subRecord.costMicro ?? 0n) + res.turnCostMicro;
+            subRecord.activeTool = null;
+            subRecord.endedAt = Date.now();
             subRecord.status = "completed";
             subRecord.logs.push("", "--- Final Stage Output ---", res.finalText);
+            this.callbacks.onSubagentUpdate?.(this.subagentRuns);
             stageSpan.setAttribute("stage.cost_micro", res.turnCostMicro.toString());
             stageSpan.setAttribute("stage.output_tokens", res.turnUsage.outputTokens);
             stageSpan.end();
@@ -943,8 +1003,11 @@ export class AivoAgent {
           } catch (err) {
             stageSpan.fail(err);
             stageSpan.end();
+            subRecord.activeTool = null;
+            subRecord.endedAt = Date.now();
             subRecord.status = "error";
             subRecord.logs.push(`Error: ${err instanceof Error ? err.message : String(err)}`);
+            this.callbacks.onSubagentUpdate?.(this.subagentRuns);
             throw err;
           } finally {
             stageAgent.dispose();
@@ -959,10 +1022,36 @@ export class AivoAgent {
           }
         }
         const merged = workflowWorktree.finish();
-        if (merged.conflicts.length > 0) {
-          this.callbacks.onNotice?.(
-            `Worktree merge conflicts in ${merged.conflicts.slice(0, 5).join(", ")} — ${merged.summary}`,
-          );
+        if (merged.conflicts.length > 0 && workflowWorktree.info) {
+          const lastSub = this.subagentRuns[this.subagentRuns.length - 1];
+          if (lastSub) {
+            lastSub.worktreeConflicts = merged.conflicts;
+            this.callbacks.onSubagentUpdate?.(this.subagentRuns);
+          }
+          if (this.callbacks.onWorktreeConflict) {
+            const choice = await this.callbacks.onWorktreeConflict({
+              subagentId: lastSub?.id ?? `workflow_${team.id}`,
+              subagentName: team.name,
+              branch: merged.branch ?? workflowWorktree.info.branch,
+              worktreePath: merged.worktreePath ?? workflowWorktree.info.path,
+              conflicts: merged.conflicts,
+              diffPreview: merged.diffPreview ?? "",
+              summary: merged.summary,
+            });
+            if (choice === "discard") {
+              removeWorktree(workflowWorktree.info, true);
+              if (lastSub) lastSub.worktreeConflicts = undefined;
+              this.callbacks.onNotice?.("Workflow worktree discarded by user.");
+            } else {
+              this.callbacks.onNotice?.(
+                `Worktree merge conflicts in ${merged.conflicts.slice(0, 5).join(", ")} — ${merged.summary}`,
+              );
+            }
+          } else {
+            this.callbacks.onNotice?.(
+              `Worktree merge conflicts in ${merged.conflicts.slice(0, 5).join(", ")} — ${merged.summary}`,
+            );
+          }
         }
       }
     } catch (err) {
@@ -1323,9 +1412,16 @@ export class AivoAgent {
               description,
               model: subModel,
               status: "running",
+              startedAt: Date.now(),
+              activeTool: null,
+              toolCallsCount: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              costMicro: 0n,
               logs: [`Task: ${description}`, `Model: ${subModel} (effort: ${subEffort})`, ""],
             };
             this.subagentRuns.push(subRecord);
+            this.callbacks.onSubagentUpdate?.(this.subagentRuns);
             this.callbacks.onNotice?.(
               `Spawning ${agent} subagent [${subRecord.id} · ${subModel}]: ${description}`,
             );
@@ -1337,10 +1433,13 @@ export class AivoAgent {
               ? withWorktree({ cwd: this.config.cwd, label: `subagent-${agent}` })
               : null;
             if (worktree?.info) {
+              subRecord.worktreeBranch = worktree.info.branch;
+              subRecord.worktreePath = worktree.info.path;
               subRecord.logs.push(
                 `Worktree: ${worktree.info.path} (branch ${worktree.info.branch})`,
                 "",
               );
+              this.callbacks.onSubagentUpdate?.(this.subagentRuns);
             }
 
             const effectivePrompt = customDef?.systemPrompt
@@ -1383,12 +1482,17 @@ export class AivoAgent {
                 confirmAction: this.callbacks.confirmAction,
                 confirmActionChoice: this.callbacks.confirmActionChoice,
                 onToolCall: (tName, tArgs) => {
+                  subRecord.activeTool = tName;
+                  subRecord.toolCallsCount = (subRecord.toolCallsCount ?? 0) + 1;
                   subRecord.logs.push(`▸ ${tName}(${JSON.stringify(tArgs).slice(0, 80)})`);
+                  this.callbacks.onSubagentUpdate?.(this.subagentRuns);
                 },
                 onToolResult: (tName, tOut, isErr) => {
+                  subRecord.activeTool = null;
                   subRecord.logs.push(
                     `  ${isErr ? "✗" : "✓"} ${tName}: ${tOut.split(/\r?\n/)[0]?.slice(0, 100) ?? ""}`,
                   );
+                  this.callbacks.onSubagentUpdate?.(this.subagentRuns);
                 },
               },
             });
@@ -1401,6 +1505,10 @@ export class AivoAgent {
               totalCostMicro += subRes.turnCostMicro;
               totalCacheSavedMicro += subRes.turnCacheSavedMicro;
               this.addSessionUsage(subRes.turnUsage, subRes.turnCostMicro);
+              subRecord.inputTokens = (subRecord.inputTokens ?? 0) + subRes.turnUsage.inputTokens;
+              subRecord.outputTokens = (subRecord.outputTokens ?? 0) + subRes.turnUsage.outputTokens;
+              subRecord.costMicro = (subRecord.costMicro ?? 0n) + subRes.turnCostMicro;
+              let conflictInstruction = "";
               if (worktree) {
                 if (worktree.info) {
                   for (const relChanged of worktreeChanges(worktree.info)) {
@@ -1410,21 +1518,64 @@ export class AivoAgent {
                 const merged = worktree.finish();
                 subRecord.logs.push("", "--- Worktree merge ---", merged.summary);
                 if (merged.conflicts.length > 0) {
-                  this.callbacks.onNotice?.(
-                    `Worktree merge conflicts in ${merged.conflicts.slice(0, 5).join(", ")} (subagent ${subRecord.id})`,
-                  );
+                  subRecord.worktreeConflicts = merged.conflicts;
+                  this.callbacks.onSubagentUpdate?.(this.subagentRuns);
+                  if (this.callbacks.onWorktreeConflict && worktree.info) {
+                    const resolution = await this.callbacks.onWorktreeConflict({
+                      subagentId: subRecord.id,
+                      subagentName: subRecord.name,
+                      branch: merged.branch ?? worktree.info.branch,
+                      worktreePath: merged.worktreePath ?? worktree.info.path,
+                      conflicts: merged.conflicts,
+                      diffPreview: merged.diffPreview ?? "",
+                      summary: merged.summary,
+                    });
+                    if (resolution === "discard") {
+                      removeWorktree(worktree.info, true);
+                      subRecord.worktreeConflicts = undefined;
+                      subRecord.logs.push("Worktree discarded by user.");
+                      conflictInstruction =
+                        "\n\n[WORKTREE CONFLICT — DISCARDED BY USER]\n" +
+                        "The user discarded the conflicting worktree changes. Do not reapply them unless asked.";
+                    } else if (resolution === "ask_agent") {
+                      subRecord.logs.push("User requested parent agent to resolve conflicts.");
+                      conflictInstruction =
+                        "\n\n[WORKTREE CONFLICT — USER REQUESTED RESOLUTION]\n" +
+                        `Conflicted files: ${merged.conflicts.join(", ")}\n` +
+                        `Preserved branch: ${worktree.info.branch}\n` +
+                        `Preserved worktree path: ${worktree.info.path}\n` +
+                        "Inspect the primary workspace files and the preserved worktree diff below, then carefully merge the intended edits cleanly:\n" +
+                        "```diff\n" +
+                        (merged.diffPreview ?? "").slice(0, 6000) +
+                        "\n```";
+                    } else {
+                      this.callbacks.onNotice?.(
+                        `Worktree kept for manual resolution: ${worktree.info.path} (branch ${worktree.info.branch})`,
+                      );
+                    }
+                  } else {
+                    this.callbacks.onNotice?.(
+                      `Worktree merge conflicts in ${merged.conflicts.slice(0, 5).join(", ")} (subagent ${subRecord.id})`,
+                    );
+                  }
                 }
               }
+              subRecord.activeTool = null;
+              subRecord.endedAt = Date.now();
               subRecord.status = "completed";
               subRecord.logs.push("", "--- Subagent Report ---", subRes.finalText);
-              return subRes.finalText || "(subagent completed with no output)";
+              this.callbacks.onSubagentUpdate?.(this.subagentRuns);
+              return (subRes.finalText || "(subagent completed with no output)") + conflictInstruction;
             } catch (err) {
               if (worktree) {
                 worktree.abort();
                 subRecord.logs.push("", "--- Worktree aborted (error/cancel) ---");
               }
+              subRecord.activeTool = null;
+              subRecord.endedAt = Date.now();
               subRecord.status = "error";
               subRecord.logs.push(`Error: ${err instanceof Error ? err.message : String(err)}`);
+              this.callbacks.onSubagentUpdate?.(this.subagentRuns);
               throw err;
             } finally {
               subAgent.dispose();
@@ -1447,9 +1598,60 @@ export class AivoAgent {
     let initialStepEffort: string | null = null;
 
     try {
-      while (steps < this.maxSteps) {
+      while (steps < Math.max(this.maxSteps, this.budget.limitTurns ?? 0)) {
         if (signal?.aborted) {
           throw new Error("Generation interrupted by user.");
+        }
+        // Budget guardrail check before launching the next model step.
+        if (!this.isSubagent) {
+          const sessionCostNow = BigInt(this.session.totalCostMicro || "0");
+          const budgetCheck = this.budget.check(sessionCostNow, steps);
+          if (budgetCheck.status === "warn") {
+            turnSpan.addEvent("budget.warning", {
+              reason: budgetCheck.reason,
+              pct: budgetCheck.pct,
+            });
+            this.metrics.increment(
+              "aivo_budget_warnings_total",
+              { reason: budgetCheck.reason },
+              "Budget warning thresholds crossed",
+            );
+            this.callbacks.onBudgetWarning?.({
+              reason: budgetCheck.reason,
+              pct: budgetCheck.pct,
+              message: budgetCheck.message,
+            });
+            this.callbacks.onNotice?.(budgetCheck.message);
+          } else if (budgetCheck.status === "exceeded") {
+            turnSpan.addEvent("budget.exceeded", {
+              reason: budgetCheck.info.reason,
+              spent_micro: budgetCheck.info.spentMicro.toString(),
+              steps: budgetCheck.info.steps,
+            });
+            this.metrics.increment(
+              "aivo_budget_exceeded_total",
+              { reason: budgetCheck.info.reason },
+              "Budget limits exceeded",
+            );
+            if (this.callbacks.onBudgetExceeded) {
+              const decision = await this.callbacks.onBudgetExceeded(budgetCheck.info);
+              if (decision === "continue") {
+                this.budget.extend(budgetCheck.info.reason, sessionCostNow, steps);
+                this.callbacks.onNotice?.("Budget extended — continuing turn.");
+              } else if (decision === "unlimited") {
+                this.budget.clearLimits();
+                this.callbacks.onNotice?.("Session budget cap removed — continuing turn.");
+              } else {
+                this.callbacks.onNotice?.(budgetCheck.info.summary);
+                if (!finalText) {
+                  finalText = `Stopped turn: ${budgetCheck.info.summary}`;
+                }
+                break;
+              }
+            } else {
+              throw new BudgetExceededError(budgetCheck.info);
+            }
+          }
         }
         steps++;
         this.pruneOldImagePayloads();
@@ -1575,6 +1777,29 @@ export class AivoAgent {
         totalCacheSavedMicro += stepCost.cacheSavedMicro;
 
         this.addSessionUsage(stepRes.usage, stepCost.costMicro);
+
+        // Emit one-time warning immediately if this step crossed the budget warning ratio.
+        if (!this.isSubagent) {
+          const postCost = BigInt(this.session.totalCostMicro || "0");
+          const postCheck = this.budget.check(postCost, steps);
+          if (postCheck.status === "warn") {
+            turnSpan.addEvent("budget.warning", {
+              reason: postCheck.reason,
+              pct: postCheck.pct,
+            });
+            this.metrics.increment(
+              "aivo_budget_warnings_total",
+              { reason: postCheck.reason },
+              "Budget warning thresholds crossed",
+            );
+            this.callbacks.onBudgetWarning?.({
+              reason: postCheck.reason,
+              pct: postCheck.pct,
+              message: postCheck.message,
+            });
+            this.callbacks.onNotice?.(postCheck.message);
+          }
+        }
 
         this.session.messages.push({
           role: "assistant",

@@ -30,7 +30,9 @@ export type HotkeyAction =
   | { type: "interrupt" }
   | { type: "clear_input" }
   | { type: "copy" }
+  | { type: "copy_code" }
   | { type: "cut" }
+  | { type: "open_search" }
   | { type: "cycle_model" }
   | { type: "cycle_mode" }
   | { type: "cycle_effort" }
@@ -101,7 +103,9 @@ export function resolveHotkey(
 
   if (ctx.busy) {
     if (name === "escape" || (ctrl && name === "c")) return { type: "interrupt" };
-    // Monitoring stays reachable while the agent works.
+    // Monitoring, searching, and copying stay reachable while the agent works.
+    if (ctrl && name === "f") return { type: "open_search" };
+    if (meta && name === "c") return { type: "copy_code" };
     if (meta && name === "u") return { type: "open_modal", modal: "subagents" };
     if (meta && name === "j") return { type: "open_modal", modal: "jobs" };
     if (ctrl && name === "b") return { type: "toggle_sidebar" };
@@ -112,6 +116,7 @@ export function resolveHotkey(
   }
 
   // Editor and inspector modals.
+  if (ctrl && name === "f") return { type: "open_search" };
   if (ctrl && name === "k") return { type: "open_modal", modal: "model" };
   if (ctrl && name === "g") return { type: "open_modal", modal: "subagent_roles" };
   if (ctrl && name === "o") return { type: "open_modal", modal: "config" };
@@ -122,10 +127,11 @@ export function resolveHotkey(
   if (meta && name === "j") return { type: "open_modal", modal: "jobs" };
 
   // Input and clipboard. Ctrl+U keeps its readline meaning (clear the line) in
-  // both composers; subagent inspection is Alt+U.
+  // both composers; subagent inspection is Alt+U; quick code copy is Alt+C.
   if (ctrl && name === "u") return ctx.hasInput ? { type: "clear_input" } : null;
   if (ctrl && name === "b") return { type: "toggle_sidebar" };
   if (ctrl && name === "y") return { type: "copy" };
+  if (meta && name === "c") return { type: "copy_code" };
   if (ctrl && name === "x") return { type: "cut" };
   if (name === "f2" && ctx.hasCatalog) return { type: "cycle_model" };
 

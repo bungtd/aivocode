@@ -8,7 +8,7 @@
 import { formatCompactTokens } from "./theme.js";
 import { sanitizeTerminalText } from "./theme.js";
 import type { AivoModelInfo, KeyInspectStatus } from "../aivokey-client.js";
-import { filterEligibleModelsForAccount } from "../aivokey-client.js";
+import { filterEligibleModelsForAccount, formatMicroUsd } from "../aivokey-client.js";
 import type { BackgroundJob } from "../background-jobs.js";
 import { AGENT_TEAMS, getAgentTeam, type TeamId } from "../teams.js";
 import type { SubagentRunRecord } from "../agent.js";
@@ -73,14 +73,37 @@ export function buildSessionOptions(
   }));
 }
 
-/** Subagent run rows. */
-export function buildSubagentOptions(runs: SubagentRunRecord[]): ModalOption[] {
-  return runs.map((r) => ({
-    value: r.id,
-    label: `${r.id} · ${r.name}`,
-    badge: `[${r.status.toUpperCase()} · ${r.model}]`,
-    detail: r.description,
-  }));
+/** Subagent run rows with live elapsed duration, active tool, cost, and conflict indicators. */
+export function buildSubagentOptions(
+  runs: SubagentRunRecord[],
+  nowMs: number = Date.now(),
+): ModalOption[] {
+  return runs.map((r) => {
+    const end = r.endedAt ?? nowMs;
+    const elapsedSec =
+      typeof r.startedAt === "number" && r.startedAt > 0
+        ? `${Math.max(0, (end - r.startedAt) / 1000).toFixed(1)}s`
+        : "";
+    const statusTag =
+      r.worktreeConflicts && r.worktreeConflicts.length > 0
+        ? "CONFLICT"
+        : r.status.toUpperCase();
+    const costTag =
+      typeof r.costMicro === "bigint" && r.costMicro > 0n ? formatMicroUsd(r.costMicro) : "";
+    const badgeParts = [statusTag, r.model, elapsedSec, costTag].filter(Boolean);
+    const toolMeta =
+      r.status === "running" && r.activeTool
+        ? `▸ ${r.activeTool} · `
+        : (r.toolCallsCount ?? 0) > 0
+          ? `${r.toolCallsCount} tools · `
+          : "";
+    return {
+      value: r.id,
+      label: `${r.id} · ${r.name}`,
+      badge: `[${badgeParts.join(" · ")}]`,
+      detail: `${toolMeta}${r.description}`,
+    };
+  });
 }
 
 /** Background job rows. */
