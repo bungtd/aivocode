@@ -31,35 +31,41 @@ export const c = {
 
 export function stripAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex
-  return text.replace(/\x1b\[[0-9;]*m/g, "");
+  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
 }
 
 /**
- * Removes terminal control sequences (OSC, CSI, two-char escapes) and control characters
- * from untrusted text (model output, file contents, tool arguments) before it is printed.
- * App-generated SGR styling must be applied *after* this function.
+ * Removes terminal control sequences (OSC, DCS/APC/PM/SOS, CSI, two-char escapes) and
+ * C0/C1 control characters from untrusted text (model output, file contents, tool arguments)
+ * before it is printed. App-generated SGR styling must be applied *after* this function.
  */
 export function sanitizeTerminalText(text: string): string {
   return text
     // OSC: ESC ] ... BEL or ST
     // eslint-disable-next-line no-control-regex
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    // DCS (P), SOS (X), PM (^), APC (_): ESC [PX^_] ... ST
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)/g, "")
     // CSI (including SGR): ESC [ parameters final-byte
     // eslint-disable-next-line no-control-regex
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
     // Two-character escapes (e.g. ESC 7, ESC c)
     // eslint-disable-next-line no-control-regex
     .replace(/\x1b[@-_]/g, "")
-    // C0 controls except tab/newline, plus DEL
+    // C0 controls except tab/newline, DEL, and 8-bit C1 controls (0x80-0x9f)
     // eslint-disable-next-line no-control-regex
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
 }
+
+const MAX_PENDING_ESCAPE_CHARS = 256;
 
 function isIncompleteEscape(tail: string): boolean {
   if (!tail.startsWith("\x1b")) return false;
+  if (tail.length > MAX_PENDING_ESCAPE_CHARS) return false;
   if (tail.length === 1) return true;
-  if (tail[1] === "]") {
-    // OSC terminates with BEL or ST (ESC \).
+  if (tail[1] === "]" || tail[1] === "P" || tail[1] === "X" || tail[1] === "^" || tail[1] === "_") {
+    // OSC / DCS / APC terminate with BEL or ST (ESC \).
     return !tail.includes("\x07") && !tail.includes("\x1b\\");
   }
   if (tail[1] === "[") {
@@ -81,10 +87,15 @@ export function createTerminalSanitizer(): {
   return {
     push(chunk: string): string {
       pending += chunk;
-      const lastEsc = pending.lastIndexOf("\x1b");
+      // Search backward for the earliest ESC that begins an incomplete escape sequence
+      // (important when OSC ends with ESC \ split across chunks, where lastIndexOf finds the ST's ESC!).
       let cut = pending.length;
-      if (lastEsc !== -1 && isIncompleteEscape(pending.slice(lastEsc))) {
-        cut = lastEsc;
+      const searchFrom = Math.max(0, pending.length - MAX_PENDING_ESCAPE_CHARS);
+      for (let idx = pending.indexOf("\x1b", searchFrom); idx !== -1; idx = pending.indexOf("\x1b", idx + 1)) {
+        if (isIncompleteEscape(pending.slice(idx))) {
+          cut = idx;
+          break;
+        }
       }
       const ready = pending.slice(0, cut);
       pending = pending.slice(cut);
@@ -125,9 +136,13 @@ export function truncateVisible(text: string, width: number): string {
   return truncated ? `${head}\x1b[0m…` : head;
 }
 
+// eslint-disable-next-line no-control-regex
+const CSI_AT_START_RE = /^\x1b\[[0-?]*[ -/]*[@-~]/;
+
 /**
- * Slices ANSI-styled text to at most `width` display cells, preserving escape
- * sequences and never splitting a grapheme cluster.
+ * Slices ANSI-styled text to at most `width` display cells, preserving SGR escape
+ * sequences and never splitting a grapheme cluster. Safe against non-SGR CSI and
+ * lone ESC bytes (never enters an infinite loop).
  *
  * Returns `truncated: true` when content was dropped, so callers can decide how
  * to signal that (ellipsis, ellipsis prefix for horizontal scroll, ...).
@@ -144,15 +159,21 @@ export function sliceToWidth(
   // Walk ANSI runs and plain runs separately so escape bytes never count.
   let i = 0;
   while (i < text.length) {
-    if (text[i] === "\x1b" && text[i + 1] === "[") {
-      const end = text.indexOf("m", i);
-      if (end !== -1) {
-        result += text.slice(i, end + 1);
-        i = end + 1;
+    if (text[i] === "\x1b") {
+      const csiMatch = CSI_AT_START_RE.exec(text.slice(i));
+      if (csiMatch) {
+        // Preserve SGR (`...m`) styling sequences; drop non-SGR CSI sequences safely.
+        if (csiMatch[0].endsWith("m")) {
+          result += csiMatch[0];
+        }
+        i += csiMatch[0].length;
         continue;
       }
+      // Malformed / lone ESC byte: skip it so the loop always makes forward progress!
+      i += 1;
+      continue;
     }
-    const nextEsc = text.indexOf("\x1b[", i);
+    const nextEsc = text.indexOf("\x1b", i);
     const plainEnd = nextEsc === -1 ? text.length : nextEsc;
     const plain = text.slice(i, plainEnd);
     for (const cluster of graphemes(plain)) {
@@ -220,12 +241,16 @@ export function getGitBranchLabel(cwd: string): string {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1500,
+      windowsHide: true,
     }).trim();
     if (!branch) return "";
     const status = execSync("git status --porcelain", {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1500,
+      windowsHide: true,
     }).trim();
     return status.length > 0 ? `${branch}*` : branch;
   } catch {
@@ -252,7 +277,7 @@ export function renderHeaderBanner(opts: HeaderBannerOptions): string {
   const inner = width - 4;
 
   const boxRow = (content: string) =>
-    `${c.slate("│")} ${padEndVisible(content, inner)} ${c.slate("│")}`;
+    `${c.slate("│")} ${padEndVisible(truncateVisible(content, inner), inner)} ${c.slate("│")}`;
 
   const top = `${c.slate("╭" + "─".repeat(width - 2) + "╮")}`;
   const divider = `${c.slate("├" + "─".repeat(width - 2) + "┤")}`;
@@ -459,6 +484,7 @@ export class TerminalSpinner {
     this.active = true;
     this.render();
     this.timer = setInterval(() => this.render(), 80);
+    (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
   update(label: string): void {
@@ -471,9 +497,12 @@ export class TerminalSpinner {
     const frame = SPINNER_FRAMES[this.frameIdx % SPINNER_FRAMES.length]!;
     this.frameIdx++;
     const elapsed = ((Date.now() - this.startedAt) / 1000).toFixed(1);
-    process.stderr.write(
-      `\r\x1b[2K${c.cyan(frame)} ${c.slate(sanitizeTerminalText(this.label))} ${c.dim(`(${elapsed}s)`)}`,
+    const maxCols = Math.max(20, (process.stderr.columns || 80) - 2);
+    const line = truncateVisible(
+      `${c.cyan(frame)} ${c.slate(sanitizeTerminalText(this.label))} ${c.dim(`(${elapsed}s)`)}`,
+      maxCols,
     );
+    process.stderr.write(`\r\x1b[2K${line}`);
   }
 
   stop(): void {

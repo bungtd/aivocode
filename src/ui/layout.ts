@@ -89,7 +89,9 @@ export function computeComposerLayout(
 ): ComposerLayout {
   const lineMeta = buildInputLineMeta(buffer);
   const activeLineIdx = activeInputLineIndex(lineMeta, cursorPos);
-  const { lines: visibleLines } = visibleInputWindow(lineMeta, activeLineIdx);
+  // Clamp visible input rows so header + body (min 4) + chrome + input never exceed `rows`.
+  const maxInputForViewport = Math.max(1, Math.min(MAX_INPUT_ROWS, rows - CHROME_ROWS - 4));
+  const { lines: visibleLines } = visibleInputWindow(lineMeta, activeLineIdx, maxInputForViewport);
   const bodyHeight = Math.max(4, rows - CHROME_ROWS - visibleLines.length);
   // Row 1..2 header, 3..(2+bodyHeight) body, (3+bodyHeight) composer top,
   // then the input lines, then the bottom border and footer bar.
@@ -170,7 +172,7 @@ export function scrollWindow(
 export function inputOffsetFromMouse(
   x: number,
   y: number,
-  cols: number,
+  _cols: number,
   layout: ComposerLayout,
 ): number {
   const rowIdx = Math.max(0, Math.min(layout.visibleLines.length - 1, y - layout.firstInputRowY));

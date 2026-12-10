@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -30,6 +30,66 @@ export function generateSessionId(): string {
 
 export function defaultSessionsDir(): string {
   return join(homedir(), ".aivokey", "sessions");
+}
+
+function safeNonNegCount(val: unknown): number {
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
+}
+
+function safeCostMicroString(val: unknown): string {
+  const str = String(val ?? "0").trim();
+  return /^\d+$/.test(str) ? str : "0";
+}
+
+function readSessionSummaryFromFile(filePath: string): { firstLine: string; messageCount: number } | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let firstLine = "";
+    let foundFirstLine = false;
+    let nonEmptyLines = 0;
+    let currentLineHasContent = false;
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      if (!foundFirstLine) {
+        const nlIdx = buf.indexOf(0x0a, 0);
+        if (nlIdx !== -1 && nlIdx < bytesRead) {
+          firstLine += buf.subarray(0, nlIdx).toString("utf8");
+          foundFirstLine = true;
+        } else {
+          // Guard against corrupt multi-MB first line without newline.
+          if (firstLine.length < 64 * 1024) {
+            firstLine += buf.subarray(0, bytesRead).toString("utf8");
+          }
+        }
+      }
+      for (let i = 0; i < bytesRead; i++) {
+        const b = buf[i]!;
+        if (b === 0x0a) {
+          if (currentLineHasContent) nonEmptyLines++;
+          currentLineHasContent = false;
+        } else if (b !== 0x0d && b !== 0x20 && b !== 0x09) {
+          currentLineHasContent = true;
+        }
+      }
+    }
+    if (currentLineHasContent) nonEmptyLines++;
+    if (nonEmptyLines === 0) return null;
+    return {
+      firstLine: firstLine.replace(/\r$/, "").trim(),
+      messageCount: Math.max(0, nonEmptyLines - 1),
+    };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 export class SessionStore {
@@ -65,6 +125,9 @@ export class SessionStore {
 
   private filePath(id: string): string {
     const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!safeId) {
+      throw new Error(`Invalid session ID: ${JSON.stringify(id)}`);
+    }
     return join(this.dir, `${safeId}.jsonl`);
   }
 
@@ -79,7 +142,12 @@ export class SessionStore {
   }
 
   loadSession(id: string): AivoSession | null {
-    const path = this.filePath(id);
+    let path: string;
+    try {
+      path = this.filePath(id);
+    } catch {
+      return null;
+    }
     if (!existsSync(path)) return null;
     try {
       const lines = readFileSync(path, "utf8")
@@ -114,11 +182,11 @@ export class SessionStore {
         wire: (meta.wire === "messages" || meta.wire === "responses" ? meta.wire : "chat") as AivoWire,
         cwd: String(meta.cwd ?? process.cwd()),
         parentSessionId: typeof meta.parentSessionId === "string" ? meta.parentSessionId : null,
-        totalInputTokens: Number(meta.totalInputTokens ?? 0),
-        totalOutputTokens: Number(meta.totalOutputTokens ?? 0),
-        totalCacheReadTokens: Number(meta.totalCacheReadTokens ?? 0),
-        totalCacheWriteTokens: Number(meta.totalCacheWriteTokens ?? 0),
-        totalCostMicro: String(meta.totalCostMicro ?? "0"),
+        totalInputTokens: safeNonNegCount(meta.totalInputTokens),
+        totalOutputTokens: safeNonNegCount(meta.totalOutputTokens),
+        totalCacheReadTokens: safeNonNegCount(meta.totalCacheReadTokens),
+        totalCacheWriteTokens: safeNonNegCount(meta.totalCacheWriteTokens),
+        totalCostMicro: safeCostMicroString(meta.totalCostMicro),
         messages,
       };
     } catch {
@@ -142,7 +210,12 @@ export class SessionStore {
 
   /** Removes a saved session file. Returns false when it did not exist. */
   deleteSession(id: string): boolean {
-    const path = this.filePath(id);
+    let path: string;
+    try {
+      path = this.filePath(id);
+    } catch {
+      return false;
+    }
     if (!existsSync(path)) return false;
     try {
       rmSync(path, { force: true });
@@ -159,13 +232,11 @@ export class SessionStore {
     for (const f of files) {
       const id = f.replace(/\.jsonl$/, "");
       try {
-        const lines = readFileSync(join(this.dir, f), "utf8")
-          .split(/\r?\n/)
-          .filter((l) => l.trim().length > 0);
-        if (lines.length === 0) continue;
+        const summary = readSessionSummaryFromFile(join(this.dir, f));
+        if (!summary) continue;
         let meta: Record<string, unknown> = {};
         try {
-          meta = JSON.parse(lines[0]!) as Record<string, unknown>;
+          meta = JSON.parse(summary.firstLine) as Record<string, unknown>;
         } catch {
           meta = {};
         }
@@ -180,12 +251,12 @@ export class SessionStore {
           cwd: String(meta.cwd ?? process.cwd()),
           parentSessionId:
             typeof meta.parentSessionId === "string" ? meta.parentSessionId : null,
-          totalInputTokens: Number(meta.totalInputTokens ?? 0),
-          totalOutputTokens: Number(meta.totalOutputTokens ?? 0),
-          totalCacheReadTokens: Number(meta.totalCacheReadTokens ?? 0),
-          totalCacheWriteTokens: Number(meta.totalCacheWriteTokens ?? 0),
-          totalCostMicro: String(meta.totalCostMicro ?? "0"),
-          messageCount: Math.max(0, lines.length - 1),
+          totalInputTokens: safeNonNegCount(meta.totalInputTokens),
+          totalOutputTokens: safeNonNegCount(meta.totalOutputTokens),
+          totalCacheReadTokens: safeNonNegCount(meta.totalCacheReadTokens),
+          totalCacheWriteTokens: safeNonNegCount(meta.totalCacheWriteTokens),
+          totalCostMicro: safeCostMicroString(meta.totalCostMicro),
+          messageCount: summary.messageCount,
         });
       } catch {
         // Skip unreadable/corrupt session files.

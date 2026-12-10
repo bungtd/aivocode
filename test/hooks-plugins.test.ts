@@ -265,7 +265,12 @@ describe("Plugin runtime", () => {
       "utf8",
     );
 
-    const runtime = new PluginRuntime({ cwd: workspace });
+    const untrustedRuntime = new PluginRuntime({ cwd: workspace });
+    await untrustedRuntime.ensureLoaded();
+    expect(untrustedRuntime.loaded).not.toContain("demo");
+    expect(untrustedRuntime.skippedWorkspacePlugins.length).toBeGreaterThan(0);
+
+    const runtime = new PluginRuntime({ cwd: workspace, allowWorkspacePlugins: true });
     await runtime.ensureLoaded();
     expect(runtime.loaded).toContain("demo");
     expect(runtime.errors).toEqual([]);
@@ -311,7 +316,7 @@ describe("Plugin runtime", () => {
       "utf8",
     );
 
-    const runtime = new PluginRuntime({ cwd: workspace });
+    const runtime = new PluginRuntime({ cwd: workspace, allowWorkspacePlugins: true });
     await runtime.ensureLoaded();
     const extraTools = await runtime.getExtraTools();
 
@@ -388,7 +393,7 @@ describe("Plugin runtime", () => {
       "utf8",
     );
 
-    const runtime = new PluginRuntime({ cwd: workspace });
+    const runtime = new PluginRuntime({ cwd: workspace, allowWorkspacePlugins: true });
     await runtime.ensureLoaded();
     expect(runtime.loaded).toContain("good");
     expect(runtime.errors.join(" ")).toContain("broken.mjs");

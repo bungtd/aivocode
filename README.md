@@ -1,4 +1,4 @@
-# AivoCode (`aivocode` / `aivo`) v1.1.2
+# AivoCode (`aivocode` / `aivo`) v1.2.0
 
 **AivoCode (`aivo`)** adalah Full-Screen AI Coding Studio & Agent Harness di terminal yang dirancang khusus untuk ekosistem **AivoKey** (`https://api.aivokey.dev`).
 
@@ -20,15 +20,15 @@ aivo doctor
 Atau dari tarball rilis:
 
 ```bash
-npm install -g --force https://aivokey.dev/cli/download/aivocode-1.1.2.tgz
+npm install -g --force https://aivokey.dev/cli/download/aivocode-1.2.0.tgz
 ```
 
 Konfigurasi disimpan di `~/.aivokey/config.json` (permission `0600`). Key juga dapat diberikan lewat `AIVOKEY_API_KEY`.
-Project dapat menimpa sebagian setting melalui `.aivokey.json` di root workspace; **jangan menaruh API key di file project yang di-commit**.
+Project dapat menimpa sebagian setting melalui `.aivokey.json` di root workspace; **API key di `.aivokey.json` selalu diabaikan** (kredensial hanya disimpan di config global), dan opsi yang dapat mengeksekusi kode/mengubah gateway (`baseUrl`, `mcpServers`, `lspServers`, `hooks`, `plugins`, `skills`, `mode`, `sandbox`, `permissions`) hanya aktif setelah workspace dipercaya lewat `aivo trust` atau `--trust-workspace`.
 
 ---
 
-## Fitur Utama AivoCode v1.1
+## Fitur Utama AivoCode v1.2
 ### 1. Full-Screen Alt-Buffer TUI Studio (100% Viewport Terminal)
 - Menggunakan **Alternate Screen Buffer (`\x1b[?1049h`)** yang mengisi **100% lebar × tinggi (`columns × rows`)** terminal Anda dan otomatis menyesuaikan ukuran saat window di-resize.
 - **Split-Pane Studio Layout:**
@@ -44,12 +44,15 @@ Project dapat menimpa sebagian setting melalui `.aivokey.json` di root workspace
 | Tombol | Fungsi |
 |---|---|
 | **`Shift+Tab`** / **`Ctrl+T`** | Memutar mode izin secara *live*: `AUTO (Build)` → `PLAN (Architect)` → `SAFE (Confirm)` |
-| **`Ctrl+K`** | Membuka **Interactive Model Switcher Modal** (43+ model live AivoKey) |
+| **`Ctrl+K`** | Membuka **Interactive Model Switcher Modal** (model live AivoKey, default `deepseek-v4.1-flash`) |
+| **`Ctrl+O`** | Membuka **Settings & Configuration Center** (`/config`) |
 | **`Ctrl+G`** | Memilih model untuk subagent & role spesialis |
 | **`Ctrl+R`** | Membuka **Session Switcher** (berpindah & melanjutkan sesi tersimpan) |
 | **`Alt+U`** | Inspeksi subagent: daftar run, log, dan output |
 | **`Alt+J`** | Inspeksi background terminal job (log, kill, relaunch) |
 | **`Ctrl+U`** | Menghapus baris input (sama seperti `readline`; tidak membuka panel) |
+| **`Ctrl+Y`** | Menyalin respons asisten terakhir (atau teks input yang terseleksi) ke clipboard |
+| **`Ctrl+X`** | Memotong (*cut*) teks input yang terseleksi ke clipboard |
 | **`Ctrl+A`** | Membuka **Specialist Agent Team & Workflow Modal** |
 | **`Ctrl+P`** | Membuka **Command Palette Modal** (semua perintah & aksi) |
 | **`Ctrl+E`** | Memutar *Reasoning Effort* secara *live* (`off` → `minimal` → `low` → `medium` → `high` → `xhigh` → `max`) |
@@ -330,6 +333,14 @@ aivo workflow "Buat script Blender Python meja kayu low-poly" --team blender3d
 
 # 5. Perintah one-shot cepat
 aivo -p "Analisa @src/agent.ts#1-60"
+
+# 6. Manajemen trust workspace, konfigurasi, dan pembaruan
+aivo trust                     # Percayai workspace aktif (mengizinkan hooks/MCP/LSP/plugins repo)
+aivo trust list                # Daftar workspace yang dipercaya
+aivo trust revoke              # Cabut kepercayaan workspace aktif
+aivo config                    # Inspeksi konfigurasi efektif
+aivo update                    # Periksa & pasang versi terbaru
+aivo run "cek test" --trust-workspace --trace trace.jsonl --metrics-prom
 ```
 
 ---
@@ -340,11 +351,13 @@ aivo -p "Analisa @src/agent.ts#1-60"
 |---|---|
 | `AIVOKEY_API_KEY` | API key AivoKey (menimpa config file) |
 | `AIVOKEY_BASE_URL` / `GATEWAY_URL` | Origin gateway alternatif |
-| `AIVOKEY_MODEL`, `AIVOKEY_FAST_MODEL` | Model utama / subagent |
+| `AIVOKEY_MODEL`, `AIVOKEY_FAST_MODEL` | Model utama / subagent (default `deepseek-v4.1-flash`) |
 | `AIVOKEY_WIRE` | `chat`, `messages`, atau `responses` |
 | `AIVOKEY_REASONING_EFFORT`, `AIVOKEY_SUBAGENT_EFFORT` | Effort reasoning |
 | `AIVOKEY_MODE` | `auto`, `plan`, atau `safe` |
 | `AIVOKEY_WEB_SEARCH` | `1`/`0` untuk mengaktifkan web search client-side |
+| `AIVO_DISABLE_OS_SANDBOX` | `1` untuk menonaktifkan OS shell sandbox (path policy tetap aktif) |
+| `AIVO_DISABLE_WORKTREES` | `1` untuk menonaktifkan isolasi git worktree subagent |
 | `AIVO_NO_UPDATE_CHECK` | Nonaktifkan pemeriksaan update harian |
 | `AIVO_ALLOW_PRIVATE_FETCH` | Izinkan `web_fetch` ke localhost/IP privat (default: diblokir) |
 
@@ -352,9 +365,10 @@ aivo -p "Analisa @src/agent.ts#1-60"
 
 ## Batasan & Keamanan
 
+- **Workspace Trust Gate:** Repo yang belum dipercaya hanya menerapkan setting aman dari `.aivokey.json` (seperti `model`, `wire`, `team`). Setting berbahaya (`baseUrl`, `mcpServers`, `lspServers`, `hooks`, `plugins`, `skills`, `mode`, `sandbox`, `permissions`) dilewati sampai pengguna menyetujuinya via `aivo trust`, `/trust`, atau `--trust-workspace`.
 - Mode default adalah `auto` (agent dapat menulis file dan menjalankan shell). Gunakan `--mode safe` atau `--mode plan` untuk pekerjaan yang berisiko.
 - `run_shell`/background job/MCP stdio memakai environment yang sudah dibersihkan: variabel sensitif tidak diwariskan, dan `AIVOKEY_API_KEY` selalu diblokir. Secret yang memang diperlukan harus diizinkan eksplisit lewat `permissions.env` atau `mcpServers.<name>.env`.
-- `web_fetch` memblokir localhost/IP privat secara default (SSRF guard). Override dengan `AIVO_ALLOW_PRIVATE_FETCHCH=1` untuk dev server lokal.
+- `web_fetch` memblokir localhost/IP privat secara default (SSRF guard). Override dengan `AIVO_ALLOW_PRIVATE_FETCH=1` untuk dev server lokal.
 - Review-Fix Gate default menggunakan audit statis (anti-slop, JSON, referensi asset HTML). Reviewer model sungguhan hanya berjalan bila `reviewerModel` dikonfigurasi.
 - Snapshot `/undo` dipersist per sesi di `~/.aivokey/checkpoints/<sessionId>` (maks. 30 turn / 256 MiB, otomatis dipangkas), sehingga undo tetap tersedia setelah CLI di-restart. Gunakan git untuk rewind jangka panjang.
 - Background job dipersist per sesi di `~/.aivokey/jobs/<sessionId>` (maks. 50 job). Job yang prosesnya mati saat CLI keluar ditandai `lost` dan bisa dilanjutkan dengan `/jobs restart <id>`.

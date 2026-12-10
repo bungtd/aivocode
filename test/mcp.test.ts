@@ -549,7 +549,7 @@ describe("MCP client: stdio, resources, permissions and config", () => {
         "utf8",
       );
       const lines: string[] = [];
-      const code = await runCli(["mcp", "--json"], {
+      const code = await runCli(["mcp", "--json", "--trust-workspace"], {
         cwd: dir,
         globalConfigPath: join(dir, "config.json"),
         env: {},
@@ -614,7 +614,19 @@ describe("MCP client: stdio, resources, permissions and config", () => {
       const globalConfig = loadUserConfig(globalPath);
       expect(globalConfig.mcpServers?.global?.command).toBe("node");
 
-      const resolved = resolveConfig({ cwd: dir, globalConfigPath: globalPath, env: {} });
+      // Untrusted workspace must NOT load workspace mcpServers by default.
+      const untrusted = resolveConfig({ cwd: dir, globalConfigPath: globalPath, env: {} });
+      expect(Object.keys(untrusted.mcpServers ?? {}).sort()).toEqual(["global", "shared"]);
+      expect(untrusted.mcpServers?.shared?.command).toBe("old");
+      expect(untrusted.untrustedWorkspaceItems?.some((s) => s.includes("mcpServers"))).toBe(true);
+
+      // Explicitly trusted workspace merges workspace mcpServers.
+      const resolved = resolveConfig({
+        cwd: dir,
+        globalConfigPath: globalPath,
+        env: {},
+        trustWorkspace: true,
+      });
       expect(Object.keys(resolved.mcpServers ?? {}).sort()).toEqual([
         "global",
         "shared",

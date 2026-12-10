@@ -61,14 +61,31 @@ export class SelfLearningMemory {
       this.entries = [];
       for (const line of lines) {
         try {
-          const entry = JSON.parse(line) as MemoryEntry;
+          const entry = JSON.parse(line) as Partial<MemoryEntry>;
           if (
             entry &&
             typeof entry.id === "string" &&
             typeof entry.title === "string" &&
             typeof entry.content === "string"
           ) {
-            this.entries.push(entry);
+            const tags = Array.isArray(entry.tags)
+              ? entry.tags
+                  .filter((t): t is string => typeof t === "string")
+                  .map((t) => t.toLowerCase().trim())
+                  .filter(Boolean)
+              : [];
+            const nowFallback = new Date(0).toISOString();
+            this.entries.push({
+              id: entry.id,
+              category: entry.category ?? "workflow",
+              title: entry.title,
+              content: entry.content,
+              tags,
+              projectScope: typeof entry.projectScope === "string" ? entry.projectScope : "global",
+              createdAt: typeof entry.createdAt === "string" ? entry.createdAt : nowFallback,
+              updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : nowFallback,
+              useCount: typeof entry.useCount === "number" && Number.isFinite(entry.useCount) ? entry.useCount : 1,
+            });
           }
         } catch {
           // Keep the healthy entries even if one line was truncated by an interrupted write.
@@ -80,7 +97,10 @@ export class SelfLearningMemory {
   }
 
   private save(): void {
-    const payload = this.entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+    const payload =
+      this.entries.length > 0
+        ? this.entries.map((e) => JSON.stringify(e)).join("\n") + "\n"
+        : "";
     writeFileAtomic(this.filePath, payload, 0o600);
   }
 
@@ -91,9 +111,14 @@ export class SelfLearningMemory {
     tags?: string[];
     projectScope?: string;
   }): MemoryEntry {
+    // Re-read from disk before mutating so concurrent sessions do not overwrite each other.
+    this.load();
     const now = new Date().toISOString();
     const scope = (input.projectScope ?? "global").trim() || "global";
     const normTitle = input.title.trim().toLowerCase();
+    const normTags = input.tags
+      ? [...new Set(input.tags.map((t) => t.toLowerCase().trim()).filter(Boolean))]
+      : undefined;
 
     const existing = this.entries.find(
       (e) =>
@@ -104,7 +129,7 @@ export class SelfLearningMemory {
     if (existing) {
       existing.category = input.category;
       existing.content = input.content.trim();
-      existing.tags = input.tags ?? existing.tags;
+      if (normTags) existing.tags = normTags;
       existing.updatedAt = now;
       existing.useCount += 1;
       this.save();
@@ -116,7 +141,7 @@ export class SelfLearningMemory {
       category: input.category,
       title: input.title.trim(),
       content: input.content.trim(),
-      tags: (input.tags ?? []).map((t) => t.toLowerCase().trim()).filter(Boolean),
+      tags: normTags ?? [],
       projectScope: scope,
       createdAt: now,
       updatedAt: now,
@@ -129,6 +154,7 @@ export class SelfLearningMemory {
   }
 
   recall(query: string, projectScope: string = "global", limit: number = 5): MemoryEntry[] {
+    this.load();
     if (this.entries.length === 0) return [];
     const qTokens = new Set(tokenize(query));
     if (qTokens.size === 0) {
@@ -140,28 +166,25 @@ export class SelfLearningMemory {
 
     const scored: Array<{ entry: MemoryEntry; score: number }> = [];
     for (const entry of this.entries) {
-      if (
-        entry.projectScope !== "global" &&
-        projectScope !== "global" &&
-        entry.projectScope !== projectScope
-      ) {
+      if (entry.projectScope !== "global" && entry.projectScope !== projectScope) {
         continue;
       }
 
-      let score = 0;
-      const hayTokens = tokenize(`${entry.title} ${entry.content} ${entry.tags.join(" ")}`);
+      let lexicalScore = 0;
+      const hayTokens = new Set(tokenize(`${entry.title} ${entry.content} ${entry.tags.join(" ")}`));
       for (const t of hayTokens) {
-        if (qTokens.has(t)) score += 3;
+        if (qTokens.has(t)) lexicalScore += 3;
       }
       for (const tag of entry.tags) {
-        if (qTokens.has(tag)) score += 5;
+        if (qTokens.has(tag)) lexicalScore += 5;
       }
+      if (lexicalScore === 0) continue;
+
+      let score = lexicalScore;
       if (entry.projectScope === projectScope) score += 2;
       if (entry.category === "preference") score += 1;
 
-      if (score > 0) {
-        scored.push({ entry, score });
-      }
+      scored.push({ entry, score });
     }
 
     scored.sort(
@@ -181,10 +204,12 @@ export class SelfLearningMemory {
   }
 
   listAll(): MemoryEntry[] {
+    this.load();
     return [...this.entries];
   }
 
   forget(id: string): boolean {
+    this.load();
     const before = this.entries.length;
     this.entries = this.entries.filter((e) => e.id !== id);
     if (this.entries.length !== before) {

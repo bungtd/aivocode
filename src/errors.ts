@@ -91,29 +91,69 @@ export function determineRecoveryAction(
   if (code === "upstream_spend_limit_reached") return "switch_model";
   if (code === "model_not_in_plan" || status === 403) return "switch_model_or_fallback";
   if (code === "not_found" || status === 404) return "check_model_or_url";
-  if (code === "rate_limited" || code === "upstream_rate_limited" || status === 429) {
+  if (
+    code === "rate_limited" ||
+    code === "upstream_rate_limited" ||
+    code === "rate_limit_error" ||
+    code === "overloaded_error" ||
+    status === 429 ||
+    status === 529
+  ) {
     return "wait_and_retry";
   }
   if (code === "no_supply") {
     // Per AivoKey spec: 503 no_supply WITH Retry-After is transient; WITHOUT Retry-After is permanent floor config mismatch
     return retryAfterS !== null ? "wait_and_retry" : "fail_fast";
   }
-  if (code === "auth_unavailable" || code === "upstream_error" || status === 502 || status === 503) {
+  if (
+    code === "auth_unavailable" ||
+    code === "upstream_error" ||
+    code === "stream_stalled" ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  ) {
     return "wait_and_retry";
   }
   return "fail_fast";
+}
+
+const MAX_RETRY_AFTER_S = 60;
+
+export function parseRetryAfterHeader(raw: string | null, nowMs: number = Date.now()): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum)) {
+    if (asNum <= 0) return null;
+    return Math.min(MAX_RETRY_AFTER_S, Math.ceil(asNum));
+  }
+  // RFC 9110 HTTP-date format (e.g. "Wed, 21 Oct 2026 07:28:00 GMT")
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedMs)) {
+    const deltaS = (parsedMs - nowMs) / 1000;
+    if (deltaS <= 0) return null;
+    return Math.min(MAX_RETRY_AFTER_S, Math.ceil(deltaS));
+  }
+  return null;
 }
 
 export async function parseAivoErrorResponse(res: Response): Promise<AivoApiError> {
   const status = res.status;
   const requestId = res.headers.get("x-air-request-id");
   const headerResetAt = res.headers.get("x-air-reset-at");
-  const retryAfterRaw = res.headers.get("retry-after");
-  const parsedRetry = retryAfterRaw !== null ? Number(retryAfterRaw) : NaN;
-  const retryAfterS =
-    Number.isFinite(parsedRetry) && parsedRetry > 0 ? Math.ceil(parsedRetry) : null;
+  const retryAfterS = parseRetryAfterHeader(res.headers.get("retry-after"));
 
-  let code = status === 401 ? "invalid_api_key" : status === 429 ? "rate_limited" : "unknown_error";
+  let code =
+    status === 401
+      ? "invalid_api_key"
+      : status === 429
+        ? "rate_limited"
+        : status === 529
+          ? "overloaded_error"
+          : "unknown_error";
   let type = "api_error";
   let message = `HTTP ${status} ${res.statusText || "Error"}`;
   let bodyResetAt: string | null = null;
@@ -126,8 +166,18 @@ export async function parseAivoErrorResponse(res: Response): Promise<AivoApiErro
         typeof parsed.error === "object" && parsed.error !== null
           ? (parsed.error as Record<string, unknown>)
           : parsed;
-      if (typeof errObj.code === "string" && errObj.code) code = errObj.code;
       if (typeof errObj.type === "string" && errObj.type) type = errObj.type;
+      if (typeof errObj.code === "string" && errObj.code) {
+        code = errObj.code;
+      } else if (
+        code === "unknown_error" &&
+        typeof errObj.type === "string" &&
+        errObj.type &&
+        errObj.type !== "error" &&
+        errObj.type !== "api_error"
+      ) {
+        code = errObj.type;
+      }
       if (typeof errObj.message === "string" && errObj.message) message = errObj.message;
       if (typeof errObj.reset_at === "string" && errObj.reset_at) bodyResetAt = errObj.reset_at;
     }

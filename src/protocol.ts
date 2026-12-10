@@ -65,9 +65,22 @@ function safeParseJsonObj(raw: string): Record<string, unknown> {
   if (!raw || !raw.trim()) return {};
   try {
     const parsed = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
     return {};
+  }
+}
+
+function isValidJsonObjectString(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
   }
 }
 
@@ -126,9 +139,12 @@ async function readWithIdleTimeout(
     return reader.read();
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const readPromise = reader.read();
+  // Prevent an unhandled rejection if the idle timeout rejects first and reader.read() rejects after abort.
+  readPromise.catch(() => {});
   try {
     return await Promise.race([
-      reader.read(),
+      readPromise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           onTimeout?.();
@@ -152,6 +168,18 @@ async function readWithIdleTimeout(
   }
 }
 
+function isCompleteSseJsonOrDone(payload: string): boolean {
+  if (payload === "[DONE]") return true;
+  const trimmed = payload.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function* iterateSseData(
   stream: ReadableStream<Uint8Array>,
   chunkIdleTimeoutMs: number = 90_000,
@@ -160,7 +188,18 @@ async function* iterateSseData(
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let dataLines: string[] = [];
   let lastDataAt = Date.now();
+
+  const flushDataLines = (): string | null => {
+    if (dataLines.length === 0) return null;
+    const payload = dataLines.join("\n").trim();
+    dataLines = [];
+    if (!payload) return null;
+    lastDataAt = Date.now();
+    return payload;
+  };
+
   try {
     while (true) {
       const elapsedSinceData = Date.now() - lastDataAt;
@@ -174,10 +213,42 @@ async function* iterateSseData(
       while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
         buffer = buffer.slice(newlineIdx + 1);
-        if (line.startsWith("data:")) {
-          const payload = line.slice(5).trim();
+        if (line === "") {
+          const payload = flushDataLines();
           if (payload) {
-            lastDataAt = Date.now();
+            yieldedData = true;
+            yield payload;
+          }
+          continue;
+        }
+        if (line.startsWith(":")) {
+          // SSE comment / keepalive
+          continue;
+        }
+        if (line.startsWith("data:")) {
+          const chunk = line.slice(5).replace(/^ /, "");
+          if (dataLines.length > 0 && isCompleteSseJsonOrDone(dataLines.join("\n"))) {
+            const payload = flushDataLines();
+            if (payload) {
+              yieldedData = true;
+              yield payload;
+            }
+          }
+          dataLines.push(chunk);
+          // Emit immediately when this single-line data frame is already complete JSON or [DONE]
+          // so streaming tokens have zero extra latency even when servers omit blank delimiters.
+          if (isCompleteSseJsonOrDone(dataLines.join("\n"))) {
+            const payload = flushDataLines();
+            if (payload) {
+              yieldedData = true;
+              yield payload;
+            }
+          }
+          continue;
+        }
+        if (line.startsWith("event:")) {
+          const payload = flushDataLines();
+          if (payload) {
             yieldedData = true;
             yield payload;
           }
@@ -197,11 +268,18 @@ async function* iterateSseData(
         });
       }
     }
-    const remaining = buffer.trim();
-    if (remaining.startsWith("data:")) {
-      const payload = remaining.slice(5).trim();
-      if (payload) yield payload;
+    // Flush trailing multibyte UTF-8 bytes from the decoder.
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split(/\r?\n/)) {
+        const line = rawLine.replace(/\r$/, "");
+        if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).replace(/^ /, ""));
+        }
+      }
     }
+    const tail = flushDataLines();
+    if (tail) yield tail;
   } finally {
     try {
       void reader.cancel().catch(() => {});
@@ -318,19 +396,26 @@ function buildAnthropicMessagesBody(opts: StreamTurnOptions): Record<string, unk
       const blocks =
         m.images && m.images.length > 0
           ? buildMultimodalContentForWire(m.content, m.images, "messages")
-          : [{ type: "text", text: m.content }];
+          : m.content
+            ? [{ type: "text", text: m.content }]
+            : [{ type: "text", text: " " }];
+      const filteredBlocks = blocks.filter(
+        (b) => !(b.type === "text" && typeof b.text === "string" && b.text.length === 0),
+      );
+      const finalBlocks =
+        filteredBlocks.length > 0 ? filteredBlocks : [{ type: "text", text: " " }];
       const prev = anthropicMessages[anthropicMessages.length - 1];
       if (prev && prev.role === "user" && Array.isArray(prev.content)) {
-        (prev.content as Array<Record<string, unknown>>).push(...blocks);
+        (prev.content as Array<Record<string, unknown>>).push(...finalBlocks);
       } else {
         anthropicMessages.push({
           role: "user",
-          content: blocks,
+          content: finalBlocks,
         });
       }
     } else if (m.role === "assistant") {
       const blocks: Array<Record<string, unknown>> = [];
-      if (m.content) {
+      if (m.content && m.content.length > 0) {
         blocks.push({ type: "text", text: m.content });
       }
       if (m.toolCalls) {
@@ -344,7 +429,12 @@ function buildAnthropicMessagesBody(opts: StreamTurnOptions): Record<string, unk
         }
       }
       if (blocks.length > 0) {
-        anthropicMessages.push({ role: "assistant", content: blocks });
+        const prev = anthropicMessages[anthropicMessages.length - 1];
+        if (prev && prev.role === "assistant" && Array.isArray(prev.content)) {
+          (prev.content as Array<Record<string, unknown>>).push(...blocks);
+        } else {
+          anthropicMessages.push({ role: "assistant", content: blocks });
+        }
       }
     } else if (m.role === "tool") {
       const last = anthropicMessages[anthropicMessages.length - 1];
@@ -487,185 +577,337 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
   const connectTimeout = opts.connectTimeoutMs ?? opts.chunkIdleTimeoutMs ?? 180_000;
   const idleTimeout = opts.chunkIdleTimeoutMs ?? 90_000;
   const connectAbort = new AbortController();
-  const onParentAbort = () => connectAbort.abort();
-  opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+  const onParentAbort = () => connectAbort.abort(opts.signal?.reason);
+  if (opts.signal?.aborted) {
+    connectAbort.abort(opts.signal.reason);
+  } else {
+    opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+  }
 
-  let connectTimer: ReturnType<typeof setTimeout> | undefined;
-  let res: Response;
   try {
-    res = await Promise.race([
-      fetchFn(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: opts.signal ?? connectAbort.signal,
-      }),
-      new Promise<never>((_, reject) => {
-        if (connectTimeout > 0) {
-          connectTimer = setTimeout(() => {
-            connectAbort.abort();
-            reject(
-              new AivoApiError({
-                status: 504,
-                code: "stream_stalled",
-                type: "upstream_error",
-                message: `Upstream connection timed out before response headers (${connectTimeout}ms)`,
-                requestId: null,
-                resetAt: null,
-                retryAfterS: 1,
-                recoveryAction: "wait_and_retry",
-              }),
-            );
-          }, connectTimeout);
-        }
-      }),
-    ]);
-  } finally {
-    if (connectTimer) clearTimeout(connectTimer);
-    opts.signal?.removeEventListener("abort", onParentAbort);
-  }
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    let res: Response;
+    const fetchPromise = fetchFn(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: connectAbort.signal,
+    });
+    // Avoid unhandled rejection if connectTimeout rejects the race first.
+    fetchPromise.catch(() => {});
+    try {
+      res = await Promise.race([
+        fetchPromise,
+        new Promise<never>((_, reject) => {
+          if (connectTimeout > 0) {
+            connectTimer = setTimeout(() => {
+              connectAbort.abort();
+              reject(
+                new AivoApiError({
+                  status: 504,
+                  code: "stream_stalled",
+                  type: "upstream_error",
+                  message: `Upstream connection timed out before response headers (${connectTimeout}ms)`,
+                  requestId: null,
+                  resetAt: null,
+                  retryAfterS: 1,
+                  recoveryAction: "wait_and_retry",
+                }),
+              );
+            }, connectTimeout);
+          }
+        }),
+      ]);
+    } finally {
+      if (connectTimer) clearTimeout(connectTimer);
+    }
 
-  if (!res.ok) {
-    throw await parseAivoErrorResponse(res);
-  }
+    if (!res.ok) {
+      throw await parseAivoErrorResponse(res);
+    }
 
-  const requestId = res.headers.get("x-air-request-id");
-  const resolvedModel = res.headers.get("x-air-model");
+    const requestId = res.headers.get("x-air-request-id");
+    const resolvedModel = res.headers.get("x-air-model");
 
-  if (!res.body) {
-    throw createStreamError(
-      "Upstream returned HTTP 200 but no response body for the streaming request",
-      "empty_stream",
-    );
-  }
+    if (!res.body) {
+      throw createStreamError(
+        "Upstream returned HTTP 200 but no response body for the streaming request",
+        "empty_stream",
+      );
+    }
 
-  let text = "";
-  let reasoning = "";
-  const usage: TurnUsageMetrics = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-  };
+    let text = "";
+    let reasoning = "";
+    const usage: TurnUsageMetrics = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    };
 
-  if (opts.wire === "chat") {
-    const toolMap = new Map<number, { id: string; name: string; args: string }>();
+    if (opts.wire === "chat") {
+      const toolMap = new Map<number, { id: string; name: string; args: string }>();
+      const toolIdToIdx = new Map<string, number>();
+      let truncatedByLength = false;
 
-    for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
-      if (data === "[DONE]") break;
-      let chunk: Record<string, unknown>;
-      try {
-        chunk = JSON.parse(data) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      if (chunk.error !== undefined || chunk.type === "error") {
-        const { message, code } = extractStreamErrorMessage(
-          chunk.error ?? chunk,
-          "Upstream chat stream returned an error event",
-        );
-        throw createStreamError(message, code);
-      }
-
-      const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
-      for (const ch of choices) {
-        const choice = typeof ch === "object" && ch !== null ? (ch as Record<string, unknown>) : {};
-        if (choice.finish_reason === "error") {
-          throw createStreamError("Upstream chat completion finished with finish_reason=error");
-        }
-        const delta = choice.delta as Record<string, unknown> | undefined;
-        if (!delta) continue;
-
-        const rDelta =
-          typeof delta.reasoning_content === "string"
-            ? delta.reasoning_content
-            : typeof delta.reasoning === "string"
-              ? delta.reasoning
-              : "";
-        if (rDelta) {
-          reasoning += rDelta;
-          opts.onReasoningDelta?.(rDelta);
+      for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
+        if (data === "[DONE]") break;
+        let chunk: Record<string, unknown>;
+        try {
+          chunk = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+          continue;
         }
 
-        if (typeof delta.content === "string" && delta.content) {
-          text += delta.content;
-          opts.onTextDelta?.(delta.content);
+        if (chunk.error !== undefined || chunk.type === "error") {
+          const { message, code } = extractStreamErrorMessage(
+            chunk.error ?? chunk,
+            "Upstream chat stream returned an error event",
+          );
+          throw createStreamError(message, code);
         }
 
-        if (Array.isArray(delta.tool_calls)) {
-          for (const rawTc of delta.tool_calls) {
-            if (typeof rawTc !== "object" || rawTc === null) continue;
-            const tc = rawTc as Record<string, unknown>;
-            const idx = typeof tc.index === "number" ? tc.index : 0;
-            let entry = toolMap.get(idx);
-            if (!entry) {
-              entry = { id: `call_${idx}`, name: "", args: "" };
-              toolMap.set(idx, entry);
-            }
-            if (typeof tc.id === "string" && tc.id) entry.id = tc.id;
-            const fn =
-              typeof tc.function === "object" && tc.function !== null
-                ? (tc.function as Record<string, unknown>)
-                : undefined;
-            if (fn) {
-              if (typeof fn.name === "string" && fn.name) {
-                entry.name += fn.name;
-                opts.onToolCallStart?.(entry.id, entry.name);
+        const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+        for (const ch of choices) {
+          const choice = typeof ch === "object" && ch !== null ? (ch as Record<string, unknown>) : {};
+          if (choice.finish_reason === "error") {
+            throw createStreamError("Upstream chat completion finished with finish_reason=error");
+          }
+          if (choice.finish_reason === "length") {
+            truncatedByLength = true;
+          }
+          const delta = choice.delta as Record<string, unknown> | undefined;
+          if (!delta) continue;
+
+          const rDelta =
+            typeof delta.reasoning_content === "string"
+              ? delta.reasoning_content
+              : typeof delta.reasoning === "string"
+                ? delta.reasoning
+                : "";
+          if (rDelta) {
+            reasoning += rDelta;
+            opts.onReasoningDelta?.(rDelta);
+          }
+
+          if (typeof delta.content === "string" && delta.content) {
+            text += delta.content;
+            opts.onTextDelta?.(delta.content);
+          }
+
+          if (Array.isArray(delta.tool_calls)) {
+            for (const rawTc of delta.tool_calls) {
+              if (typeof rawTc !== "object" || rawTc === null) continue;
+              const tc = rawTc as Record<string, unknown>;
+              let idx: number;
+              if (typeof tc.index === "number") {
+                idx = tc.index;
+              } else if (typeof tc.id === "string" && tc.id && toolIdToIdx.has(tc.id)) {
+                idx = toolIdToIdx.get(tc.id)!;
+              } else if (typeof tc.id === "string" && tc.id) {
+                idx = toolMap.size;
+                toolIdToIdx.set(tc.id, idx);
+              } else {
+                idx = Math.max(0, toolMap.size - 1);
               }
-              if (typeof fn.arguments === "string" && fn.arguments) {
-                entry.args += fn.arguments;
-                if (opts.onToolCallProgress) {
-                  const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
-                  const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
-                  const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
-                  const tail = entry.args
-                    .slice(-180)
-                    .replace(/\\n/g, " ↵ ")
-                    .replace(/\\"/g, '"');
-                  opts.onToolCallProgress(target, entry.args.length, lines, tail);
+              let entry = toolMap.get(idx);
+              if (!entry) {
+                entry = { id: `call_${idx}`, name: "", args: "" };
+                toolMap.set(idx, entry);
+              }
+              if (typeof tc.id === "string" && tc.id) {
+                entry.id = tc.id;
+                toolIdToIdx.set(tc.id, idx);
+              }
+              const fn =
+                typeof tc.function === "object" && tc.function !== null
+                  ? (tc.function as Record<string, unknown>)
+                  : undefined;
+              if (fn) {
+                if (typeof fn.name === "string" && fn.name) {
+                  entry.name += fn.name;
+                  opts.onToolCallStart?.(entry.id, entry.name);
+                }
+                if (typeof fn.arguments === "string" && fn.arguments) {
+                  entry.args += fn.arguments;
+                  if (opts.onToolCallProgress) {
+                    const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
+                    const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
+                    const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
+                    const tail = entry.args
+                      .slice(-180)
+                      .replace(/\\n/g, " ↵ ")
+                      .replace(/\\"/g, '"');
+                    opts.onToolCallProgress(target, entry.args.length, lines, tail);
+                  }
                 }
               }
             }
           }
         }
+
+        if (typeof chunk.usage === "object" && chunk.usage !== null) {
+          const u = chunk.usage as Record<string, unknown>;
+          const promptTokens = typeof u.prompt_tokens === "number" ? u.prompt_tokens : 0;
+          const completionTokens = typeof u.completion_tokens === "number" ? u.completion_tokens : 0;
+          const details =
+            typeof u.prompt_tokens_details === "object" && u.prompt_tokens_details !== null
+              ? (u.prompt_tokens_details as Record<string, unknown>)
+              : {};
+          const cached = typeof details.cached_tokens === "number" ? details.cached_tokens : 0;
+          const cacheWrite =
+            typeof details.cache_creation_input_tokens === "number"
+              ? details.cache_creation_input_tokens
+              : 0;
+          usage.cacheReadTokens = cached;
+          usage.cacheWriteTokens = cacheWrite;
+          usage.inputTokens = Math.max(0, promptTokens - cached);
+          usage.outputTokens = completionTokens;
+        }
       }
 
-      if (typeof chunk.usage === "object" && chunk.usage !== null) {
-        const u = chunk.usage as Record<string, unknown>;
-        const promptTokens = typeof u.prompt_tokens === "number" ? u.prompt_tokens : 0;
-        const completionTokens = typeof u.completion_tokens === "number" ? u.completion_tokens : 0;
-        const details =
-          typeof u.prompt_tokens_details === "object" && u.prompt_tokens_details !== null
-            ? (u.prompt_tokens_details as Record<string, unknown>)
-            : {};
-        const cached = typeof details.cached_tokens === "number" ? details.cached_tokens : 0;
-        const cacheWrite =
-          typeof details.cache_creation_input_tokens === "number"
-            ? details.cache_creation_input_tokens
-            : 0;
-        usage.cacheReadTokens = cached;
-        usage.cacheWriteTokens = cacheWrite;
-        usage.inputTokens = Math.max(0, promptTokens - cached);
-        usage.outputTokens = completionTokens;
+      const orderedEntries = [...toolMap.entries()].sort((a, b) => a[0] - b[0]);
+      if (
+        truncatedByLength &&
+        orderedEntries.some(([, v]) => v.name.length > 0 && !isValidJsonObjectString(v.args))
+      ) {
+        throw createStreamError(
+          "Tool call arguments were truncated because the model hit the output token limit (finish_reason=length).",
+          "truncated_tool_call",
+          true,
+        );
       }
+
+      const toolCalls: ToolCall[] = orderedEntries
+        .map(([, v]) => ({
+          id: v.id,
+          name: v.name,
+          arguments: safeParseJsonObj(v.args),
+          rawArguments: v.args || "{}",
+        }))
+        .filter((tc) => tc.name.length > 0);
+
+      return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
     }
 
-    const toolCalls: ToolCall[] = [...toolMap.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, v]) => ({
-        id: v.id,
-        name: v.name,
-        arguments: safeParseJsonObj(v.args),
-        rawArguments: v.args || "{}",
-      }))
-      .filter((tc) => tc.name.length > 0);
+    if (opts.wire === "messages") {
+      const blockTools = new Map<number, { id: string; name: string; args: string }>();
+      let truncatedByMaxTokens = false;
 
-    return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
-  }
+      for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
+        if (data === "[DONE]") break;
+        let event: Record<string, unknown>;
+        try {
+          event = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
 
-  if (opts.wire === "messages") {
-    const blockTools = new Map<number, { id: string; name: string; args: string }>();
+        const type = event.type;
+        if (type === "error") {
+          const { message, code } = extractStreamErrorMessage(
+            event,
+            "Upstream messages stream returned an error event",
+          );
+          throw createStreamError(message, code);
+        }
+        if (type === "message_start" && typeof event.message === "object" && event.message !== null) {
+          const msg = event.message as Record<string, unknown>;
+          const u =
+            typeof msg.usage === "object" && msg.usage !== null
+              ? (msg.usage as Record<string, unknown>)
+              : {};
+          if (typeof u.input_tokens === "number") usage.inputTokens = u.input_tokens;
+          if (typeof u.cache_read_input_tokens === "number") {
+            usage.cacheReadTokens = u.cache_read_input_tokens;
+          }
+          if (typeof u.cache_creation_input_tokens === "number") {
+            usage.cacheWriteTokens = u.cache_creation_input_tokens;
+          }
+        } else if (type === "content_block_start") {
+          const idx = typeof event.index === "number" ? event.index : 0;
+          const cb =
+            typeof event.content_block === "object" && event.content_block !== null
+              ? (event.content_block as Record<string, unknown>)
+              : {};
+          if (cb.type === "tool_use") {
+            const id = typeof cb.id === "string" ? cb.id : `toolu_${idx}`;
+            const name = typeof cb.name === "string" ? cb.name : "";
+            blockTools.set(idx, { id, name, args: "" });
+            if (name) opts.onToolCallStart?.(id, name);
+          }
+        } else if (type === "content_block_delta") {
+          const idx = typeof event.index === "number" ? event.index : 0;
+          const delta =
+            typeof event.delta === "object" && event.delta !== null
+              ? (event.delta as Record<string, unknown>)
+              : {};
+          if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+            reasoning += delta.thinking;
+            opts.onReasoningDelta?.(delta.thinking);
+          } else if (delta.type === "text_delta" && typeof delta.text === "string") {
+            text += delta.text;
+            opts.onTextDelta?.(delta.text);
+          } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+            const entry = blockTools.get(idx);
+            if (entry) {
+              entry.args += delta.partial_json;
+              if (opts.onToolCallProgress) {
+                const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
+                const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
+                const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
+                const tail = entry.args
+                  .slice(-180)
+                  .replace(/\\n/g, " ↵ ")
+                  .replace(/\\"/g, '"');
+                opts.onToolCallProgress(target, entry.args.length, lines, tail);
+              }
+            }
+          }
+        } else if (type === "message_delta") {
+          const delta =
+            typeof event.delta === "object" && event.delta !== null
+              ? (event.delta as Record<string, unknown>)
+              : {};
+          if (delta.stop_reason === "max_tokens") {
+            truncatedByMaxTokens = true;
+          }
+          const u =
+            typeof event.usage === "object" && event.usage !== null
+              ? (event.usage as Record<string, unknown>)
+              : {};
+          if (typeof u.output_tokens === "number") usage.outputTokens = u.output_tokens;
+        }
+      }
+
+      const orderedBlocks = [...blockTools.entries()].sort((a, b) => a[0] - b[0]);
+      if (
+        truncatedByMaxTokens &&
+        orderedBlocks.some(([, v]) => v.name.length > 0 && !isValidJsonObjectString(v.args))
+      ) {
+        throw createStreamError(
+          "Tool call arguments were truncated because the model hit max_tokens.",
+          "truncated_tool_call",
+          true,
+        );
+      }
+
+      const toolCalls: ToolCall[] = orderedBlocks
+        .map(([, v]) => ({
+          id: v.id,
+          name: v.name,
+          arguments: safeParseJsonObj(v.args),
+          rawArguments: v.args || "{}",
+        }))
+        .filter((tc) => tc.name.length > 0);
+
+      return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
+    }
+
+    // wire === "responses"
+    const toolCalls: ToolCall[] = [];
+    const respToolStreams = new Map<number, { name: string; args: string }>();
+    let responseIncomplete = false;
 
     for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
       if (data === "[DONE]") break;
@@ -677,193 +919,119 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
       }
 
       const type = event.type;
-      if (type === "error") {
+      if (type === "error" || type === "response.failed") {
         const { message, code } = extractStreamErrorMessage(
-          event,
-          "Upstream messages stream returned an error event",
+          event.error ?? (typeof event.response === "object" ? event.response : event),
+          "Upstream responses stream returned an error event",
         );
         throw createStreamError(message, code);
       }
-      if (type === "message_start" && typeof event.message === "object" && event.message !== null) {
-        const msg = event.message as Record<string, unknown>;
-        const u =
-          typeof msg.usage === "object" && msg.usage !== null
-            ? (msg.usage as Record<string, unknown>)
-            : {};
-        if (typeof u.input_tokens === "number") usage.inputTokens = u.input_tokens;
-        if (typeof u.cache_read_input_tokens === "number") {
-          usage.cacheReadTokens = u.cache_read_input_tokens;
+      if (type === "response.incomplete") {
+        responseIncomplete = true;
+      }
+      if (
+        (type === "response.reasoning_summary_text.delta" || type === "response.reasoning.delta") &&
+        typeof event.delta === "string"
+      ) {
+        reasoning += event.delta;
+        opts.onReasoningDelta?.(event.delta);
+      } else if (type === "response.output_text.delta" && typeof event.delta === "string") {
+        text += event.delta;
+        opts.onTextDelta?.(event.delta);
+      } else if (
+        type === "response.output_item.added" &&
+        typeof event.item === "object" &&
+        event.item !== null
+      ) {
+        const idx = typeof event.output_index === "number" ? event.output_index : 0;
+        const item = event.item as Record<string, unknown>;
+        if (item.type === "function_call" && typeof item.name === "string") {
+          respToolStreams.set(idx, { name: item.name, args: "" });
         }
-        if (typeof u.cache_creation_input_tokens === "number") {
-          usage.cacheWriteTokens = u.cache_creation_input_tokens;
+      } else if (
+        type === "response.function_call_arguments.delta" &&
+        typeof event.delta === "string"
+      ) {
+        const idx = typeof event.output_index === "number" ? event.output_index : 0;
+        let entry = respToolStreams.get(idx);
+        if (!entry) {
+          entry = { name: "tool", args: "" };
+          respToolStreams.set(idx, entry);
         }
-      } else if (type === "content_block_start") {
-        const idx = typeof event.index === "number" ? event.index : 0;
-        const cb =
-          typeof event.content_block === "object" && event.content_block !== null
-            ? (event.content_block as Record<string, unknown>)
-            : {};
-        if (cb.type === "tool_use") {
-          const id = typeof cb.id === "string" ? cb.id : `toolu_${idx}`;
-          const name = typeof cb.name === "string" ? cb.name : "";
-          blockTools.set(idx, { id, name, args: "" });
-          if (name) opts.onToolCallStart?.(id, name);
+        entry.args += event.delta;
+        if (opts.onToolCallProgress) {
+          const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
+          const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
+          const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
+          const tail = entry.args.slice(-180).replace(/\\n/g, " ↵ ").replace(/\\"/g, '"');
+          opts.onToolCallProgress(target, entry.args.length, lines, tail);
         }
-      } else if (type === "content_block_delta") {
-        const idx = typeof event.index === "number" ? event.index : 0;
-        const delta =
-          typeof event.delta === "object" && event.delta !== null
-            ? (event.delta as Record<string, unknown>)
-            : {};
-        if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
-          reasoning += delta.thinking;
-          opts.onReasoningDelta?.(delta.thinking);
-        } else if (delta.type === "text_delta" && typeof delta.text === "string") {
-          text += delta.text;
-          opts.onTextDelta?.(delta.text);
-        } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
-          const entry = blockTools.get(idx);
-          if (entry) {
-            entry.args += delta.partial_json;
-            if (opts.onToolCallProgress) {
-              const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
-              const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
-              const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
-              const tail = entry.args
-                .slice(-180)
-                .replace(/\\n/g, " ↵ ")
-                .replace(/\\"/g, '"');
-              opts.onToolCallProgress(target, entry.args.length, lines, tail);
-            }
+      } else if (
+        type === "response.output_item.done" &&
+        typeof event.item === "object" &&
+        event.item !== null
+      ) {
+        const idx = typeof event.output_index === "number" ? event.output_index : 0;
+        const item = event.item as Record<string, unknown>;
+        if (item.type === "function_call") {
+          const id =
+            typeof item.call_id === "string"
+              ? item.call_id
+              : typeof item.id === "string"
+                ? item.id
+                : `fc_${toolCalls.length}`;
+          const streamed = respToolStreams.get(idx);
+          const name = typeof item.name === "string" && item.name ? item.name : (streamed?.name ?? "");
+          const rawArgs =
+            typeof item.arguments === "string" && item.arguments.length > 0
+              ? item.arguments
+              : streamed?.args || "{}";
+          if (name) {
+            opts.onToolCallStart?.(id, name);
+            toolCalls.push({
+              id,
+              name,
+              arguments: safeParseJsonObj(rawArgs),
+              rawArguments: rawArgs,
+            });
           }
         }
-      } else if (type === "message_delta") {
+      } else if (
+        type === "response.completed" &&
+        typeof event.response === "object" &&
+        event.response !== null
+      ) {
+        const resp = event.response as Record<string, unknown>;
         const u =
-          typeof event.usage === "object" && event.usage !== null
-            ? (event.usage as Record<string, unknown>)
+          typeof resp.usage === "object" && resp.usage !== null
+            ? (resp.usage as Record<string, unknown>)
             : {};
-        if (typeof u.output_tokens === "number") usage.outputTokens = u.output_tokens;
+        const inputTokens = typeof u.input_tokens === "number" ? u.input_tokens : 0;
+        const outputTokens = typeof u.output_tokens === "number" ? u.output_tokens : 0;
+        const details =
+          typeof u.input_tokens_details === "object" && u.input_tokens_details !== null
+            ? (u.input_tokens_details as Record<string, unknown>)
+            : {};
+        const cached = typeof details.cached_tokens === "number" ? details.cached_tokens : 0;
+        usage.cacheReadTokens = cached;
+        usage.inputTokens = Math.max(0, inputTokens - cached);
+        usage.outputTokens = outputTokens;
       }
     }
 
-    const toolCalls: ToolCall[] = [...blockTools.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, v]) => ({
-        id: v.id,
-        name: v.name,
-        arguments: safeParseJsonObj(v.args),
-        rawArguments: v.args || "{}",
-      }))
-      .filter((tc) => tc.name.length > 0);
+    if (
+      responseIncomplete &&
+      toolCalls.some((tc) => !isValidJsonObjectString(tc.rawArguments))
+    ) {
+      throw createStreamError(
+        "Tool call arguments were truncated because the upstream response ended incomplete.",
+        "truncated_tool_call",
+        true,
+      );
+    }
 
     return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
+  } finally {
+    opts.signal?.removeEventListener("abort", onParentAbort);
   }
-
-  // wire === "responses"
-  const toolCalls: ToolCall[] = [];
-  const respToolStreams = new Map<number, { name: string; args: string }>();
-
-  for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
-    if (data === "[DONE]") break;
-    let event: Record<string, unknown>;
-    try {
-      event = JSON.parse(data) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
-    const type = event.type;
-    if (type === "error" || type === "response.failed") {
-      const { message, code } = extractStreamErrorMessage(
-        event.error ?? (typeof event.response === "object" ? event.response : event),
-        "Upstream responses stream returned an error event",
-      );
-      throw createStreamError(message, code);
-    }
-    if (
-      (type === "response.reasoning_summary_text.delta" || type === "response.reasoning.delta") &&
-      typeof event.delta === "string"
-    ) {
-      reasoning += event.delta;
-      opts.onReasoningDelta?.(event.delta);
-    } else if (type === "response.output_text.delta" && typeof event.delta === "string") {
-      text += event.delta;
-      opts.onTextDelta?.(event.delta);
-    } else if (
-      type === "response.output_item.added" &&
-      typeof event.item === "object" &&
-      event.item !== null
-    ) {
-      const idx = typeof event.output_index === "number" ? event.output_index : 0;
-      const item = event.item as Record<string, unknown>;
-      if (item.type === "function_call" && typeof item.name === "string") {
-        respToolStreams.set(idx, { name: item.name, args: "" });
-      }
-    } else if (
-      type === "response.function_call_arguments.delta" &&
-      typeof event.delta === "string"
-    ) {
-      const idx = typeof event.output_index === "number" ? event.output_index : 0;
-      let entry = respToolStreams.get(idx);
-      if (!entry) {
-        entry = { name: "tool", args: "" };
-        respToolStreams.set(idx, entry);
-      }
-      entry.args += event.delta;
-      if (opts.onToolCallProgress) {
-        const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
-        const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
-        const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
-        const tail = entry.args.slice(-180).replace(/\\n/g, " ↵ ").replace(/\\"/g, '"');
-        opts.onToolCallProgress(target, entry.args.length, lines, tail);
-      }
-    } else if (
-      type === "response.output_item.done" &&
-      typeof event.item === "object" &&
-      event.item !== null
-    ) {
-      const item = event.item as Record<string, unknown>;
-      if (item.type === "function_call") {
-        const id =
-          typeof item.call_id === "string"
-            ? item.call_id
-            : typeof item.id === "string"
-              ? item.id
-              : `fc_${toolCalls.length}`;
-        const name = typeof item.name === "string" ? item.name : "";
-        const rawArgs = typeof item.arguments === "string" ? item.arguments : "{}";
-        if (name) {
-          opts.onToolCallStart?.(id, name);
-          toolCalls.push({
-            id,
-            name,
-            arguments: safeParseJsonObj(rawArgs),
-            rawArguments: rawArgs,
-          });
-        }
-      }
-    } else if (
-      type === "response.completed" &&
-      typeof event.response === "object" &&
-      event.response !== null
-    ) {
-      const resp = event.response as Record<string, unknown>;
-      const u =
-        typeof resp.usage === "object" && resp.usage !== null
-          ? (resp.usage as Record<string, unknown>)
-          : {};
-      const inputTokens = typeof u.input_tokens === "number" ? u.input_tokens : 0;
-      const outputTokens = typeof u.output_tokens === "number" ? u.output_tokens : 0;
-      const details =
-        typeof u.input_tokens_details === "object" && u.input_tokens_details !== null
-          ? (u.input_tokens_details as Record<string, unknown>)
-          : {};
-      const cached = typeof details.cached_tokens === "number" ? details.cached_tokens : 0;
-      usage.cacheReadTokens = cached;
-      usage.inputTokens = Math.max(0, inputTokens - cached);
-      usage.outputTokens = outputTokens;
-    }
-  }
-
-  return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
 }

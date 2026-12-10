@@ -54,7 +54,7 @@ export interface SpawnResult {
 export type SpawnFn = (
   command: string,
   args: string[],
-  options: { stdio: "inherit"; shell: boolean },
+  options: { stdio: "inherit" | "pipe"; shell: boolean },
 ) => SpawnResult;
 
 /** Compare two semantic versions. Prereleases sort before their release. */
@@ -105,15 +105,30 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+function isSafeUpdateUrl(raw: string): boolean {
+  // Reject non-HTTPS (MITM downgrade), embedded credentials, whitespace, control
+  // chars, and cmd.exe/POSIX shell metacharacters.
+  if (!/^https:\/\//i.test(raw)) return false;
+  if (/[\x00-\x1f\x7f\s"'`%<>|;&^!\\]/.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    return Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** Validate a manifest payload; anything malformed is ignored, never trusted. */
 export function parseUpdateManifest(value: unknown): UpdateManifest | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const version = typeof raw.version === "string" ? raw.version.trim().replace(/^v/i, "") : "";
   const downloadUrl = typeof raw.downloadUrl === "string" ? raw.downloadUrl.trim() : "";
-  if (!VERSION_RE.test(version) || !/^https?:\/\//.test(downloadUrl)) return null;
+  if (!VERSION_RE.test(version) || !isSafeUpdateUrl(downloadUrl)) return null;
   const changelogUrl =
-    typeof raw.changelogUrl === "string" && /^https?:\/\//.test(raw.changelogUrl.trim())
+    typeof raw.changelogUrl === "string" && isSafeUpdateUrl(raw.changelogUrl.trim())
       ? raw.changelogUrl.trim()
       : null;
   const publishedAt = typeof raw.publishedAt === "string" ? raw.publishedAt : null;
@@ -307,7 +322,7 @@ export async function runUpdate(options: RunUpdateOptions = {}): Promise<{
     else
       out(
         "Could not reach the AivoCode release server. Check your connection, or install manually:\n" +
-          `  npm install -g --force https://aivokey.dev/cli/download/aivocode-${current}.tgz`,
+          "  npm install -g --force https://aivokey.dev/cli/download/aivocode-latest.tgz",
       );
     return { code: 1, outcome };
   }
@@ -338,12 +353,13 @@ export async function runUpdate(options: RunUpdateOptions = {}): Promise<{
   const spawn: SpawnFn =
     options.spawn ??
     ((command, args, spawnOptions) => spawnSync(command, args, spawnOptions) as SpawnResult);
-  const npm = (options.platform ?? process.platform) === "win32" ? "npm.cmd" : "npm";
+  const isWin = (options.platform ?? process.platform) === "win32";
+  const npm = isWin ? "npm.cmd" : "npm";
   let result: SpawnResult;
   try {
     result = spawn(npm, ["install", "-g", "--force", manifest.downloadUrl], {
-      stdio: "inherit",
-      shell: (options.platform ?? process.platform) === "win32",
+      stdio: options.json ? "pipe" : "inherit",
+      shell: isWin,
     });
   } catch (err) {
     result = { status: null, error: err instanceof Error ? err : new Error(String(err)) };

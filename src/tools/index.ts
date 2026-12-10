@@ -3,27 +3,29 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { homedir, tmpdir } from "node:os";
-import { exec, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { endpointUrl, normalizeModelId, type PermissionMode } from "../config.js";
+import { dirname, join, relative } from "node:path";
+import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
+import { endpointUrl, normalizeModelId } from "../config.js";
 import { clientHeaders } from "../client-identity.js";
-import type { ToolSpec } from "../protocol.js";
-import type { CheckpointManager } from "../checkpoint.js";
-import { ClientWebSearchRouter, clientWebFetch } from "../web.js";
-import { detectImageMagic, isImageFilePath, loadImageAttachment, type ImageAttachment } from "../vision.js";
+import {
+  ClientWebSearchRouter,
+  clientWebFetch,
+  isPrivateOrLocalHost,
+  privateFetchAllowed,
+} from "../web.js";
+import { detectImageMagic, isImageFilePath, loadImageAttachment } from "../vision.js";
 import { executeComputerUse, type ComputerUseAction, type ViewportPresetName } from "../computer-use.js";
-import { BackgroundJobManager } from "../background-jobs.js";
 import { SelfLearningMemory, type MemoryCategory } from "../memory.js";
 import { SkillRegistry } from "../skills.js";
 import { auditCodeForSlop } from "../anti-slop.js";
 import type { TeamId } from "../teams.js";
-import type { McpManager } from "../mcp.js";
 import {
   formatLspLocation,
   severityLabel,
@@ -31,9 +33,7 @@ import {
   type LspManager,
   type LspWorkspaceSymbol,
 } from "../lsp.js";
-import type { PermissionEngine, PermissionKind } from "../permissions.js";
-import type { ShellSandbox } from "../sandbox.js";
-import type { HookRunner } from "../hooks.js";
+import type { PermissionKind } from "../permissions.js";
 import { isPathInside } from "../path-utils.js";
 import { buildChildEnv } from "../env-utils.js";
 import { BrowserSession } from "../browser.js";
@@ -45,262 +45,44 @@ import {
   insertNotebookCell,
   readNotebook,
 } from "../notebook.js";
+import { killProcessTree } from "../shared/process-tree.js";
+import { writeSpillFile } from "../shared/spill-store.js";
+import {
+  DANGEROUS_SHELL_PATTERNS,
+  detectWindowsPowerShellBin,
+  extractShellPathCandidates,
+  normalizeWindowsShellCommand,
+  resolveShellPathCandidate,
+} from "./shell-normalize.js";
+import {
+  expandGlobBraces,
+  globToRegExp,
+  resolveWorkspacePath,
+  walkFiles,
+  walkWorkspaceFiles,
+} from "./glob-walk.js";
+import { applyPatchToWorkspace, stripLineNumberPrefixes } from "./patch-tool.js";
+import {
+  buildBuiltinToolSpecs,
+  formatTodoList,
+  type TodoItem,
+  type ToolExecutionDiff,
+  type ToolExecutionResult,
+  type ToolsetOptions,
+} from "./specs.js";
 
-export interface TodoItem {
-  id: string;
-  content: string;
-  status: "pending" | "in_progress" | "completed";
-}
-
-export interface ToolExecutionDiff {
-  filePath: string;
-  before: string;
-  after: string;
-}
-
-export interface ToolExecutionResult {
-  output: string;
-  isError?: boolean;
-  summary?: string;
-  durationMs?: number;
-  diff?: ToolExecutionDiff;
-  imageAttachment?: ImageAttachment;
-  imageAttachments?: ImageAttachment[];
-}
-
-export interface ToolsetOptions {
-  cwd: string;
-  mode: PermissionMode;
-  checkpoints: CheckpointManager;
-  todos: TodoItem[];
-  apiKey?: string;
-  baseUrl?: string;
-  defaultImageModel?: string;
-  memory?: SelfLearningMemory;
-  skills?: SkillRegistry;
-  backgroundJobs?: BackgroundJobManager;
-  webSearchRouter?: ClientWebSearchRouter;
-  webSearchEnabled?: boolean;
-  readOnlyOnly?: boolean;
-  confirmAction?: (description: string) => Promise<boolean>;
-  onSubagent?: (input: {
-    agent: "explore" | "general";
-    description: string;
-    prompt: string;
-  }) => Promise<string>;
-  onTeamWorkflow?: (input: { teamId: TeamId; goal: string }) => Promise<string>;
-  fetchFn?: typeof fetch;
-  /** Cancels long-running tools (shell, web fetch/search, image generation) when the turn is aborted. */
-  signal?: AbortSignal;
-  /** MCP manager (tools/resources from configured MCP servers). */
-  mcpManager?: McpManager;
-  /** LSP manager (diagnostics, definitions, references, hover, symbols). */
-  lspManager?: LspManager;
-  /** Lifecycle hooks (PreToolUse/PostToolUse). */
-  hooks?: HookRunner;
-  /** Session id passed to hook payloads. */
-  sessionId?: string;
-  /** Receives additional context emitted by hooks. */
-  onHookContext?: (toolName: string, context: string) => void;
-  /** Extra tools registered by plugins. */
-  extraTools?: Array<{
-    spec: ToolSpec;
-    handler: (args: Record<string, unknown>) => Promise<ToolExecutionResult>;
-  }>;
-  permissionEngine?: PermissionEngine;
-  shellSandbox?: ShellSandbox;
-  /** Secret env-var name patterns explicitly allowed through to child processes. */
-  envAllow?: string[];
-  /** Session network policy, enforced by browser navigation. */
-  network?: "allow" | "deny";
-}
-
-const IGNORED_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  ".wrangler",
-  ".pgdata",
-  ".pgdata-gateway-test",
-  ".tanstack",
-  ".next",
-  ".pnpm-store",
-  "coverage",
-]);
-
-const DANGEROUS_SHELL_PATTERNS = [
-  // Destructive root/home/current-directory removal
-  /\brm\s+-[a-z]*[rf][a-z]*\s+(?:\/|~|\*|\.{1,2})(?:\s|$)/i,
-  /\brm\s+-[a-z]*[rf][a-z]*\s+[a-z]:[\\/]?(?:\s|$)/i,
-  /\bRemove-Item\b[^\n]*-Recurse[^\n]*(?:[A-Za-z]:[\\/]|~[\\/]|\/(?:\s|$))/i,
-  // Repository-wide destructive operations
-  /\bgit\s+reset\s+--hard\b/i,
-  /\bgit\s+clean\s+-[a-z]*[fd][a-z]*x/i,
-  /\bgit\s+push\s+.*--force\b/i,
-  // Disk/device operations
-  /\b(?:mkfs(?:\.\w+)?|diskpart)\b/i,
-  /\bdd\b[^\n]*\bof=\/dev\//i,
-  /\bformat\s+[a-z]:/i,
-  // Fork bomb
-  /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
-];
+export {
+  expandGlobBraces,
+  extractShellPathCandidates,
+  formatTodoList,
+  normalizeWindowsShellCommand,
+  stripLineNumberPrefixes,
+  walkWorkspaceFiles,
+};
+export type { TodoItem, ToolExecutionDiff, ToolExecutionResult, ToolsetOptions };
 
 const MAX_INLINE_OUTPUT_CHARS = 32_000;
 const MAX_SHELL_CAPTURE_CHARS = 1_000_000;
-
-function killProcessTree(child: ChildProcess): void {
-  if (typeof child.pid === "number") {
-    if (process.platform === "win32") {
-      try {
-        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-          stdio: "ignore",
-          windowsHide: true,
-        });
-      } catch {
-        /* ignore */
-      }
-    } else {
-      try {
-        // Negative PID targets the whole process group (spawned detached on POSIX).
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        /* fall back to the direct child below */
-      }
-    }
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    /* ignore */
-  }
-}
-
-let cachedWinPowerShellBin: string | null = null;
-
-function detectWindowsPowerShellBin(): string {
-  if (cachedWinPowerShellBin) return cachedWinPowerShellBin;
-  if (process.platform !== "win32") {
-    cachedWinPowerShellBin = "/bin/sh";
-    return cachedWinPowerShellBin;
-  }
-  try {
-    const check = spawnSync("pwsh.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.Major"], {
-      encoding: "utf8",
-      timeout: 3000,
-      windowsHide: true,
-    });
-    if (check.status === 0 && Number(String(check.stdout).trim()) >= 7) {
-      cachedWinPowerShellBin = "pwsh.exe";
-      return cachedWinPowerShellBin;
-    }
-  } catch {
-    /* fallback to powershell.exe */
-  }
-  cachedWinPowerShellBin = "powershell.exe";
-  return cachedWinPowerShellBin;
-}
-
-/**
- * Normalizes common POSIX and cmd.exe idioms (`2>/dev/null`, `ls -la`, `del`, `rm -f`,
- * and `&&` / `||` when running on Windows PowerShell) so LLM shell commands succeed on the first try.
- */
-export function normalizeWindowsShellCommand(
-  rawCommand: string,
-  hasPwsh7: boolean = detectWindowsPowerShellBin() === "pwsh.exe",
-): string {
-  let cmd = rawCommand.trim();
-  if (!cmd) return cmd;
-
-  if (/^dir\s+\/[a-z0-9]/i.test(cmd)) {
-    return `cmd.exe /c "${cmd.replace(/"/g, '\\"')}"`;
-  }
-
-  // Replace POSIX /dev/null redirections with PowerShell $null
-  cmd = cmd.replace(/2>\s*\/dev\/null\b/g, "2>$null");
-  cmd = cmd.replace(/1>\s*\/dev\/null\b/g, ">$null");
-  cmd = cmd.replace(/(?<![21])>\s*\/dev\/null\b/g, ">$null");
-
-  // Normalize standalone or chained `ls -la`, `del <file>`, `rm -rf <path>` segments
-  const transformSegment = (seg: string): string => {
-    const s = seg.trim();
-    if (/^ls\s+-[a-z0-9]+(\s+.*)?$/i.test(s)) {
-      const tail = s.replace(/^ls\s+-[a-z0-9]+\s*/i, "").trim();
-      return tail ? `Get-ChildItem -Force ${tail}` : "Get-ChildItem -Force";
-    }
-    if (/^del\s+([^\s;&|]+)$/i.test(s)) {
-      const target = s.replace(/^del\s+/i, "").trim();
-      return `Remove-Item -Force -ErrorAction SilentlyContinue ${target}`;
-    }
-    if (/^rm\s+-[rf]{1,2}\s+(.+)$/i.test(s)) {
-      const target = s.replace(/^rm\s+-[rf]{1,2}\s+/i, "").trim();
-      return `Remove-Item -Recurse -Force -ErrorAction SilentlyContinue ${target}`;
-    }
-    return s;
-  };
-
-  // Split top-level `&&` and `||` outside quotes so each segment can be normalized
-  const tokens: Array<{ type: "seg" | "op"; value: string }> = [];
-  let buf = "";
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < cmd.length; i++) {
-    const ch = cmd[i]!;
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      buf += ch;
-      continue;
-    }
-    if (ch === '"' && !inSingle && cmd[i - 1] !== "\\") {
-      inDouble = !inDouble;
-      buf += ch;
-      continue;
-    }
-    if (!inSingle && !inDouble) {
-      if (ch === "&" && cmd[i + 1] === "&") {
-        tokens.push({ type: "seg", value: transformSegment(buf) });
-        tokens.push({ type: "op", value: "&&" });
-        buf = "";
-        i++;
-        continue;
-      }
-      if (ch === "|" && cmd[i + 1] === "|") {
-        tokens.push({ type: "seg", value: transformSegment(buf) });
-        tokens.push({ type: "op", value: "||" });
-        buf = "";
-        i++;
-        continue;
-      }
-    }
-    buf += ch;
-  }
-  tokens.push({ type: "seg", value: transformSegment(buf) });
-
-  if (hasPwsh7) {
-    return tokens.map((t) => (t.type === "op" ? ` ${t.value} ` : t.value)).join("");
-  }
-
-  // Fallback for Windows PowerShell 5.1 which lacks `&&` and `||`
-  let rebuilt = "";
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!;
-    if (tok.type === "seg") {
-      rebuilt += tok.value;
-    } else if (tok.value === "&&") {
-      rebuilt += "; ";
-    } else if (tok.value === "||") {
-      const nextSeg = tokens[i + 1]?.value ?? "";
-      i++;
-      rebuilt += `; if (-not $?) { ${nextSeg} }`;
-    }
-  }
-  return rebuilt;
-}
-
-function resolveWorkspacePath(cwd: string, p: string): string {
-  const cleaned = p.trim();
-  return isAbsolute(cleaned) ? resolve(cleaned) : resolve(cwd, cleaned);
-}
 
 const LSP_SYMBOL_KINDS: Record<number, string> = {
   1: "file",
@@ -385,15 +167,19 @@ async function collectDiagnosticsSummary(
 ): Promise<string> {
   if (!lspManager?.hasServers() || !lspManager.getServerForFile(absPath)) return "";
   try {
+    let diagTimer: ReturnType<typeof setTimeout> | undefined;
     const { server, diagnostics } = await Promise.race([
       lspManager.diagnostics(absPath, AUTO_DIAGNOSTICS_TIMEOUT_MS),
-      new Promise<{ server: string; diagnostics: never[] }>((resolvePromise) =>
-        setTimeout(
+      new Promise<{ server: string; diagnostics: never[] }>((resolvePromise) => {
+        diagTimer = setTimeout(
           () => resolvePromise({ server: "", diagnostics: [] }),
           AUTO_DIAGNOSTICS_TIMEOUT_MS + 250,
-        ),
-      ),
-    ]);
+        );
+        diagTimer.unref?.();
+      }),
+    ]).finally(() => {
+      if (diagTimer) clearTimeout(diagTimer);
+    });
     if (!server || diagnostics.length === 0) return "";
     const relativePath = relative(cwd, absPath).replace(/\\/g, "/") || absPath;
     const lines = diagnostics.slice(0, AUTO_DIAGNOSTICS_MAX_ITEMS).map((diagnostic) => {
@@ -405,266 +191,6 @@ async function collectDiagnosticsSummary(
   } catch {
     return "";
   }
-}
-
-/** Extracts explicit filesystem path tokens from a shell command for advisory policy checks. */
-export function extractShellPathCandidates(command: string): string[] {
-  const found = new Set<string>();
-  const add = (raw: string | undefined) => {
-    if (!raw) return;
-    const value = raw.trim().replace(/[),;]+$/, "");
-    if (!value || value.startsWith("http://") || value.startsWith("https://")) return;
-    found.add(value);
-  };
-  for (const match of command.matchAll(/[A-Za-z]:[\\/][^\s"'`]+/g)) add(match[0]);
-  for (const match of command.matchAll(/\\\\[^\s"'`]+/g)) add(match[0]);
-  for (const match of command.matchAll(/(?:^|[\s"'`=])(\/[^\s"'`]+)/g)) add(match[1]);
-  for (const match of command.matchAll(/(?:^|[\s"'`=])(~\/[^\s"'`]+)/g)) add(match[1]);
-  for (const match of command.matchAll(/(?:^|[\s"'`=])(\$[A-Za-z_][A-Za-z0-9_]*\/[^\s"'`]+)/g)) {
-    add(match[1]);
-  }
-  for (const match of command.matchAll(/(?:^|[\s"'`=])(%[A-Za-z_][A-Za-z0-9_]*%[\\/][^\s"'`]+)/g)) {
-    add(match[1]);
-  }
-  for (const match of command.matchAll(/(?:^|[\s"'`=])(\.\.[\\/][^\s"'`]*)/g)) add(match[1]);
-  return [...found];
-}
-
-function resolveShellPathCandidate(candidate: string, workdir: string): string | null {
-  let expanded = candidate;
-  if (expanded.startsWith("~/")) expanded = join(homedir(), expanded.slice(2));
-  expanded = expanded.replace(/^\$([A-Za-z_][A-Za-z0-9_]*)/, (_m, name: string) => {
-    if (name === "HOME") return homedir();
-    return process.env[name] ?? "";
-  });
-  expanded = expanded.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (_m, name: string) => {
-    return process.env[name] ?? "";
-  });
-  if (!expanded || expanded.includes("$") || expanded.includes("%")) return null;
-  return isAbsolute(expanded) ? resolve(expanded) : resolve(workdir, expanded);
-}
-
-export function stripLineNumberPrefixes(text: string): string {
-  const lines = text.split("\n");
-  const allHavePrefix =
-    lines.length > 0 &&
-    lines.every((l) => l.trim() === "" || /^\s*\d+:\s?/.test(l));
-  if (!allHavePrefix) return text;
-  return lines.map((l) => l.replace(/^\s*\d+:\s?/, "")).join("\n");
-}
-
-/** Expands `{ts,tsx}` brace groups into a bounded list of plain glob patterns. */
-export function expandGlobBraces(glob: string, limit: number = 64): string[] {
-  const open = glob.indexOf("{");
-  if (open === -1) return [glob];
-  let depth = 0;
-  let close = -1;
-  for (let i = open; i < glob.length; i++) {
-    if (glob[i] === "{") depth++;
-    else if (glob[i] === "}") {
-      depth--;
-      if (depth === 0) {
-        close = i;
-        break;
-      }
-    }
-  }
-  if (close === -1) return [glob];
-  const body = glob.slice(open + 1, close);
-  const parts: string[] = [];
-  let current = "";
-  let nested = 0;
-  for (const ch of body) {
-    if (ch === "{") nested++;
-    else if (ch === "}") nested--;
-    if (ch === "," && nested === 0) {
-      parts.push(current);
-      current = "";
-    } else {
-      current += ch;
-    }
-  }
-  parts.push(current);
-  if (parts.length <= 1) return [glob];
-
-  const prefix = glob.slice(0, open);
-  const suffix = glob.slice(close + 1);
-  const results: string[] = [];
-  for (const part of parts) {
-    for (const expanded of expandGlobBraces(`${prefix}${part}${suffix}`, limit)) {
-      if (results.length < limit) results.push(expanded);
-    }
-  }
-  return results;
-}
-
-function globSourceToRegExp(normalized: string): string {
-  let regexStr = "";
-  for (let i = 0; i < normalized.length; i++) {
-    const c = normalized[i]!;
-    if (c === "*") {
-      if (normalized[i + 1] === "*") {
-        if (normalized[i + 2] === "/") {
-          regexStr += "(?:.*/)?";
-          i += 2;
-        } else {
-          regexStr += ".*";
-          i += 1;
-        }
-      } else {
-        regexStr += "[^/]*";
-      }
-    } else if (c === "?") {
-      regexStr += "[^/]";
-    } else if (".+^${}()|[]\\".includes(c)) {
-      regexStr += "\\" + c;
-    } else {
-      regexStr += c;
-    }
-  }
-  return regexStr;
-}
-
-function globToRegExp(glob: string): RegExp {
-  const expanded = expandGlobBraces(glob).map((g) => globSourceToRegExp(g.replace(/\\/g, "/")));
-  return new RegExp(`^(?:${expanded.join("|")})$`, "i");
-}
-
-interface GitIgnoreRule {
-  baseDir: string;
-  regex: RegExp;
-  negated: boolean;
-  dirOnly: boolean;
-  basenameOnly: boolean;
-}
-
-function readGitIgnoreRules(dir: string): GitIgnoreRule[] {
-  const file = join(dir, ".gitignore");
-  if (!existsSync(file)) return [];
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch {
-    return [];
-  }
-  const rules: GitIgnoreRule[] = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    let line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    let negated = false;
-    if (line.startsWith("!")) {
-      negated = true;
-      line = line.slice(1);
-    }
-    if (!line) continue;
-    let dirOnly = false;
-    if (line.endsWith("/")) {
-      dirOnly = true;
-      line = line.slice(0, -1);
-    }
-    let anchored = false;
-    if (line.startsWith("/")) {
-      anchored = true;
-      line = line.slice(1);
-    }
-    if (!line) continue;
-    const hasSlash = line.includes("/");
-    try {
-      rules.push({
-        baseDir: dir,
-        regex: globToRegExp(line),
-        negated,
-        dirOnly,
-        basenameOnly: !anchored && !hasSlash,
-      });
-    } catch {
-      /* ignore invalid pattern */
-    }
-  }
-  return rules;
-}
-
-function isIgnoredByRules(
-  rules: GitIgnoreRule[],
-  absPath: string,
-  isDirectory: boolean,
-): boolean {
-  let ignored = false;
-  for (const rule of rules) {
-    if (rule.dirOnly && !isDirectory) continue;
-    const rel = relative(rule.baseDir, absPath).replace(/\\/g, "/");
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue;
-    const target = rule.basenameOnly ? rel.split("/").pop() ?? rel : rel;
-    if (rule.regex.test(target)) {
-      ignored = !rule.negated;
-    }
-  }
-  return ignored;
-}
-
-/**
- * Walks the workspace while honoring `.gitignore` files (including nested ones) and
- * the built-in heavy-directory ignore list. This keeps glob/grep and the `@file`
- * picker from crawling `vendor/`, `target/`, `build/`, etc.
- */
-export function walkWorkspaceFiles(
-  rootDir: string,
-  includeHidden: boolean = false,
-  maxFiles: number = 2000,
-  respectGitignore: boolean = true,
-): string[] {
-  const absFiles = walkFiles(rootDir, includeHidden, maxFiles, respectGitignore);
-  return absFiles.map((f) => relative(rootDir, f).replace(/\\/g, "/"));
-}
-
-function walkFiles(
-  rootDir: string,
-  includeHidden: boolean = false,
-  maxFiles: number = 2000,
-  respectGitignore: boolean = true,
-): string[] {
-  const results: string[] = [];
-  const ruleStack: GitIgnoreRule[] = [];
-
-  function visit(currentDir: string) {
-    if (results.length >= maxFiles) return;
-    let entries;
-    try {
-      entries = readdirSync(currentDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    const pushed = respectGitignore ? readGitIgnoreRules(currentDir) : [];
-    if (pushed.length > 0) ruleStack.push(...pushed);
-
-    for (const entry of entries) {
-      if (results.length >= maxFiles) break;
-      if (!includeHidden && entry.name.startsWith(".")) continue;
-      const entryPath = join(currentDir, entry.name);
-      const isDirectory = entry.isDirectory();
-      if (respectGitignore && isIgnoredByRules(ruleStack, entryPath, isDirectory)) continue;
-      if (isDirectory) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        visit(entryPath);
-      } else if (entry.isFile()) {
-        results.push(entryPath);
-      }
-    }
-
-    if (pushed.length > 0) ruleStack.length -= pushed.length;
-  }
-  visit(rootDir);
-  return results;
-}
-
-export function formatTodoList(todos: TodoItem[]): string {
-  if (todos.length === 0) return "No todos tracked.";
-  return todos
-    .map((t) => {
-      const box = t.status === "completed" ? "[x]" : t.status === "in_progress" ? "[~]" : "[ ]";
-      return `${box} ${t.content} (id: ${t.id})`;
-    })
-    .join("\n");
 }
 
 export function createToolset(opts: ToolsetOptions) {
@@ -691,264 +217,7 @@ export function createToolset(opts: ToolsetOptions) {
     return browserSession;
   };
 
-  const specs: ToolSpec[] = [
-    {
-      name: "read_file",
-      description:
-        "Read a text file, directory, or image (PNG/JPEG/GIF/WebP). Text reads return 1-based line numbers (`1: content`).",
-      parameters: {
-        type: "object",
-        properties: {
-          path: { type: "string", description: "File or directory path" },
-          offset: { type: "number", description: "1-based starting line number (default: 1)" },
-          limit: { type: "number", description: "Maximum lines to read (default: 2000)" },
-        },
-        required: ["path"],
-      },
-    },
-    {
-      name: "glob_files",
-      description: "Find files by glob pattern (e.g. '**/*.ts', 'src/**/*.tsx', '*.json').",
-      parameters: {
-        type: "object",
-        properties: {
-          pattern: { type: "string", description: "Glob pattern" },
-          path: { type: "string", description: "Subdirectory to search in (optional)" },
-          hidden: { type: "boolean", description: "Include dotfiles (default: false)" },
-        },
-        required: ["pattern"],
-      },
-    },
-    {
-      name: "grep_search",
-      description: "Search file contents using regular expression or literal string.",
-      parameters: {
-        type: "object",
-        properties: {
-          pattern: { type: "string", description: "Regex or literal search pattern" },
-          path: { type: "string", description: "File or directory to search in (optional)" },
-          include: { type: "string", description: "Glob filter for filenames (e.g. '*.ts')" },
-          literal: { type: "boolean", description: "Treat pattern as literal text" },
-          caseSensitive: { type: "boolean", description: "Case sensitive search (default: true)" },
-        },
-        required: ["pattern"],
-      },
-    },
-    {
-      name: "web_search",
-      description:
-        "Search the web using OpenCode-style keyless Exa MCP (mcp.exa.ai) & Parallel MCP (search.parallel.ai) with zero API keys required (plus optional Exa/Tavily/Firecrawl/Brave/DuckDuckGo failover). Set type='code' for code examples & SDK documentation.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: { type: "string", description: "Search query" },
-          maxResults: { type: "number", description: "Max results (default: 8)" },
-          type: {
-            type: "string",
-            enum: ["auto", "fast", "deep", "code"],
-            description: "Search mode: 'auto' (default), 'fast', 'deep', or 'code' (SDK/library code examples)",
-          },
-          livecrawl: {
-            type: "string",
-            enum: ["fallback", "preferred"],
-            description: "Live crawl mode (default: 'fallback')",
-          },
-        },
-        required: ["query"],
-      },
-    },
-    {
-      name: "code_search",
-      description:
-        "Search for code examples, library/SDK documentation, and programming solutions via keyless Exa MCP (get_code_context_exa) with zero API keys required.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Programming/SDK query (e.g. 'React useState hook examples', 'Node.js test runner mocking')",
-          },
-          maxResults: { type: "number", description: "Max results (default: 8)" },
-        },
-        required: ["query"],
-      },
-    },
-    ...(opts.lspManager?.hasServers()
-      ? [
-          {
-            name: "lsp_diagnostics",
-            description:
-              "Return compiler/language-server diagnostics for a workspace file (errors, warnings, hints) at 1-based positions.",
-            parameters: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "Workspace file path" },
-              },
-              required: ["path"],
-            },
-          },
-          {
-            name: "lsp_hover",
-            description:
-              "Return type/signature/documentation hover information at a 1-based line and character position.",
-            parameters: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "Workspace file path" },
-                line: { type: "number", description: "1-based line number" },
-                character: { type: "number", description: "1-based column number" },
-              },
-              required: ["path", "line", "character"],
-            },
-          },
-          {
-            name: "lsp_definition",
-            description: "Find the definition location for the symbol at a 1-based position.",
-            parameters: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "Workspace file path" },
-                line: { type: "number", description: "1-based line number" },
-                character: { type: "number", description: "1-based column number" },
-              },
-              required: ["path", "line", "character"],
-            },
-          },
-          {
-            name: "lsp_references",
-            description: "Find all references to the symbol at a 1-based position.",
-            parameters: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "Workspace file path" },
-                line: { type: "number", description: "1-based line number" },
-                character: { type: "number", description: "1-based column number" },
-              },
-              required: ["path", "line", "character"],
-            },
-          },
-          {
-            name: "lsp_document_symbols",
-            description: "List symbols (functions, classes, variables, ...) in a workspace file.",
-            parameters: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "Workspace file path" },
-              },
-              required: ["path"],
-            },
-          },
-          {
-            name: "lsp_workspace_symbols",
-            description: "Search workspace symbols by name across all configured LSP servers.",
-            parameters: {
-              type: "object",
-              properties: {
-                query: { type: "string", description: "Symbol name or query" },
-              },
-              required: ["query"],
-            },
-          },
-        ]
-      : []),
-    {
-      name: "web_fetch",
-      description:
-        "Fetch an HTTP/HTTPS URL and return its content converted to clean Markdown, text, or HTML.",
-      parameters: {
-        type: "object",
-        properties: {
-          url: { type: "string", description: "HTTP/HTTPS URL to fetch" },
-          format: { type: "string", enum: ["markdown", "text", "html"], description: "Output format (default: markdown)" },
-        },
-        required: ["url"],
-      },
-    },
-    {
-      name: "vision_analyze",
-      description:
-        "Attach a local image file (PNG, JPEG, GIF, WebP) so the model can visually inspect UI screenshots, diagrams, or 3D renders.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: { type: "string", description: "Path to the image file" },
-        },
-        required: ["path"],
-      },
-    },
-    {
-      name: "todo_write",
-      description: "Update the structured task checklist to track multi-step progress.",
-      parameters: {
-        type: "object",
-        properties: {
-          todos: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                id: { type: "string" },
-                content: { type: "string" },
-                status: { type: "string", enum: ["pending", "in_progress", "completed"] },
-              },
-              required: ["id", "content", "status"],
-            },
-          },
-        },
-        required: ["todos"],
-      },
-    },
-    {
-      name: "memory_search",
-      description: "Search persistent self-learning memory for project conventions, past bug fixes, and user preferences.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: { type: "string", description: "Topic or keyword to search" },
-        },
-        required: ["query"],
-      },
-    },
-    {
-      name: "memory_remember",
-      description: "Save a durable engineering lesson, architectural decision, or user preference into persistent self-learning memory.",
-      parameters: {
-        type: "object",
-        properties: {
-          category: {
-            type: "string",
-            enum: ["preference", "architecture", "bug_lesson", "workflow", "skill_insight"],
-          },
-          title: { type: "string", description: "Short summary title" },
-          content: { type: "string", description: "Concise reusable rule or lesson" },
-          tags: { type: "array", items: { type: "string" } },
-        },
-        required: ["category", "title", "content"],
-      },
-    },
-    {
-      name: "skill_load",
-      description:
-        "Load specialized instructions from an installed or project skill (`SKILL.md`). Use id='list' to discover available skills first.",
-      parameters: {
-        type: "object",
-        properties: {
-          id: { type: "string", description: "Skill ID (or 'list' to list all available skills)" },
-        },
-        required: ["id"],
-      },
-    },
-    {
-      name: "anti_slop_audit",
-      description: "Audit a file (or all modified files) for AI slop: placeholder comments, unfinished TODO stubs, or blind `any` casts.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: { type: "string", description: "File path to audit (optional; defaults to all modified files)" },
-        },
-      },
-    },
-  ];
+  const specs = buildBuiltinToolSpecs(opts);
 
   // Plugin tools are additional model-callable tools with their own handler.
   if (opts.extraTools && opts.extraTools.length > 0) {
@@ -968,261 +237,6 @@ export function createToolset(opts: ToolsetOptions) {
         readOnlyOnly: opts.readOnlyOnly ?? false,
       }),
     );
-  }
-
-  if (!opts.readOnlyOnly) {
-    specs.push(
-      {
-        name: "write_file",
-        description:
-          "Create or overwrite a file. Automatically creates parent directories and records an undo checkpoint.",
-        parameters: {
-          type: "object",
-          properties: {
-            path: { type: "string", description: "File path to write" },
-            content: { type: "string", description: "Complete file content" },
-          },
-          required: ["path", "content"],
-        },
-      },
-      {
-        name: "image_generate",
-        description:
-          "Generate or edit an image using AivoKey's image models ('gemini-2.5-flash-image' or 'gpt-image-2') via /v1/images/generations or /v1/images/edits and save the resulting PNG/JPEG file to the workspace.",
-        parameters: {
-          type: "object",
-          properties: {
-            prompt: { type: "string", description: "Detailed image generation or edit prompt" },
-            outputPath: {
-              type: "string",
-              description: "Workspace file path to save the generated image (default: 'generated-image.png')",
-            },
-            model: {
-              type: "string",
-              description: "Image model ID on AivoKey (default: 'gemini-2.5-flash-image'; also supports 'gpt-image-2')",
-            },
-            size: {
-              type: "string",
-              description: "Image size such as '1024x1024' (default: '1024x1024')",
-            },
-            sourceImagePath: {
-              type: "string",
-              description: "Optional existing local image file path to edit via /v1/images/edits",
-            },
-          },
-          required: ["prompt"],
-        },
-      },
-      {
-        name: "edit_file",
-        description:
-          "Replace exact text in a file (`oldString` -> `newString`). Preserves CRLF/LF line endings and records an undo checkpoint.",
-        parameters: {
-          type: "object",
-          properties: {
-            path: { type: "string", description: "File to edit" },
-            oldString: { type: "string", description: "Exact text to find (never include line number prefixes)" },
-            newString: { type: "string", description: "Replacement text" },
-            replaceAll: { type: "boolean", description: "Replace all occurrences (default: false)" },
-          },
-          required: ["path", "oldString", "newString"],
-        },
-      },
-      {
-        name: "apply_patch",
-        description:
-          "Apply a multi-file patch supporting '*** Add File: <path>', '*** Update File: <path>', and '*** Delete File: <path>' sections.",
-        parameters: {
-          type: "object",
-          properties: {
-            patchText: { type: "string", description: "Patch text" },
-          },
-          required: ["patchText"],
-        },
-      },
-      {
-        name: "run_shell",
-        description:
-          "Execute a shell command in the workspace and return stdout/stderr. Commands may run inside an OS sandbox (bubblewrap/sandbox-exec/Windows AppContainer) depending on --sandbox. Set background=true for dev servers or long-running processes.",
-        parameters: {
-          type: "object",
-          properties: {
-            command: { type: "string", description: "Shell command to run" },
-            workdir: { type: "string", description: "Working directory (optional)" },
-            timeoutMs: { type: "number", description: "Timeout in milliseconds (default: 60000)" },
-            background: { type: "boolean", description: "Run in background and return immediately (for servers)" },
-          },
-          required: ["command"],
-        },
-      },
-      {
-        name: "skill_create",
-        description:
-          "Self-evolving capability: create or update a reusable `SKILL.md` skill when you master a reusable workflow or domain pattern.",
-        parameters: {
-          type: "object",
-          properties: {
-            id: { type: "string", description: "Kebab-case skill ID (e.g. 'blender-rigging')" },
-            name: { type: "string", description: "Display name" },
-            description: { type: "string", description: "When to use this skill" },
-            body: { type: "string", description: "Complete Markdown instructions for the skill" },
-            scope: { type: "string", enum: ["global", "project"] },
-          },
-          required: ["id", "name", "description", "body"],
-        },
-      },
-      {
-        name: "computer_use",
-        description:
-          "Inspect and interact with UI: 'inspect_viewports' / 'serve_preview' (renders web app in isolated headless Desktop 1440×900, Tablet 768×1024, and Mobile 390×844 viewports without desktop clutter), 'screenshot', 'window_list', 'open_url', 'mouse_move', 'mouse_click', 'keyboard_type', or 'key_press'.",
-        parameters: {
-          type: "object",
-          properties: {
-            action: {
-              type: "string",
-              enum: [
-                "inspect_viewports",
-                "serve_preview",
-                "screenshot",
-                "window_list",
-                "open_url",
-                "mouse_move",
-                "mouse_click",
-                "keyboard_type",
-                "key_press",
-              ],
-            },
-            viewports: {
-              type: "array",
-              items: { type: "string", enum: ["desktop", "tablet", "mobile"] },
-              description: "Viewports to capture (default: ['desktop', 'tablet', 'mobile'])",
-            },
-            x: { type: "number" },
-            y: { type: "number" },
-            button: { type: "string", enum: ["left", "right", "double"] },
-            text: { type: "string" },
-            key: { type: "string" },
-            url: { type: "string" },
-          },
-          required: ["action"],
-        },
-      },
-    );
-
-    specs.push(
-      {
-        name: "browser_navigate",
-        description:
-          "Open a URL or workspace HTML file in a real headless Chrome/Edge page and return its title, visible text, links, buttons, inputs, console messages, and network errors. Use this for web apps instead of screenshotting the desktop.",
-        parameters: {
-          type: "object",
-          properties: {
-            url: { type: "string", description: "Absolute URL or workspace-relative path" },
-          },
-          required: ["url"],
-        },
-      },
-      {
-        name: "browser_snapshot",
-        description:
-          "Re-read the current browser page: text, links, buttons, inputs, console logs, and failed network requests.",
-        parameters: { type: "object", properties: {} },
-      },
-      {
-        name: "browser_interact",
-        description:
-          "Interact with the current page: 'click' a CSS selector, 'fill' an input, 'press' a key (Enter/Tab/Escape/Backspace), 'wait' for a selector, or 'eval' JavaScript. Returns the updated page state.",
-        parameters: {
-          type: "object",
-          properties: {
-            action: {
-              type: "string",
-              enum: ["click", "fill", "press", "wait", "eval"],
-            },
-            selector: { type: "string", description: "CSS selector for click/fill/wait" },
-            value: { type: "string", description: "Value for fill, key for press, or JS for eval" },
-            timeoutMs: { type: "number", description: "Timeout for wait (default 20000)" },
-          },
-          required: ["action"],
-        },
-      },
-      {
-        name: "browser_screenshot",
-        description:
-          "Capture a PNG of the current page (full page by default) and attach it for visual inspection.",
-        parameters: {
-          type: "object",
-          properties: {
-            fullPage: { type: "boolean", description: "Capture beyond the viewport (default true)" },
-          },
-        },
-      },
-      {
-        name: "notebook_read",
-        description:
-          "Read a Jupyter .ipynb notebook as numbered cells (code/markdown) instead of raw JSON.",
-        parameters: {
-          type: "object",
-          properties: {
-            path: { type: "string", description: "Notebook path" },
-          },
-          required: ["path"],
-        },
-      },
-      {
-        name: "notebook_edit",
-        description:
-          "Edit, insert, or delete notebook cells while preserving structure and outputs. Use action 'edit' with a 1-based cell index, 'insert' with an index, or 'delete'.",
-        parameters: {
-          type: "object",
-          properties: {
-            path: { type: "string", description: "Notebook path" },
-            action: { type: "string", enum: ["edit", "insert", "delete"] },
-            cell: { type: "number", description: "1-based cell index (edit/delete)" },
-            index: { type: "number", description: "1-based insert position (insert)" },
-            source: { type: "string", description: "New cell source/markdown" },
-            cellType: { type: "string", enum: ["code", "markdown", "raw"] },
-          },
-          required: ["path", "action"],
-        },
-      },
-    );
-
-    if (opts.onSubagent) {
-      specs.push({
-        name: "subagent",
-        description:
-          "Spawn an isolated child agent ('explore' for fast read-only codebase search on a cheaper model, or 'general' for multi-step coding tasks).",
-        parameters: {
-          type: "object",
-          properties: {
-            agent: { type: "string", enum: ["explore", "general"] },
-            description: { type: "string", description: "Short 3-5 word label" },
-            prompt: { type: "string", description: "Detailed task instructions for the subagent" },
-          },
-          required: ["agent", "description", "prompt"],
-        },
-      });
-    }
-
-    if (opts.onTeamWorkflow) {
-      specs.push({
-        name: "team_workflow",
-        description:
-          "Execute a structured multi-stage specialist Agent Team workflow ('fullstack', 'backend', 'frontend', 'android', 'blender3d', 'gamedev', 'autopilot').",
-        parameters: {
-          type: "object",
-          properties: {
-            team: {
-              type: "string",
-              enum: ["fullstack", "backend", "frontend", "android", "blender3d", "gamedev", "autopilot"],
-            },
-            goal: { type: "string", description: "Detailed goal for the specialist team" },
-          },
-          required: ["team", "goal"],
-        },
-      });
-    }
   }
 
   async function authorizeTool(
@@ -1245,7 +259,13 @@ export function createToolset(opts: ToolsetOptions) {
         output: `Blocked: '${subject}' is not allowed in plan mode (read-only). Formulate your plan using read/search tools only.`,
       };
     }
-    if (opts.mode === "safe" && opts.confirmAction) {
+    if (opts.mode === "safe") {
+      if (!opts.confirmAction) {
+        return {
+          isError: true,
+          output: `Blocked: '${subject}' requires confirmation in safe mode, but no interactive prompt is available.`,
+        };
+      }
       const ok = await opts.confirmAction(extra.label ?? subject);
       if (!ok) return { isError: true, output: `User declined action: ${subject}` };
     }
@@ -1300,21 +320,49 @@ export function createToolset(opts: ToolsetOptions) {
           const requiresApproval =
             opts.mode === "safe" ||
             (opts.mode === "auto" && !binding.readOnlyHint && binding.approval !== "auto");
-          if (requiresApproval) {
-            const description = `MCP tool ${binding.server}/${binding.toolName}(${JSON.stringify(args).slice(0, 120)})`;
-            if (opts.mode === "safe" && opts.permissionEngine) {
-              const decision = await opts.permissionEngine.authorize(
-                "shell",
-                `mcp:${binding.exposedName}`,
-                { label: description },
-              );
-              if (!decision.allowed) {
+          const description = `MCP tool ${binding.server}/${binding.toolName}(${JSON.stringify(args).slice(0, 120)})`;
+          if (opts.permissionEngine) {
+            const permKind: PermissionKind = binding.readOnlyHint ? "read" : "shell";
+            const evalDecision = opts.permissionEngine.evaluate(
+              permKind,
+              `mcp:${binding.exposedName}`,
+            );
+            if (evalDecision.action === "deny") {
+              return {
+                isError: true,
+                output: `Blocked: ${evalDecision.reason}`,
+              };
+            }
+            if (evalDecision.action === "ask" || requiresApproval) {
+              if (evalDecision.action === "ask") {
+                const decision = await opts.permissionEngine.authorize(
+                  permKind,
+                  `mcp:${binding.exposedName}`,
+                  { label: description },
+                );
+                if (!decision.allowed) {
+                  return {
+                    isError: true,
+                    output: `Blocked: ${decision.reason ?? `User declined MCP tool: ${binding.server}/${binding.toolName}`}`,
+                  };
+                }
+              } else if (opts.confirmAction) {
+                const ok = await opts.confirmAction(description);
+                if (!ok) {
+                  return {
+                    isError: true,
+                    output: `User declined MCP tool: ${binding.server}/${binding.toolName}`,
+                  };
+                }
+              } else {
                 return {
                   isError: true,
-                  output: `User declined MCP tool: ${binding.server}/${binding.toolName}`,
+                  output: `Blocked: MCP tool '${binding.server}/${binding.toolName}' requires approval, but no confirmation prompt is available. Set mcpServers.${binding.server}.approval to "auto" to trust this server.`,
                 };
               }
-            } else if (opts.confirmAction) {
+            }
+          } else if (requiresApproval) {
+            if (opts.confirmAction) {
               const ok = await opts.confirmAction(description);
               if (!ok) {
                 return {
@@ -1396,16 +444,22 @@ export function createToolset(opts: ToolsetOptions) {
       switch (name) {
         case "read_file": {
           const startedAt = Date.now();
-          const rawPath = String(args.path ?? "");
-          const absPath = resolveWorkspacePath(opts.cwd, rawPath);
-          if (!existsSync(absPath)) {
-            return { isError: true, output: `File not found: ${rawPath}` };
+          const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+          if (!rawPath) {
+            return {
+              isError: true,
+              output: "read_file error: 'path' parameter is required (must be a non-empty file path).",
+            };
           }
+          const absPath = resolveWorkspacePath(opts.cwd, rawPath);
           const readDenied = await authorizeTool("read", rawPath, {
             absPath,
             label: `read_file(${rawPath})`,
           });
           if (readDenied) return readDenied;
+          if (!existsSync(absPath)) {
+            return { isError: true, output: `File not found: ${rawPath}` };
+          }
           const st = statSync(absPath);
           if (st.isDirectory()) {
             const entries = readdirSync(absPath, { withFileTypes: true }).map((e) =>
@@ -1418,7 +472,6 @@ export function createToolset(opts: ToolsetOptions) {
             };
           }
 
-          // If image file, load as Vision attachment automatically (matching OpenCode V2!)
           if (isImageFilePath(absPath)) {
             const img = loadImageAttachment(absPath);
             return {
@@ -1450,7 +503,13 @@ export function createToolset(opts: ToolsetOptions) {
             Math.min(2000, typeof args.limit === "number" ? Math.floor(args.limit) : 2000),
           );
           const slice = lines.slice(offset - 1, offset - 1 + limit);
-          const numbered = slice.map((line, i) => `${offset + i}: ${line}`).join("\n");
+          let numbered = slice.map((line, i) => `${offset + i}: ${line}`).join("\n");
+          const MAX_READ_CHARS = 160_000;
+          if (numbered.length > MAX_READ_CHARS) {
+            numbered =
+              numbered.slice(0, MAX_READ_CHARS) +
+              `\n... [Truncated at ${MAX_READ_CHARS} chars; use smaller offset/limit or grep_search]`;
+          }
           const footer =
             offset - 1 + limit < lines.length
               ? `\n... (${lines.length - (offset - 1 + limit)} more lines; use offset=${offset + limit})`
@@ -1489,7 +548,13 @@ export function createToolset(opts: ToolsetOptions) {
               output: "write_file error: 'path' parameter is required (must be a non-empty file path).",
             };
           }
-          const content = String(args.content ?? "");
+          if (typeof args.content !== "string") {
+            return {
+              isError: true,
+              output: "write_file error: 'content' parameter must be a string (refusing to truncate file on missing content).",
+            };
+          }
+          const content = args.content;
           const absPath = resolveWorkspacePath(opts.cwd, rawPath);
           const guard = await authorizeTool("write", rawPath, {
             absPath,
@@ -1563,6 +628,17 @@ export function createToolset(opts: ToolsetOptions) {
             ? `${endpointUrl(baseUrl, "images").replace(/\/generations$/, "")}/edits`
             : endpointUrl(baseUrl, "images");
 
+          let apiHost = "";
+          try {
+            apiHost = new URL(url).hostname;
+          } catch {
+            /* ignore */
+          }
+          const apiNetDenied = await authorizeTool("webfetch", apiHost || url, {
+            label: `image_generate(${apiHost || url})`,
+          });
+          if (apiNetDenied) return apiNetDenied;
+
           const reqBody: Record<string, unknown> = {
             model: requestedModel,
             prompt,
@@ -1609,13 +685,80 @@ export function createToolset(opts: ToolsetOptions) {
               ? (dataArr[0] as Record<string, unknown>)
               : {};
 
+          const MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024;
           let imgBuffer: Buffer | null = null;
           if (typeof firstItem.b64_json === "string" && firstItem.b64_json.length > 0) {
             imgBuffer = Buffer.from(firstItem.b64_json, "base64");
           } else if (typeof firstItem.url === "string" && firstItem.url.length > 0) {
-            const dl = await fetchImpl(firstItem.url);
-            if (dl.ok) {
-              imgBuffer = Buffer.from(await dl.arrayBuffer());
+            let dlUrl: URL;
+            try {
+              dlUrl = new URL(firstItem.url);
+            } catch {
+              return { isError: true, output: `image_generate returned invalid image URL.` };
+            }
+            if (dlUrl.protocol !== "http:" && dlUrl.protocol !== "https:") {
+              return {
+                isError: true,
+                output: `image_generate refused disallowed URL protocol '${dlUrl.protocol}'.`,
+              };
+            }
+            if (!privateFetchAllowed() && isPrivateOrLocalHost(dlUrl.hostname)) {
+              return {
+                isError: true,
+                output: `image_generate refused local/private image download host '${dlUrl.hostname}'.`,
+              };
+            }
+            const dlGuard = await authorizeTool("webfetch", dlUrl.hostname, {
+              label: `image_generate download(${dlUrl.hostname})`,
+            });
+            if (dlGuard) return dlGuard;
+
+            const dlTimeout = AbortSignal.timeout(60_000);
+            const dlSignal = opts.signal
+              ? typeof AbortSignal.any === "function"
+                ? AbortSignal.any([opts.signal, dlTimeout])
+                : opts.signal
+              : dlTimeout;
+            const dl = await fetchImpl(dlUrl.href, { redirect: "manual", signal: dlSignal });
+            if (!dl.ok) {
+              await dl.body?.cancel().catch(() => {});
+              return {
+                isError: true,
+                output: `image_generate failed downloading generated image (${dl.status}).`,
+              };
+            }
+            const chunks: Uint8Array[] = [];
+            let totalBytes = 0;
+            if (dl.body) {
+              const reader = dl.body.getReader();
+              try {
+                while (true) {
+                  const { value, done } = await reader.read();
+                  if (done) break;
+                  if (!value) continue;
+                  totalBytes += value.byteLength;
+                  if (totalBytes > MAX_GENERATED_IMAGE_BYTES) {
+                    await reader.cancel().catch(() => {});
+                    return {
+                      isError: true,
+                      output: `image_generate error: downloaded image exceeded 20 MiB limit.`,
+                    };
+                  }
+                  chunks.push(value);
+                }
+              } finally {
+                reader.releaseLock();
+              }
+              imgBuffer = Buffer.concat(chunks);
+            } else {
+              const arr = await dl.arrayBuffer();
+              if (arr.byteLength > MAX_GENERATED_IMAGE_BYTES) {
+                return {
+                  isError: true,
+                  output: `image_generate error: downloaded image exceeded 20 MiB limit.`,
+                };
+              }
+              imgBuffer = Buffer.from(arr);
             }
           }
 
@@ -1625,14 +768,20 @@ export function createToolset(opts: ToolsetOptions) {
               output: `image_generate response contained no image payload: ${rawText.slice(0, 300)}`,
             };
           }
+          const magic = detectImageMagic(imgBuffer);
+          if (!magic) {
+            return {
+              isError: true,
+              output: `image_generate error: response payload was not a valid PNG, JPEG, GIF, or WebP image.`,
+            };
+          }
 
           const absOut = resolveWorkspacePath(opts.cwd, rawOut);
           opts.checkpoints.snapshotBeforeWrite(absOut);
           mkdirSync(dirname(absOut), { recursive: true });
           writeFileSync(absOut, imgBuffer);
 
-          const magic = detectImageMagic(imgBuffer);
-          const dimInfo = magic ? `${magic.width}x${magic.height} ${magic.mimeType}` : "image";
+          const dimInfo = `${magic.width}x${magic.height} ${magic.mimeType}`;
           const kb = Math.max(1, Math.round(imgBuffer.length / 1024));
           return {
             output: `Generated image using '${requestedModel}' and saved to ${rawOut} (${dimInfo}, ${kb} KB).`,
@@ -1650,26 +799,33 @@ export function createToolset(opts: ToolsetOptions) {
               output: "edit_file error: 'path' parameter is required (e.g. path: 'src/index.ts').",
             };
           }
-          const rawOld = String(args.oldString ?? "");
-          const rawNew = String(args.newString ?? "");
-          const replaceAll = args.replaceAll === true;
-          if (rawOld.length === 0) {
+          if (typeof args.oldString !== "string" || args.oldString.length === 0) {
             return {
               isError: true,
               output:
                 "edit_file error: 'oldString' must be a non-empty exact snippet. Use write_file for new files.",
             };
           }
+          if (typeof args.newString !== "string") {
+            return {
+              isError: true,
+              output:
+                "edit_file error: 'newString' parameter must be a string (pass \"\" explicitly to delete code).",
+            };
+          }
+          const rawOld = args.oldString;
+          const rawNew = args.newString;
+          const replaceAll = args.replaceAll === true;
 
           const absPath = resolveWorkspacePath(opts.cwd, rawPath);
-          if (!existsSync(absPath)) {
-            return { isError: true, output: `File not found: ${rawPath}` };
-          }
           const guard = await authorizeTool("write", rawPath, {
             absPath,
             label: `edit_file(${rawPath})`,
           });
           if (guard) return guard;
+          if (!existsSync(absPath)) {
+            return { isError: true, output: `File not found: ${rawPath}` };
+          }
           if (statSync(absPath).isDirectory()) {
             return {
               isError: true,
@@ -1692,10 +848,25 @@ export function createToolset(opts: ToolsetOptions) {
             }
           }
 
-          // Fallback: trimmed line-by-line match if indentation/trailing spaces differed slightly
-          if (!normOriginal.includes(targetOld)) {
+          let updatedLf: string;
+          let replacedCount: number;
+
+          if (normOriginal.includes(targetOld)) {
+            const occurrences = normOriginal.split(targetOld).length - 1;
+            if (occurrences > 1 && !replaceAll) {
+              return {
+                isError: true,
+                output: `edit_file failed: oldString matched ${occurrences} locations in ${rawPath}. Include more surrounding context or set replaceAll: true.`,
+              };
+            }
+            updatedLf = replaceAll
+              ? normOriginal.split(targetOld).join(targetNew)
+              : normOriginal.replace(targetOld, () => targetNew);
+            replacedCount = replaceAll ? occurrences : 1;
+          } else {
             const origLines = normOriginal.split("\n");
             const oldLines = targetOld.split("\n");
+            const matchedStarts: number[] = [];
             if (oldLines.length > 0 && oldLines.length <= origLines.length) {
               for (let start = 0; start <= origLines.length - oldLines.length; start++) {
                 let allMatch = true;
@@ -1706,282 +877,57 @@ export function createToolset(opts: ToolsetOptions) {
                   }
                 }
                 if (allMatch) {
-                  targetOld = origLines.slice(start, start + oldLines.length).join("\n");
-                  break;
+                  matchedStarts.push(start);
+                  start += oldLines.length - 1;
                 }
               }
             }
+            if (matchedStarts.length === 0) {
+              return {
+                isError: true,
+                output: `edit_file failed: oldString not found in ${rawPath}. Read the file again to verify exact contents.`,
+              };
+            }
+            if (matchedStarts.length > 1 && !replaceAll) {
+              return {
+                isError: true,
+                output: `edit_file failed: oldString matched ${matchedStarts.length} locations in ${rawPath}. Include more surrounding context or set replaceAll: true.`,
+              };
+            }
+            const newLines = targetNew.split("\n");
+            const nextLines = [...origLines];
+            for (let idx = matchedStarts.length - 1; idx >= 0; idx--) {
+              nextLines.splice(matchedStarts[idx]!, oldLines.length, ...newLines);
+            }
+            updatedLf = nextLines.join("\n");
+            replacedCount = matchedStarts.length;
           }
-
-          if (!normOriginal.includes(targetOld)) {
-            return {
-              isError: true,
-              output: `edit_file failed: oldString not found in ${rawPath}. Read the file again to verify exact contents.`,
-            };
-          }
-
-          const occurrences = normOriginal.split(targetOld).length - 1;
-          if (occurrences > 1 && !replaceAll) {
-            return {
-              isError: true,
-              output: `edit_file failed: oldString matched ${occurrences} locations in ${rawPath}. Include more surrounding context or set replaceAll: true.`,
-            };
-          }
-
-          const updatedLf = replaceAll
-            ? normOriginal.split(targetOld).join(targetNew)
-            : normOriginal.replace(targetOld, () => targetNew);
 
           const finalContent = usesCrlf ? updatedLf.replace(/\n/g, "\r\n") : updatedLf;
           opts.checkpoints.snapshotBeforeWrite(absPath);
           writeFileSync(absPath, finalContent, "utf8");
           const lspSummary = await collectDiagnosticsSummary(opts.lspManager, absPath, opts.cwd);
           return {
-            output: `Edited ${rawPath} (${replaceAll ? occurrences : 1} replacement${occurrences > 1 && replaceAll ? "s" : ""})${lspSummary}`,
-            summary: `${replaceAll ? occurrences : 1} replacement${occurrences > 1 && replaceAll ? "s" : ""}`,
+            output: `Edited ${rawPath} (${replacedCount} replacement${replacedCount > 1 ? "s" : ""})${lspSummary}`,
+            summary: `${replacedCount} replacement${replacedCount > 1 ? "s" : ""}`,
             durationMs: Date.now() - startedAt,
             diff: { filePath: rawPath, before: normOriginal, after: updatedLf },
           };
         }
 
         case "apply_patch": {
-          const startedAt = Date.now();
-          const patchText = String(args.patchText ?? "");
-          if (!patchText.trim()) {
-            return { isError: true, output: "patchText is required" };
-          }
-          type Hunk = { oldLines: string[]; newLines: string[] };
-          type PatchOp =
-            | { kind: "add"; relPath: string; content: string }
-            | { kind: "delete"; relPath: string }
-            | { kind: "update"; relPath: string; hunks: Hunk[] };
-
-          const lines = patchText.replace(/\r\n/g, "\n").split("\n");
-          const ops: PatchOp[] = [];
-          let i = 0;
-
-          while (i < lines.length) {
-            const line = lines[i]!;
-            if (line.startsWith("*** Add File:")) {
-              const relPath = line.slice("*** Add File:".length).trim();
-              i++;
-              const contentLines: string[] = [];
-              while (i < lines.length && !lines[i]!.startsWith("*** ")) {
-                const l = lines[i]!;
-                contentLines.push(l.startsWith("+") ? l.slice(1) : l);
-                i++;
-              }
-              if (!relPath) {
-                return { isError: true, output: "apply_patch error: empty '*** Add File:' path." };
-              }
-              ops.push({ kind: "add", relPath, content: contentLines.join("\n") + "\n" });
-              continue;
-            }
-            if (line.startsWith("*** Delete File:")) {
-              const relPath = line.slice("*** Delete File:".length).trim();
-              if (!relPath) {
-                return { isError: true, output: "apply_patch error: empty '*** Delete File:' path." };
-              }
-              ops.push({ kind: "delete", relPath });
-              i++;
-              continue;
-            }
-            if (line.startsWith("*** Update File:")) {
-              const relPath = line.slice("*** Update File:".length).trim();
-              if (!relPath) {
-                return { isError: true, output: "apply_patch error: empty '*** Update File:' path." };
-              }
-              i++;
-
-              const hunks: Hunk[] = [];
-              let currentHunk: Hunk | null = null;
-              while (i < lines.length && !lines[i]!.startsWith("*** ")) {
-                const l = lines[i]!;
-                if (l.startsWith("@@")) {
-                  if (currentHunk && (currentHunk.oldLines.length > 0 || currentHunk.newLines.length > 0)) {
-                    hunks.push(currentHunk);
-                  }
-                  currentHunk = { oldLines: [], newLines: [] };
-                  i++;
-                  continue;
-                }
-                if (l.startsWith("---") || l.startsWith("+++")) {
-                  i++;
-                  continue;
-                }
-                if (!currentHunk) currentHunk = { oldLines: [], newLines: [] };
-                if (l.startsWith("-")) {
-                  currentHunk.oldLines.push(l.slice(1));
-                } else if (l.startsWith("+")) {
-                  currentHunk.newLines.push(l.slice(1));
-                } else if (l.startsWith(" ")) {
-                  currentHunk.oldLines.push(l.slice(1));
-                  currentHunk.newLines.push(l.slice(1));
-                } else if (l.length > 0) {
-                  currentHunk.oldLines.push(l);
-                  currentHunk.newLines.push(l);
-                }
-                i++;
-              }
-              if (currentHunk && (currentHunk.oldLines.length > 0 || currentHunk.newLines.length > 0)) {
-                hunks.push(currentHunk);
-              }
-              ops.push({ kind: "update", relPath, hunks });
-              continue;
-            }
-            i++;
-          }
-
-          if (ops.length === 0) {
-            return { isError: true, output: "No valid *** Add/Update/Delete File sections matched in patchText." };
-          }
-
-          for (const op of ops) {
-            const guard = await authorizeTool("write", op.relPath, {
-              absPath: resolveWorkspacePath(opts.cwd, op.relPath),
-              label: `apply_patch(${op.relPath})`,
-            });
-            if (guard) return guard;
-          }
-
-          // Stage every file in memory first. Nothing is written unless every hunk matches.
-          type StagedWrite = {
-            absPath: string;
-            relPath: string;
-            before: string;
-            after: string | null;
-            label: string;
-          };
-          const staged = new Map<string, StagedWrite>();
-
-          for (const op of ops) {
-            const absPath = resolveWorkspacePath(opts.cwd, op.relPath);
-            const existing = staged.get(absPath);
-            const diskBefore = existsSync(absPath) ? readFileSync(absPath, "utf8") : null;
-            const original = existing
-              ? (existing.after ?? existing.before)
-              : (diskBefore ?? "");
-
-            if (op.kind === "add") {
-              staged.set(absPath, {
+          return applyPatchToWorkspace({
+            cwd: opts.cwd,
+            patchText: String(args.patchText ?? ""),
+            checkpoints: opts.checkpoints,
+            authorizeWrite: (relPath, absPath) =>
+              authorizeTool("write", relPath, {
                 absPath,
-                relPath: op.relPath,
-                before: original,
-                after: op.content,
-                label: `added ${op.relPath}`,
-              });
-              continue;
-            }
-
-            if (op.kind === "delete") {
-              if (!existing && diskBefore === null) {
-                return { isError: true, output: `apply_patch error: file not found: ${op.relPath}` };
-              }
-              staged.set(absPath, {
-                absPath,
-                relPath: op.relPath,
-                before: original,
-                after: null,
-                label: `deleted ${op.relPath}`,
-              });
-              continue;
-            }
-
-            if (!existing && diskBefore === null) {
-              return {
-                isError: true,
-                output: `apply_patch aborted: file not found: ${op.relPath}. No files were changed.`,
-              };
-            }
-            if (op.hunks.length === 0) {
-              return {
-                isError: true,
-                output: `apply_patch aborted: '*** Update File: ${op.relPath}' contained no hunks. No files were changed.`,
-              };
-            }
-
-            const usesCrlf = (existing ? (existing.after ?? existing.before) : (diskBefore ?? "")).includes(
-              "\r\n",
-            );
-            let cur = original.replace(/\r\n/g, "\n");
-            for (let hunkIdx = 0; hunkIdx < op.hunks.length; hunkIdx++) {
-              const hunk = op.hunks[hunkIdx]!;
-              const oldBlock = hunk.oldLines.join("\n");
-              const newBlock = hunk.newLines.join("\n");
-              let applied = false;
-
-              if (oldBlock.length > 0 && cur.includes(oldBlock)) {
-                cur = cur.replace(oldBlock, () => newBlock);
-                applied = true;
-              } else if (oldBlock.length > 0) {
-                const curArr = cur.split("\n");
-                const oldArr = hunk.oldLines;
-                for (let s = 0; s <= curArr.length - oldArr.length; s++) {
-                  let ok = true;
-                  for (let k = 0; k < oldArr.length; k++) {
-                    if (curArr[s + k]!.trim() !== oldArr[k]!.trim()) {
-                      ok = false;
-                      break;
-                    }
-                  }
-                  if (ok) {
-                    curArr.splice(s, oldArr.length, ...hunk.newLines);
-                    cur = curArr.join("\n");
-                    applied = true;
-                    break;
-                  }
-                }
-              } else if (newBlock.length > 0) {
-                cur = cur + (cur.endsWith("\n") ? "" : "\n") + newBlock + "\n";
-                applied = true;
-              }
-
-              if (!applied) {
-                return {
-                  isError: true,
-                  output: `apply_patch aborted: hunk ${hunkIdx + 1}/${op.hunks.length} for ${op.relPath} did not match the file. No files were changed; re-read the file and send a corrected patch.`,
-                };
-              }
-            }
-
-            staged.set(absPath, {
-              absPath,
-              relPath: op.relPath,
-              before: existing ? existing.before : (diskBefore ?? ""),
-              after: usesCrlf ? cur.replace(/\n/g, "\r\n") : cur,
-              label: `updated ${op.relPath}`,
-            });
-          }
-
-          const touched: string[] = [];
-          let lastDiff: ToolExecutionDiff | undefined;
-          const lspSummaries: string[] = [];
-          for (const write of staged.values()) {
-            opts.checkpoints.snapshotBeforeWrite(write.absPath);
-            if (write.after === null) {
-              rmSync(write.absPath, { force: true });
-            } else {
-              mkdirSync(dirname(write.absPath), { recursive: true });
-              writeFileSync(write.absPath, write.after, "utf8");
-            }
-            lastDiff = {
-              filePath: write.relPath,
-              before: write.before,
-              after: write.after ?? "",
-            };
-            touched.push(write.label);
-            if (write.after !== null) {
-              const summary = await collectDiagnosticsSummary(opts.lspManager, write.absPath, opts.cwd);
-              if (summary) lspSummaries.push(summary.trim());
-            }
-          }
-
-          return {
-            output: `Applied patch: ${touched.join(", ")}${lspSummaries.length > 0 ? `\n\n${lspSummaries.join("\n\n")}` : ""}`,
-            summary: touched.join(", "),
-            durationMs: Date.now() - startedAt,
-            diff: lastDiff,
-          };
+                label: `apply_patch(${relPath})`,
+              }),
+            collectDiagnostics: (absPath) =>
+              collectDiagnosticsSummary(opts.lspManager, absPath, opts.cwd),
+          });
         }
 
         case "glob_files": {
@@ -2165,6 +1111,14 @@ export function createToolset(opts: ToolsetOptions) {
             format,
             fetchFn: opts.fetchFn,
             signal: opts.signal,
+            authorizeHost: async (targetHost, targetUrl) => {
+              const hopDenied = await authorizeTool("webfetch", targetHost || targetUrl, {
+                label: `web_fetch(${targetUrl})`,
+              });
+              if (hopDenied) {
+                throw new Error(hopDenied.output);
+              }
+            },
           });
           return {
             output: res.content,
@@ -2276,12 +1230,18 @@ export function createToolset(opts: ToolsetOptions) {
                 durationMs: Date.now() - startedAt,
               };
             }
+            if (!existsSync(workdir)) {
+              return { isError: true, output: `run_shell error: working directory does not exist: ${workdir}` };
+            }
             const child = spawn(sandboxed.bin, sandboxed.args, {
               cwd: workdir,
               env: childEnv,
               detached: process.platform !== "win32",
               stdio: "ignore",
               windowsHide: true,
+            });
+            child.on("error", () => {
+              /* prevent unhandled 'error' event crashing the CLI process */
             });
             child.unref();
             return {
@@ -2301,14 +1261,17 @@ export function createToolset(opts: ToolsetOptions) {
               cwd: workdir,
               stdio: ["ignore", "pipe", "pipe"],
               windowsHide: true,
-              // POSIX: own process group so timeouts/aborts can terminate grandchildren too.
               detached: process.platform !== "win32",
               env: childEnv,
             });
+            const outDec = new StringDecoder("utf8");
+            const errDec = new StringDecoder("utf8");
             let outBuf = "";
             let errBuf = "";
+            let captureTruncated = false;
             let settled = false;
             let aborted = false;
+            let exitFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
             const detachAbort = () => {
               opts.signal?.removeEventListener("abort", onAbort);
@@ -2318,7 +1281,10 @@ export function createToolset(opts: ToolsetOptions) {
               if (settled) return;
               settled = true;
               clearTimeout(timer);
+              if (exitFallbackTimer) clearTimeout(exitFallbackTimer);
               detachAbort();
+              outBuf += outDec.end();
+              errBuf += errDec.end();
               try {
                 child.stdout?.destroy();
                 child.stderr?.destroy();
@@ -2330,9 +1296,12 @@ export function createToolset(opts: ToolsetOptions) {
                 .join("\n")
                 .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
                 .trim();
+              const capNote = captureTruncated
+                ? `\n[Note: output capture exceeded ${MAX_SHELL_CAPTURE_CHARS} chars; later output was dropped]`
+                : "";
               resPromise({
                 text:
-                  rawCombined ||
+                  (rawCombined ? rawCombined + capNote : "") ||
                   (code === 0
                     ? "(no output)"
                     : aborted
@@ -2345,21 +1314,23 @@ export function createToolset(opts: ToolsetOptions) {
             };
 
             child.stdout.on("data", (d: Buffer) => {
-              if (outBuf.length < MAX_SHELL_CAPTURE_CHARS) outBuf += d.toString("utf8");
+              if (outBuf.length < MAX_SHELL_CAPTURE_CHARS) outBuf += outDec.write(d);
+              else captureTruncated = true;
             });
             child.stderr.on("data", (d: Buffer) => {
-              if (errBuf.length < MAX_SHELL_CAPTURE_CHARS) errBuf += d.toString("utf8");
+              if (errBuf.length < MAX_SHELL_CAPTURE_CHARS) errBuf += errDec.write(d);
+              else captureTruncated = true;
             });
 
             const onAbort = () => {
               aborted = true;
               errBuf += "\n[Command cancelled by user]";
-              killProcessTree(child);
+              killProcessTree(child, { sync: true });
               finish(130);
             };
 
             const timer = setTimeout(() => {
-              killProcessTree(child);
+              killProcessTree(child, { sync: true });
               finish(124, true);
             }, timeoutMs);
 
@@ -2371,8 +1342,24 @@ export function createToolset(opts: ToolsetOptions) {
               }
             }
 
-            child.on("exit", (code) => {
-              setTimeout(() => finish(code ?? 0), 80);
+            const computeExitCode = (code: number | null, signal: NodeJS.Signals | null): number => {
+              if (typeof code === "number") return code;
+              if (signal) {
+                errBuf += `\n[Process terminated by signal ${signal}]`;
+                return 128;
+              }
+              return 1;
+            };
+
+            child.on("close", (code, signal) => {
+              finish(computeExitCode(code, signal));
+            });
+            child.on("exit", (code, signal) => {
+              if (exitFallbackTimer) clearTimeout(exitFallbackTimer);
+              exitFallbackTimer = setTimeout(() => {
+                finish(computeExitCode(code, signal));
+              }, 300);
+              exitFallbackTimer.unref?.();
             });
             child.on("error", (err) => {
               errBuf += `\n${err.message}`;
@@ -2382,10 +1369,7 @@ export function createToolset(opts: ToolsetOptions) {
 
           let formatted = output.text;
           if (formatted.length > MAX_INLINE_OUTPUT_CHARS) {
-            const spillDir = join(tmpdir(), "aivokey-cli-spill");
-            mkdirSync(spillDir, { recursive: true });
-            const spillFile = join(spillDir, `cmd-${Date.now()}.log`);
-            writeFileSync(spillFile, formatted, "utf8");
+            const spillFile = writeSpillFile("shell", "cmd", "log", formatted);
             formatted =
               formatted.slice(0, MAX_INLINE_OUTPUT_CHARS) +
               `\n\n... [Output truncated (${formatted.length} chars captured). Captured output saved to ${spillFile}]`;
@@ -2581,11 +1565,25 @@ export function createToolset(opts: ToolsetOptions) {
         }
 
         case "memory_remember": {
-          const guard = await checkMutationAllowed("memory_remember");
+          const guard = await authorizeTool("write", memory.filePath, {
+            absPath: memory.filePath,
+            label: "memory_remember",
+          });
           if (guard) return guard;
-          const category = (args.category ?? "workflow") as MemoryCategory;
-          const title = String(args.title ?? "");
-          const content = String(args.content ?? "");
+          const validCats: MemoryCategory[] = [
+            "preference",
+            "architecture",
+            "bug_lesson",
+            "workflow",
+            "skill_insight",
+          ];
+          const rawCat = String(args.category ?? "workflow") as MemoryCategory;
+          const category: MemoryCategory = validCats.includes(rawCat) ? rawCat : "workflow";
+          const title = String(args.title ?? "").trim();
+          const content = String(args.content ?? "").trim();
+          if (!title || !content) {
+            return { isError: true, output: "memory_remember error: 'title' and 'content' are required." };
+          }
           const tags = Array.isArray(args.tags) ? args.tags.map(String) : [];
           const entry = memory.remember({
             category,
@@ -2595,9 +1593,25 @@ export function createToolset(opts: ToolsetOptions) {
             projectScope: opts.cwd,
           });
           return {
-            output: `Saved to self-learning memory [${entry.category}]: ${entry.title}`,
+            output: `Saved to self-learning memory [${entry.category}] (${entry.id}): ${entry.title}`,
             summary: entry.title,
           };
+        }
+
+        case "memory_forget": {
+          const guard = await authorizeTool("write", memory.filePath, {
+            absPath: memory.filePath,
+            label: "memory_forget",
+          });
+          if (guard) return guard;
+          const id = String(args.id ?? "").trim();
+          if (!id) {
+            return { isError: true, output: "memory_forget error: 'id' is required." };
+          }
+          const removed = memory.forget(id);
+          return removed
+            ? { output: `Deleted memory entry '${id}'.`, summary: id }
+            : { isError: true, output: `Memory entry '${id}' not found.` };
         }
 
         case "memory_search": {
@@ -2642,13 +1656,29 @@ export function createToolset(opts: ToolsetOptions) {
         }
 
         case "skill_create": {
-          const guard = await checkMutationAllowed("skill_create");
-          if (guard) return guard;
-          const id = String(args.id ?? "");
-          const skillName = String(args.name ?? id);
-          const description = String(args.description ?? "");
-          const body = String(args.body ?? "");
+          const id = String(args.id ?? "").trim();
+          const skillName = String(args.name ?? id).trim();
+          const description = String(args.description ?? "").trim();
+          const body = String(args.body ?? "").trim();
+          if (!id || !description) {
+            return {
+              isError: true,
+              output: "skill_create error: 'id' and non-empty 'description' are required.",
+            };
+          }
           const scope = args.scope === "project" ? "project" : "global";
+          const cleanId = id
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, "-")
+            .replace(/^-+|-+$/g, "");
+          const destRoot =
+            scope === "project" ? join(opts.cwd, ".aivokey", "skills") : skills.globalSkillsDir;
+          const destPath = join(destRoot, cleanId || "skill", "SKILL.md");
+          const guard = await authorizeTool("write", destPath, {
+            absPath: destPath,
+            label: `skill_create(${cleanId || id}, scope=${scope})`,
+          });
+          if (guard) return guard;
           const created = skills.createOrEvolveSkill({
             id,
             name: skillName,
@@ -2710,7 +1740,8 @@ export function createToolset(opts: ToolsetOptions) {
               isError: true,
               output: `Blocked: ${name} mutates or navigates a live browser and is not available in plan/read-only mode.`,
             };
-          }          const isReadOnlyAction =
+          }
+          const isReadOnlyAction =
             name === "browser_snapshot" || name === "browser_screenshot";
           if (!isReadOnlyAction) {
             const guard = await checkMutationAllowed(name);
@@ -2722,6 +1753,40 @@ export function createToolset(opts: ToolsetOptions) {
               const url = String(args.url ?? "").trim();
               if (!url) {
                 return { isError: true, output: "browser_navigate error: 'url' is required." };
+              }
+              if (/^https?:\/\//i.test(url)) {
+                let host = "";
+                try {
+                  host = new URL(url).hostname;
+                } catch {
+                  /* open() reports invalid URL */
+                }
+                const isLocal = host === "localhost" || host === "127.0.0.1" || host === "::1";
+                if (!isLocal) {
+                  const netGuard = await authorizeTool("webfetch", host || url, {
+                    label: `browser_navigate(${url})`,
+                  });
+                  if (netGuard) return netGuard;
+                }
+              } else if (/^file:\/\//i.test(url)) {
+                let absFile: string;
+                try {
+                  absFile = fileURLToPath(url);
+                } catch {
+                  return { isError: true, output: `Invalid file URL: ${url}` };
+                }
+                const readGuard = await authorizeTool("read", absFile, {
+                  absPath: absFile,
+                  label: `browser_navigate(${url})`,
+                });
+                if (readGuard) return readGuard;
+              } else if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) {
+                const absFile = resolveWorkspacePath(opts.cwd, url);
+                const readGuard = await authorizeTool("read", url, {
+                  absPath: absFile,
+                  label: `browser_navigate(${url})`,
+                });
+                if (readGuard) return readGuard;
               }
               const result = await browser.open(url);
               return {
@@ -2839,6 +1904,7 @@ export function createToolset(opts: ToolsetOptions) {
             }
             const before = readNotebook(absPath);
             const beforeText = formatNotebook(before, 0);
+            opts.checkpoints.snapshotBeforeWrite(absPath);
             let message: string;
             if (action === "insert") {
               const index = Number(args.index ?? before.cells.length + 1);
@@ -2873,7 +1939,6 @@ export function createToolset(opts: ToolsetOptions) {
                     : undefined,
               });
             }
-            opts.checkpoints.snapshotBeforeWrite(absPath);
             const after = readNotebook(absPath);
             const afterText = formatNotebook(after, 0);
             return {
@@ -2894,14 +1959,45 @@ export function createToolset(opts: ToolsetOptions) {
         case "computer_use": {
           const startedAt = Date.now();
           const action = String(args.action ?? "window_list") as ComputerUseAction;
-          if (
-            action !== "window_list" &&
-            action !== "screenshot" &&
-            action !== "serve_preview" &&
-            action !== "inspect_viewports"
-          ) {
-            const guard = await checkMutationAllowed(`computer_use(${action})`);
+          const isInspectionOnly = action === "window_list" || action === "screenshot";
+          if (opts.mode === "plan" || opts.readOnlyOnly) {
+            return {
+              isError: true,
+              output: `Blocked: computer_use(${action}) is not allowed in plan/read-only mode.`,
+            };
+          }
+          if (!isInspectionOnly) {
+            const guard = await authorizeTool("shell", `computer_use:${action}`, {
+              label: `computer_use(${action})`,
+            });
             if (guard) return guard;
+          } else if (opts.mode === "safe") {
+            const guard = await authorizeTool("shell", `computer_use:${action}`, {
+              label: `computer_use(${action})`,
+            });
+            if (guard) return guard;
+          }
+          const rawTargetUrl = typeof args.url === "string" ? args.url.trim() : "";
+          if (rawTargetUrl && /^https?:\/\//i.test(rawTargetUrl)) {
+            let host = "";
+            try {
+              host = new URL(rawTargetUrl).hostname;
+            } catch {
+              /* executeComputerUse will reject invalid URL */
+            }
+            const isLocal = host === "localhost" || host === "127.0.0.1" || host === "::1";
+            if (!isLocal) {
+              if (!privateFetchAllowed() && isPrivateOrLocalHost(host)) {
+                return {
+                  isError: true,
+                  output: `Blocked: computer_use(${action}) refused private/local host '${host}'.`,
+                };
+              }
+              const netGuard = await authorizeTool("webfetch", host || rawTargetUrl, {
+                label: `computer_use(${action}, ${rawTargetUrl})`,
+              });
+              if (netGuard) return netGuard;
+            }
           }
           const viewports = Array.isArray(args.viewports)
             ? (args.viewports.filter((v) =>

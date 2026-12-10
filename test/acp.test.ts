@@ -184,7 +184,6 @@ describe("Agent Client Protocol server", () => {
   it("streams a prompt turn and cancels an in-flight request", async () => {
     const cwd = tempWorkspace();
     const client = startServer(cwd);
-    let releaseFetch: (() => void) | null = null;
     try {
       await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
       const created = (await client.request("session/new", { cwd })) as {

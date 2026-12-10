@@ -119,6 +119,8 @@ public static class AivoWinSandbox {
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern IntPtr GetStdHandle(int n);
   [DllImport("kernel32.dll", SetLastError = true)]
+  static extern uint ResumeThread(IntPtr hThread);
+  [DllImport("kernel32.dll", SetLastError = true)]
   static extern uint WaitForSingleObject(IntPtr h, uint ms);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetExitCodeProcess(IntPtr h, out uint code);
@@ -216,7 +218,9 @@ public static class AivoWinSandbox {
       char q = (char)34;
       string cmdline = shell + " -NoLogo -NoProfile -NonInteractive -File " + q + scriptPath + q;
 
-      if (!CreateProcess(null, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x00080000, IntPtr.Zero, cwd, ref si, out pi)) {
+      // Create suspended so the child cannot spawn escaped grandchildren before
+      // it is attached to the Kill-on-Job-Close Job Object.
+      if (!CreateProcess(null, new StringBuilder(cmdline), IntPtr.Zero, IntPtr.Zero, true, 0x00080004, IntPtr.Zero, cwd, ref si, out pi)) {
         throw new Win32Exception(Marshal.GetLastWin32Error());
       }
 
@@ -232,6 +236,7 @@ public static class AivoWinSandbox {
         AssignProcessToJobObject(job, pi.hProcess);
       }
 
+      ResumeThread(pi.hThread);
       WaitForSingleObject(pi.hProcess, 0xFFFFFFFF);
       uint code;
       GetExitCodeProcess(pi.hProcess, out code);
@@ -344,13 +349,25 @@ try {
       if ($LASTEXITCODE -ne 0) { throw "Failed to grant workspace ACL to AppContainer" }
     }
     if (-not $cwdInsideWorkspace -and $cwdPath -ne $workspacePath) {
-      if (-not (Test-AclCanWrite $cwdPath $sid)) {
-        & icacls.exe $cwdPath /grant ("*" + $sid + ":(OI)(CI)M") 2>$null | Out-Null
+      $cwdGrant = if ($ReadOnly.IsPresent) { "(OI)(CI)RX" } else { "(OI)(CI)M" }
+      $cwdOk = if ($ReadOnly.IsPresent) {
+        Test-AclGranted $cwdPath $sid
+      } else {
+        Test-AclCanWrite $cwdPath $sid
+      }
+      if (-not $cwdOk) {
+        & icacls.exe $cwdPath /grant ("*" + $sid + ":" + $cwdGrant) 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Failed to grant cwd ACL to AppContainer" }
       }
     }
 
-    $tempPath = Join-Path $workspacePath ".aivokey-tmp"
+    # In read-only mode, place temporary scratch outside the workspace so we
+    # never mutate or dirty the workspace directory with write ACLs.
+    $tempPath = if ($ReadOnly.IsPresent) {
+      Join-Path $originalTemp ("aivo-sbx-" + $profileName)
+    } else {
+      Join-Path $workspacePath ".aivokey-tmp"
+    }
     New-Item -ItemType Directory -Force -Path $tempPath | Out-Null
     if (-not (Test-AclCanWrite $tempPath $sid)) {
       & icacls.exe $tempPath /grant ("*" + $sid + ":(OI)(CI)M") 2>$null | Out-Null
@@ -372,7 +389,8 @@ try {
         $marker = Join-Path $nodeCacheDir ".aivo-source"
         $needsCopy = $true
         if ((Test-Path -LiteralPath $cacheNode) -and (Test-Path -LiteralPath $marker)) {
-          $markerSource = (Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue).Trim()
+          $rawMarker = Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue
+          $markerSource = if ($null -ne $rawMarker) { $rawMarker.Trim() } else { "" }
           if ($markerSource -eq $sourceNodeDir) {
             $srcTime = (Get-Item -LiteralPath (Join-Path $sourceNodeDir "node.exe")).LastWriteTimeUtc
             $dstTime = (Get-Item -LiteralPath $cacheNode).LastWriteTimeUtc
@@ -420,11 +438,11 @@ try {
   if (-not $mappedDrive) { throw "No free drive letter available for the AppContainer working directory" }
   $childCwd = if ($relativeCwd) { $mappedDrive + [char]92 + $relativeCwd } else { $mappedDrive + [char]92 }
 
-  # Rewrite absolute workspace paths to the temporary drive. Node/tools inside the
-  # AppContainer cannot realpath C:\... (root traverse is denied), and MCP server
-  # args frequently contain absolute workspace script/config paths.
-  $workspacePattern = [regex]::Escape($workspacePath).Replace('\\', '[\\/]') + '(?![A-Za-z0-9._-])'
-  $Command = [regex]::Replace($Command, $workspacePattern, $mappedDrive, "IgnoreCase")
+  # Rewrite absolute mapped-root paths to the temporary drive only when safe.
+  if ($cwdInsideWorkspace) {
+    $workspacePattern = [regex]::Escape($workspaceRoot).Replace('\\', '[\\/]') + '(?=[\\/]|["''\\s]|$)'
+    $Command = [regex]::Replace($Command, $workspacePattern, $mappedDrive, "IgnoreCase")
+  }
 
   # Node's module loader resolves main-script paths through GetFinalPathName, and
   # AppContainer cannot traverse C:\Users\... read-only. Expose the cached Node
@@ -489,7 +507,7 @@ try {
     } finally {
       Unlock-Acl
     }
-    try { [AivoWinSandbox]::DeleteProfile($profileName) } catch {}
+    try { [AivoWinSandbox]::DeleteAppContainerProfile($profileName) } catch {}
   }
 }
 `;

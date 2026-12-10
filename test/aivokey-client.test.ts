@@ -129,7 +129,7 @@ describe("aivokey-client (/v1/models & /v1/key)", () => {
       ],
     };
 
-    const mockFetch: typeof fetch = async (input, init) => {
+    const mockFetch: typeof fetch = async (_input, init) => {
       const headers = new Headers(init?.headers);
       expect(headers.get("authorization")).toBe("Bearer sk-aivo_test123456");
       return new Response(JSON.stringify(keyPayload), { status: 200 });

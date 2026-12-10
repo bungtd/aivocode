@@ -3,6 +3,29 @@
 All notable changes to AivoCode (`aivocode` / `aivo`) are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] — 2026-12-11
+
+Security hardening, runtime stability, protocol/TUI correctness, and modularization release.
+
+### Added
+- **Workspace Trust Gate:** Untrusted workspaces now default-deny project `baseUrl`, `hooks`, `mcpServers`, `lspServers`, `plugins`, `commands`, `skills`, and `mode`/`sandbox`/`permissions` relaxations until explicitly trusted via `aivo trust`, `/trust`, `--trust-workspace`, or the interactive startup prompt. Added `aivo trust list` and `aivo trust revoke`.
+- **Memory & Telemetry Lifecycle:** Added `memory_forget` tool and `/memory delete <id>`, persistent metrics snapshots at `~/.aivokey/metrics.json` for `aivo metrics`, parallel `subagent` batching, and `worktree.abort()` for failed/cancelled subagent runs.
+- **Regression Coverage:** Added `test/security-hardening.test.ts` and `test/stability-fixes.test.ts` covering Workspace Trust, credential isolation, SSRF, OAuth CSRF/XSS, Linux sandbox args, TUI infinite-loop guards, telemetry, checkpoints, worktrees, `fs-util`, and `shell-util` (43 test files / 304 tests).
+
+### Security
+- **Credential Isolation:** `apiKey`, `setupCompleted`, and `trustedWorkspaces` are never written to or read from project `.aivokey.json`; `writeFileAtomic` no longer `chmod 0700`s workspace roots; auto-hydration in `context.ts` honors `PermissionEngine` read deny rules (blocking `.env`).
+- **PermissionEngine & Path Hardening:** Fixed multi-level symlink traversal in `policyRealPath`, `..env` false rejection in `isPathInside`, path-traversal/basename/defaults bypasses, and multi-line shell injection (`dotAll` regex).
+- **Env & Secret Scrubbing:** Expanded secret env scrubbing (`PGPASSWORD`, `MYSQL_PWD`, `*_PAT`, `*_DSN`, `*_URI`, proxy credentials), blocked `${SECRET}` expansion in MCP/LSP configs, and applied `buildChildEnv` in `shell-util` and `computer-use`. Built-in slash commands always take precedence over custom commands (preventing `/login` hijacking).
+- **SSRF, OAuth, Sandbox, Computer-Use & Updater:** Fixed IPv4-mapped IPv6 hex & CGNAT detection while unblocking public `fdic.gov`/`fcbarcelona.com` domains; fixed OAuth CSRF missing-state bypass, XSS error escaping, and issuer verification; removed shell interpolation in `computer-use`; prevented writable host cache mounts in Linux `bwrap` `read-only` mode; required HTTPS and safe arg execution in `aivo update`; enforced fail-closed CLI flag validation.
+
+### Fixed
+- **Runtime & Lifecycle:** Prevented child subagents from disposing parent `McpManager`/`LspManager` (`ownsSharedResources`); fixed `streamTurn` abort/timeout wiring; preserved worktrees on merge conflict and included committed changes (`baseCommit..HEAD`); cleared stale `redo.json` on `beginTurn()` and stopped empty turns from evicting undo checkpoints; fixed Windows `cmd.exe` verbatim quoting in `shell-util.ts` and PS 5.1 short-circuit `&&`/`||` normalization.
+- **Protocols & Tools:** Fixed MCP incremental SSE streaming, same-origin checks, and shared auth store; LSP in-flight init lock & `SymbolInformation[]`; ACP parallel tool calls & `allow-always`; `htmlToMarkdown` preserving `<T>` generics; `apply_patch` `---`/`+++` & blank lines; `anti_slop_audit` `empty_catch` rule; `Tracer.enabled` no-op & secret redaction.
+- **TUI & Input Fidelity:** Fixed 100% CPU infinite loop on non-SGR CSI sequences in `sliceToWidth`/`wrapTranscriptLines`; added signal/EOF terminal alt-screen restoration, busy Enter re-entrancy guard, FIFO confirm modal queue, stateful UTF-8/escape/bracketed-paste stdin decoder, grapheme-aware cursor/selection, tab expansion, BMP emoji widths, and consistent `F2`/history/custom-command handling.
+
+### Changed
+- Extracted shared primitives (`src/shared/process-tree.ts`, `src/shared/spill-store.ts`), modularized `src/tools/*` and `src/ui/tui/*`, enabled `noUnusedLocals` & `noUnusedParameters`, cleaned `dist/` before builds, removed tracked `aivocode-1.0.0.tgz`, and updated CI to `pnpm --frozen-lockfile` + `macos-latest`.
+
 ## [1.1.2] — 2026-11-10
 
 Patch release: the TUI now measures terminal cells instead of string length,

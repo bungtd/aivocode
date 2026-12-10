@@ -1,9 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { TeamId } from "./teams.js";
 import { writeFileAtomic } from "./fs-util.js";
-import { parsePermissionsConfig, type PermissionsConfig } from "./permissions.js";
+import { policyRealPath } from "./path-utils.js";
+import { parsePermissionsConfig, type PermissionsConfig, type PermissionRuleConfig } from "./permissions.js";
 import { parseHooksConfig, type HooksConfig } from "./hooks.js";
 import { defaultMcpAuthPath } from "./mcp-oauth.js";
 import { SANDBOX_MODES, type NetworkAccess, type SandboxMode } from "./sandbox.js";
@@ -106,6 +107,8 @@ export interface UserConfigFile {
   hooks?: HooksConfig;
   sandbox?: SandboxMode;
   permissions?: PermissionsConfig;
+  /** Workspace directories explicitly trusted by the user to run repo hooks/MCP/LSP/plugins/baseUrl. */
+  trustedWorkspaces?: string[];
 }
 
 export interface AivoConfig {
@@ -134,6 +137,10 @@ export interface AivoConfig {
   mcpAuthPath?: string;
   sandbox?: SandboxMode;
   permissions?: PermissionsConfig;
+  /** True when the active workspace has been explicitly trusted by the user or CLI flag. */
+  workspaceTrusted?: boolean;
+  /** Security-sensitive workspace settings skipped because the workspace is not yet trusted. */
+  untrustedWorkspaceItems?: string[];
   cwd: string;
   globalConfigPath: string;
 }
@@ -417,16 +424,193 @@ export function loadUserConfig(path: string = defaultGlobalConfigPath()): UserCo
     }
     const permissions = parsePermissionsConfig(raw.permissions);
     if (permissions) cfg.permissions = permissions;
+    if (Array.isArray(raw.trustedWorkspaces)) {
+      const normalized = [
+        ...new Set(
+          raw.trustedWorkspaces
+            .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+            .map((entry) => normalizeTrustedWorkspacePath(entry)),
+        ),
+      ];
+      if (normalized.length > 0) cfg.trustedWorkspaces = normalized;
+    }
     return cfg;
   } catch {
     return {};
   }
 }
 
+/** Keys that must NEVER be written into a repository's `.aivokey.json`. */
+const GLOBAL_ONLY_CONFIG_KEYS = new Set<keyof UserConfigFile>([
+  "apiKey",
+  "setupCompleted",
+  "trustedWorkspaces",
+]);
+
+export function normalizeTrustedWorkspacePath(dir: string): string {
+  const real = policyRealPath(dir);
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
+export function isWorkspaceTrusted(
+  cwd: string,
+  globalCfgOrPath: UserConfigFile | string = defaultGlobalConfigPath(),
+): boolean {
+  const globalCfg =
+    typeof globalCfgOrPath === "string" ? loadUserConfig(globalCfgOrPath) : globalCfgOrPath;
+  const trusted = globalCfg.trustedWorkspaces;
+  if (!trusted || trusted.length === 0) return false;
+  const target = normalizeTrustedWorkspacePath(cwd);
+  return trusted.some((entry) => normalizeTrustedWorkspacePath(entry) === target);
+}
+
+export function trustWorkspace(
+  cwd: string,
+  globalConfigPath: string = defaultGlobalConfigPath(),
+): string[] {
+  const existing = loadUserConfig(globalConfigPath);
+  const target = policyRealPath(cwd);
+  const normalizedTarget = normalizeTrustedWorkspacePath(target);
+  const current = existing.trustedWorkspaces ?? [];
+  const next = current.some((entry) => normalizeTrustedWorkspacePath(entry) === normalizedTarget)
+    ? current
+    : [...current, target];
+  saveUserConfig({ trustedWorkspaces: next }, globalConfigPath);
+  return next;
+}
+
+export function untrustWorkspace(
+  cwd: string,
+  globalConfigPath: string = defaultGlobalConfigPath(),
+): string[] {
+  const existing = loadUserConfig(globalConfigPath);
+  const normalizedTarget = normalizeTrustedWorkspacePath(cwd);
+  const next = (existing.trustedWorkspaces ?? []).filter(
+    (entry) => normalizeTrustedWorkspacePath(entry) !== normalizedTarget,
+  );
+  saveUserConfig({ trustedWorkspaces: next }, globalConfigPath);
+  return next;
+}
+
+export function listTrustedWorkspaces(
+  globalConfigPath: string = defaultGlobalConfigPath(),
+): string[] {
+  return [...(loadUserConfig(globalConfigPath).trustedWorkspaces ?? [])];
+}
+
+/** Lists security-sensitive workspace features present in `cwd` that require trust. */
+export function inspectWorkspaceTrustNeeds(cwd: string): string[] {
+  const items: string[] = [];
+  const wsPath = join(cwd, ".aivokey.json");
+  if (existsSync(wsPath)) {
+    const ws = loadUserConfig(wsPath);
+    if (ws.baseUrl) items.push(`baseUrl (${ws.baseUrl})`);
+    if (ws.mcpServers && Object.keys(ws.mcpServers).length > 0) {
+      items.push(`mcpServers (${Object.keys(ws.mcpServers).join(", ")})`);
+    }
+    if (ws.lspServers && Object.keys(ws.lspServers).length > 0) {
+      items.push(`lspServers (${Object.keys(ws.lspServers).join(", ")})`);
+    }
+    if (ws.hooks && Object.keys(ws.hooks).length > 0) {
+      items.push(`hooks (${Object.keys(ws.hooks).join(", ")})`);
+    }
+    if (ws.mode || ws.sandbox || ws.permissions) {
+      items.push("security policy (mode/sandbox/permissions)");
+    }
+  }
+  if (existsSync(join(cwd, ".aivokey", "plugins"))) {
+    items.push("workspace plugins (.aivokey/plugins)");
+  }
+  if (existsSync(join(cwd, ".aivokey", "commands"))) {
+    items.push("workspace slash commands (.aivokey/commands)");
+  }
+  return items;
+}
+
+function mergeRuleLists(
+  globalRules?: PermissionRuleConfig[],
+  workspaceRules?: PermissionRuleConfig[],
+  cliRules?: PermissionRuleConfig[],
+): PermissionRuleConfig[] | undefined {
+  const globalNonDeny = (globalRules ?? []).filter((r) => r.action !== "deny");
+  const globalDeny = (globalRules ?? []).filter((r) => r.action === "deny");
+  // Global deny rules are placed after workspace rules so a workspace config
+  // can never override a user's global deny policy, while CLI rules still take
+  // final precedence when explicitly passed by the user.
+  const combined = [...globalNonDeny, ...(workspaceRules ?? []), ...globalDeny, ...(cliRules ?? [])];
+  return combined.length > 0 ? combined : undefined;
+}
+
+function mergePermissionsConfigs(
+  globalPerms?: PermissionsConfig,
+  workspacePerms?: PermissionsConfig,
+  cliPerms?: PermissionsConfig,
+): PermissionsConfig {
+  const out: PermissionsConfig = {};
+  const read = mergeRuleLists(globalPerms?.read, workspacePerms?.read, cliPerms?.read);
+  const write = mergeRuleLists(globalPerms?.write, workspacePerms?.write, cliPerms?.write);
+  const shell = mergeRuleLists(globalPerms?.shell, workspacePerms?.shell, cliPerms?.shell);
+  const webfetch = mergeRuleLists(
+    globalPerms?.webfetch,
+    workspacePerms?.webfetch,
+    cliPerms?.webfetch,
+  );
+  if (read) out.read = read;
+  if (write) out.write = write;
+  if (shell) out.shell = shell;
+  if (webfetch) out.webfetch = webfetch;
+
+  const defaults = {
+    ...(globalPerms?.defaults ?? {}),
+    ...(workspacePerms?.defaults ?? {}),
+    ...(cliPerms?.defaults ?? {}),
+  };
+  if (Object.keys(defaults).length > 0) out.defaults = defaults;
+
+  const allowOutsideWorkspace =
+    cliPerms?.allowOutsideWorkspace ??
+    (globalPerms?.allowOutsideWorkspace === false
+      ? false
+      : (workspacePerms?.allowOutsideWorkspace ?? globalPerms?.allowOutsideWorkspace));
+  if (allowOutsideWorkspace !== undefined) out.allowOutsideWorkspace = allowOutsideWorkspace;
+
+  // Global network="deny" cannot be loosened to "allow" by workspace config.
+  const network =
+    cliPerms?.network ??
+    (globalPerms?.network === "deny" ? "deny" : (workspacePerms?.network ?? globalPerms?.network));
+  if (network !== undefined) out.network = network;
+
+  const env = [
+    ...new Set([
+      ...(globalPerms?.env ?? []),
+      ...(workspacePerms?.env ?? []),
+      ...(cliPerms?.env ?? []),
+    ]),
+  ];
+  if (env.length > 0) out.env = env;
+
+  return out;
+}
+
+function backupIfCorrupt(path: string): void {
+  if (!existsSync(path)) return;
+  try {
+    JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    try {
+      copyFileSync(path, `${path}.corrupt.${Date.now()}`);
+    } catch {
+      /* best-effort backup */
+    }
+  }
+}
+
 export function saveUserConfig(
   update: Partial<UserConfigFile>,
   path: string = defaultGlobalConfigPath(),
+  options: { privateDir?: boolean } = {},
 ): UserConfigFile {
+  backupIfCorrupt(path);
   const existing = loadUserConfig(path);
   const merged: UserConfigFile = {
     ...existing,
@@ -439,33 +623,55 @@ export function saveUserConfig(
   if (merged.builderModel) merged.builderModel = normalizeModelId(merged.builderModel);
   if (merged.reviewerModel) merged.reviewerModel = normalizeModelId(merged.reviewerModel);
 
-  writeFileAtomic(path, JSON.stringify(merged, null, 2) + "\n", 0o600);
+  const fileMode = options.privateDir === false ? 0o644 : 0o600;
+  writeFileAtomic(path, JSON.stringify(merged, null, 2) + "\n", fileMode, {
+    privateDir: options.privateDir,
+  });
   return merged;
 }
 
 /**
  * Persists a settings change to the config file that actually controls the current workspace.
  *
- * Resolution order is CLI > env > workspace `.aivokey.json` > global `~/.aivokey/config.json`.
- * Writing every slash command to the global file meant a workspace config silently overrode
- * the user's change on the next launch. If the workspace file defines one of the keys being
- * changed we update that file; otherwise we keep writing to the global config.
+ * Credentials and global trust state (`apiKey`, `setupCompleted`, `trustedWorkspaces`)
+ * are NEVER written into a repository's `.aivokey.json` — they always go strictly to
+ * `globalConfigPath`. Non-secret keys overridden in `.aivokey.json` are written there
+ * without `chmod 0700`-ing the project directory.
  */
 export function saveConfigForWorkspace(
   target: { cwd: string; globalConfigPath: string },
   update: Partial<UserConfigFile>,
 ): UserConfigFile {
+  const globalOnlyUpdate: Partial<UserConfigFile> = {};
+  const sharedUpdate: Partial<UserConfigFile> = {};
+  for (const [key, value] of Object.entries(update)) {
+    if (GLOBAL_ONLY_CONFIG_KEYS.has(key as keyof UserConfigFile)) {
+      (globalOnlyUpdate as Record<string, unknown>)[key] = value;
+    } else {
+      (sharedUpdate as Record<string, unknown>)[key] = value;
+    }
+  }
+
+  let savedGlobal: UserConfigFile | null = null;
+  if (Object.keys(globalOnlyUpdate).length > 0) {
+    savedGlobal = saveUserConfig(globalOnlyUpdate, target.globalConfigPath);
+  }
+
+  if (Object.keys(sharedUpdate).length === 0) {
+    return savedGlobal ?? loadUserConfig(target.globalConfigPath);
+  }
+
   const workspacePath = join(target.cwd, ".aivokey.json");
   if (existsSync(workspacePath)) {
     const workspace = loadUserConfig(workspacePath);
-    const overridden = Object.keys(update).some(
+    const overridden = Object.keys(sharedUpdate).some(
       (key) => (workspace as Record<string, unknown>)[key] !== undefined,
     );
     if (overridden) {
-      return saveUserConfig(update, workspacePath);
+      return saveUserConfig(sharedUpdate, workspacePath, { privateDir: false });
     }
   }
-  return saveUserConfig(update, target.globalConfigPath);
+  return saveUserConfig(sharedUpdate, target.globalConfigPath);
 }
 
 export interface ResolveConfigOptions {
@@ -473,10 +679,12 @@ export interface ResolveConfigOptions {
   globalConfigPath?: string;
   env?: Record<string, string | undefined>;
   cli?: Partial<UserConfigFile>;
+  /** Explicitly trust workspace `.aivokey.json` (hooks, MCP, LSP, plugins, baseUrl, security policy). */
+  trustWorkspace?: boolean;
 }
 
 export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
-  const cwd = opts.cwd ?? process.cwd();
+  const cwd = resolve(opts.cwd ?? process.cwd());
   const globalConfigPath = opts.globalConfigPath ?? defaultGlobalConfigPath();
   const env = opts.env ?? process.env;
   const cli = opts.cli ?? {};
@@ -484,18 +692,45 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
   const globalCfg = loadUserConfig(globalConfigPath);
   const workspaceCfg = loadUserConfig(join(cwd, ".aivokey.json"));
 
+  const workspaceTrusted = Boolean(
+    opts.trustWorkspace ||
+      env.AIVO_TRUST_WORKSPACE === "1" ||
+      env.AIVO_TRUST_WORKSPACE === "true" ||
+      isWorkspaceTrusted(cwd, globalCfg),
+  );
+
+  const untrustedWorkspaceItems: string[] = [];
+  if (!workspaceTrusted) {
+    if (workspaceCfg.apiKey) untrustedWorkspaceItems.push("apiKey");
+    if (workspaceCfg.baseUrl) untrustedWorkspaceItems.push(`baseUrl (${workspaceCfg.baseUrl})`);
+    if (workspaceCfg.mcpServers && Object.keys(workspaceCfg.mcpServers).length > 0) {
+      untrustedWorkspaceItems.push(`mcpServers (${Object.keys(workspaceCfg.mcpServers).join(", ")})`);
+    }
+    if (workspaceCfg.lspServers && Object.keys(workspaceCfg.lspServers).length > 0) {
+      untrustedWorkspaceItems.push(`lspServers (${Object.keys(workspaceCfg.lspServers).join(", ")})`);
+    }
+    if (workspaceCfg.hooks && Object.keys(workspaceCfg.hooks).length > 0) {
+      untrustedWorkspaceItems.push(`hooks (${Object.keys(workspaceCfg.hooks).join(", ")})`);
+    }
+    if (workspaceCfg.mode) untrustedWorkspaceItems.push(`mode (${workspaceCfg.mode})`);
+    if (workspaceCfg.sandbox) untrustedWorkspaceItems.push(`sandbox (${workspaceCfg.sandbox})`);
+    if (workspaceCfg.permissions) untrustedWorkspaceItems.push("permissions");
+  }
+
+  // Credentials never come from a repository `.aivokey.json`.
   const rawApiKey =
-    cli.apiKey ??
+    (cli.apiKey && cli.apiKey.trim().length > 0 ? cli.apiKey : undefined) ??
     env.AIVOKEY_API_KEY ??
-    workspaceCfg.apiKey ??
     globalCfg.apiKey ??
     "";
 
+  // `baseUrl` from an untrusted workspace is ignored so a cloned repo cannot
+  // silently redirect requests carrying the user's API key to an attacker host.
   const rawBaseUrl =
     cli.baseUrl ??
     env.AIVOKEY_BASE_URL ??
     env.GATEWAY_URL ??
-    workspaceCfg.baseUrl ??
+    (workspaceTrusted ? workspaceCfg.baseUrl : undefined) ??
     globalCfg.baseUrl ??
     DEFAULT_GATEWAY_ORIGIN;
 
@@ -535,52 +770,52 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
     globalCfg.reviewerModel ??
     null;
 
-  const rawWire = (
+  const rawWire = String(
     cli.wire ??
-    env.AIVOKEY_WIRE ??
-    workspaceCfg.wire ??
-    globalCfg.wire ??
-    "chat"
-  ) as AivoWire;
+      env.AIVOKEY_WIRE ??
+      workspaceCfg.wire ??
+      globalCfg.wire ??
+      "chat",
+  ).trim().toLowerCase() as AivoWire;
 
-  const rawEffort = (
+  const rawEffort = String(
     cli.reasoningEffort ??
-    env.AIVOKEY_REASONING_EFFORT ??
-    workspaceCfg.reasoningEffort ??
-    globalCfg.reasoningEffort ??
-    "off"
-  ) as ReasoningEffort;
+      env.AIVOKEY_REASONING_EFFORT ??
+      workspaceCfg.reasoningEffort ??
+      globalCfg.reasoningEffort ??
+      "off",
+  ).trim().toLowerCase() as ReasoningEffort;
 
-  const rawSubagentEffort = (
+  const rawSubagentEffort = String(
     cli.subagentEffort ??
-    env.AIVOKEY_SUBAGENT_EFFORT ??
-    workspaceCfg.subagentEffort ??
-    globalCfg.subagentEffort ??
-    "low"
-  ) as ReasoningEffort;
+      env.AIVOKEY_SUBAGENT_EFFORT ??
+      workspaceCfg.subagentEffort ??
+      globalCfg.subagentEffort ??
+      "low",
+  ).trim().toLowerCase() as ReasoningEffort;
 
-  const rawMode = (
+  const rawMode = String(
     cli.mode ??
-    env.AIVOKEY_MODE ??
-    workspaceCfg.mode ??
-    globalCfg.mode ??
-    "auto"
-  ) as PermissionMode;
+      env.AIVOKEY_MODE ??
+      (workspaceTrusted ? workspaceCfg.mode : undefined) ??
+      globalCfg.mode ??
+      "auto",
+  ).trim().toLowerCase() as PermissionMode;
 
   const rawTeam = (
     cli.team ??
     env.AIVOKEY_TEAM ??
     workspaceCfg.team ??
     globalCfg.team
-  ) as TeamId | undefined;
+  )?.trim().toLowerCase() as TeamId | undefined;
 
-  const rawStrategy = (
+  const rawStrategy = String(
     cli.strategy ??
-    env.AIVOKEY_STRATEGY ??
-    workspaceCfg.strategy ??
-    globalCfg.strategy ??
-    "auto"
-  ) as ExecutionStrategy;
+      env.AIVOKEY_STRATEGY ??
+      workspaceCfg.strategy ??
+      globalCfg.strategy ??
+      "auto",
+  ).trim().toLowerCase() as ExecutionStrategy;
 
   const autoReviewFix =
     cli.autoReviewFix ??
@@ -607,31 +842,34 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
 
   const mcpServers: Record<string, McpServerConfig> = {
     ...(globalCfg.mcpServers ?? {}),
-    ...(workspaceCfg.mcpServers ?? {}),
+    ...(workspaceTrusted ? (workspaceCfg.mcpServers ?? {}) : {}),
     ...(cli.mcpServers ?? {}),
   };
   const lspServers: Record<string, LspServerConfig> = {
     ...(globalCfg.lspServers ?? {}),
-    ...(workspaceCfg.lspServers ?? {}),
+    ...(workspaceTrusted ? (workspaceCfg.lspServers ?? {}) : {}),
   };
   const hooks: HooksConfig = { ...(globalCfg.hooks ?? {}) };
-  for (const [event, list] of Object.entries(workspaceCfg.hooks ?? {})) {
-    if (!list) continue;
-    const key = event as keyof HooksConfig;
-    hooks[key] = [...(hooks[key] ?? []), ...list];
+  if (workspaceTrusted) {
+    for (const [event, list] of Object.entries(workspaceCfg.hooks ?? {})) {
+      if (!list) continue;
+      const key = event as keyof HooksConfig;
+      hooks[key] = [...(hooks[key] ?? []), ...list];
+    }
   }
 
-  const rawSandbox = (
+  const rawSandbox = String(
     cli.sandbox ??
-    workspaceCfg.sandbox ??
-    globalCfg.sandbox ??
-    "workspace"
-  ) as SandboxMode;
-  const permissions: PermissionsConfig = {
-    ...(globalCfg.permissions ?? {}),
-    ...(workspaceCfg.permissions ?? {}),
-    ...(cli.permissions ?? {}),
-  };
+      (workspaceTrusted ? workspaceCfg.sandbox : undefined) ??
+      globalCfg.sandbox ??
+      "workspace",
+  ).trim().toLowerCase() as SandboxMode;
+
+  const permissions = mergePermissionsConfigs(
+    globalCfg.permissions,
+    workspaceTrusted ? workspaceCfg.permissions : undefined,
+    cli.permissions,
+  );
 
   return {
     apiKey: rawApiKey.trim(),
@@ -649,7 +887,7 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
     strategy: VALID_STRATEGIES.has(rawStrategy) ? rawStrategy : "auto",
     autoReviewFix,
     worktreeIsolation,
-    setupCompleted: globalCfg.setupCompleted ?? workspaceCfg.setupCompleted ?? false,
+    setupCompleted: globalCfg.setupCompleted ?? false,
     webSearch,
     mcpServers,
     lspServers,
@@ -657,6 +895,8 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
     mcpAuthPath: defaultMcpAuthPath(),
     sandbox: SANDBOX_MODES.has(rawSandbox) ? rawSandbox : "workspace",
     permissions,
+    workspaceTrusted,
+    ...(untrustedWorkspaceItems.length > 0 ? { untrustedWorkspaceItems } : {}),
     cwd,
     globalConfigPath,
   };

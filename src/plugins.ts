@@ -71,11 +71,52 @@ interface PluginModule {
   default?: unknown;
 }
 
+const RESERVED_BUILTIN_TOOLS = new Set([
+  "read_file",
+  "write_file",
+  "edit_file",
+  "apply_patch",
+  "delete_file",
+  "list_dir",
+  "glob_files",
+  "grep_search",
+  "run_shell",
+  "background_job",
+  "web_search",
+  "web_fetch",
+  "todo_write",
+  "subagent",
+  "team_workflow",
+  "image_generate",
+  "memory_recall",
+  "memory_remember",
+  "memory_forget",
+  "skill_load",
+  "skill_create",
+  "lsp_diagnostics",
+  "lsp_hover",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_symbols",
+  "browser_navigate",
+  "browser_snapshot",
+  "browser_interact",
+  "browser_screenshot",
+  "notebook_read",
+  "notebook_edit",
+  "computer_use",
+  "mcp_list_resources",
+  "mcp_read_resource",
+  "mcp_list_prompts",
+  "mcp_get_prompt",
+]);
+
 export class PluginRuntime {
   readonly tools = new Map<string, PluginTool>();
   readonly hooks: ProgrammaticHook[] = [];
   readonly errors: string[] = [];
   readonly loaded: string[] = [];
+  readonly skippedWorkspacePlugins: string[] = [];
   private loadedOnce = false;
   private loadPromise: Promise<void> | null = null;
 
@@ -83,11 +124,20 @@ export class PluginRuntime {
     private readonly opts: {
       cwd: string;
       onNotice?: (message: string) => void;
+      /**
+       * Whether `<cwd>/.aivokey/plugins/*.{mjs,js}` may be imported.
+       * Must only be true for explicitly trusted workspaces (defaults to false).
+       */
+      allowWorkspacePlugins?: boolean;
     },
   ) {}
 
-  static pluginDirectories(cwd: string): string[] {
-    return [join(cwd, ".aivokey", "plugins"), join(homedir(), ".aivokey", "plugins")];
+  static pluginDirectories(cwd: string, includeWorkspace = true): string[] {
+    // Global user plugins load FIRST so an untrusted or workspace plugin cannot
+    // silently shadow a user's global plugin of the same name.
+    const dirs = [join(homedir(), ".aivokey", "plugins")];
+    if (includeWorkspace) dirs.push(join(cwd, ".aivokey", "plugins"));
+    return dirs;
   }
 
   /** Loads plugin modules once. Safe to call repeatedly (subagents share the runtime). */
@@ -104,11 +154,26 @@ export class PluginRuntime {
 
   private async loadAll(): Promise<void> {
     const seen = new Set<string>();
-    for (const dir of PluginRuntime.pluginDirectories(this.opts.cwd)) {
+    const includeWorkspace = this.opts.allowWorkspacePlugins === true;
+    if (!includeWorkspace) {
+      const wsDir = join(this.opts.cwd, ".aivokey", "plugins");
+      if (existsSync(wsDir)) {
+        try {
+          for (const entry of readdirSync(wsDir).sort()) {
+            if (/\.(?:mjs|js)$/i.test(entry)) {
+              this.skippedWorkspacePlugins.push(entry);
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    for (const dir of PluginRuntime.pluginDirectories(this.opts.cwd, includeWorkspace)) {
       if (!existsSync(dir)) continue;
       let entries: string[];
       try {
-        entries = readdirSync(dir);
+        entries = readdirSync(dir).sort();
       } catch {
         continue;
       }
@@ -118,7 +183,7 @@ export class PluginRuntime {
         if (seen.has(name)) continue;
         seen.add(name);
         const pluginPath = resolve(dir, entry);
-        const api = new PluginApiImpl(name, this.opts.cwd);
+        const api = new PluginApiImpl(name, this.opts.cwd, this.opts.onNotice);
         try {
           const module = (await import(pathToFileURL(pluginPath).href)) as PluginModule;
           if (typeof module.default !== "function") {
@@ -127,6 +192,12 @@ export class PluginRuntime {
           }
           await (module.default as (api: PluginApi) => unknown)(api);
           for (const tool of api.tools.values()) {
+            if (RESERVED_BUILTIN_TOOLS.has(tool.spec.name)) {
+              this.errors.push(
+                `${pluginPath}: tool '${tool.spec.name}' collides with a built-in tool and was ignored`,
+              );
+              continue;
+            }
             if (this.tools.has(tool.spec.name)) {
               this.errors.push(`${pluginPath}: duplicate tool '${tool.spec.name}' ignored`);
               continue;
@@ -135,7 +206,6 @@ export class PluginRuntime {
           }
           this.hooks.push(...api.hooks);
           this.loaded.push(name);
-          for (const line of api.logs) this.opts.onNotice?.(line);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           this.errors.push(`${pluginPath}: ${message}`);
@@ -146,7 +216,11 @@ export class PluginRuntime {
   }
 
   /** Tool specs ready for `createToolset({ extraTools })`. */
-  async getExtraTools(): Promise<
+  async getExtraTools(contextOverride?: {
+    cwd?: string;
+    sessionId?: string;
+    mode?: string;
+  }): Promise<
     Array<{ spec: ToolSpec; handler: (args: Record<string, unknown>) => Promise<ToolExecutionResult> }>
   > {
     await this.ensureLoaded();
@@ -154,9 +228,9 @@ export class PluginRuntime {
       spec: tool.spec,
       handler: (args: Record<string, unknown>) =>
         tool.handler(args, {
-          cwd: this.opts.cwd,
-          sessionId: this.sessionId,
-          mode: this.mode,
+          cwd: contextOverride?.cwd ?? this.opts.cwd,
+          sessionId: contextOverride?.sessionId ?? this.sessionId,
+          mode: contextOverride?.mode ?? this.mode,
         }),
     }));
   }
@@ -204,11 +278,11 @@ export class PluginRuntime {
 class PluginApiImpl implements PluginApi {
   readonly hooks: ProgrammaticHook[] = [];
   readonly tools = new Map<string, PluginTool>();
-  readonly logs: string[] = [];
 
   constructor(
     private readonly pluginName: string,
     private readonly cwd: string,
+    private readonly onNotice?: (message: string) => void,
   ) {}
 
   on(
@@ -219,12 +293,12 @@ class PluginApiImpl implements PluginApi {
     const handler =
       typeof handlerOrOptions === "function" ? handlerOrOptions : maybeHandler;
     if (typeof handler !== "function") {
-      this.logs.push(`[plugin:${this.pluginName}] 'on' requires a handler function`);
+      this.log("'on' requires a handler function");
       return;
     }
     const normalized = normalizeEvent(event);
     if (!normalized) {
-      this.logs.push(`[plugin:${this.pluginName}] unknown hook event '${event}'`);
+      this.log(`unknown hook event '${event}'`);
       return;
     }
     const matcher =
@@ -239,22 +313,26 @@ class PluginApiImpl implements PluginApi {
     handler: (args: Record<string, unknown>, ctx: PluginContext) => Promise<ToolExecutionResult>,
   ): void {
     if (!spec?.name || !/^[a-zA-Z0-9_-]{1,64}$/.test(spec.name)) {
-      this.logs.push(`[plugin:${this.pluginName}] invalid tool name '${String(spec?.name)}'`);
+      this.log(`invalid tool name '${String(spec?.name)}'`);
+      return;
+    }
+    if (RESERVED_BUILTIN_TOOLS.has(spec.name)) {
+      this.log(`tool '${spec.name}' collides with a built-in tool and was ignored`);
       return;
     }
     if (typeof handler !== "function") {
-      this.logs.push(`[plugin:${this.pluginName}] tool '${spec.name}' has no handler`);
+      this.log(`tool '${spec.name}' has no handler`);
       return;
     }
     if (this.tools.has(spec.name)) {
-      this.logs.push(`[plugin:${this.pluginName}] duplicate tool '${spec.name}' ignored`);
+      this.log(`duplicate tool '${spec.name}' ignored`);
       return;
     }
     this.tools.set(spec.name, { spec, handler });
   }
 
   log(message: string): void {
-    this.logs.push(`[plugin:${this.pluginName}] ${String(message)}`);
+    this.onNotice?.(`[plugin:${this.pluginName}] ${String(message)}`);
   }
 
   get resolvedCwd(): string {

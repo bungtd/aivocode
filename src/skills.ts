@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import { writeFileAtomic } from "./fs-util.js";
 
@@ -9,6 +9,7 @@ export interface SkillSummary {
   description: string;
   sourcePath: string;
   baseDir: string;
+  isFlatFile?: boolean;
 }
 
 export interface LoadedSkill extends SkillSummary {
@@ -19,6 +20,8 @@ export interface LoadedSkill extends SkillSummary {
 export interface SkillRegistryOptions {
   cwd?: string;
   globalSkillsDir?: string;
+  /** Whether workspace `.aivokey/.claude/.agents/.../skills` should be loaded. */
+  allowWorkspaceSkills?: boolean;
 }
 
 function parseMarkdownSkill(raw: string, fallbackId: string): {
@@ -39,11 +42,24 @@ function parseMarkdownSkill(raw: string, fallbackId: string): {
 
   let name = fallbackId;
   let description = "";
-  for (const line of frontmatter.split(/\r?\n/)) {
+  const lines = frontmatter.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
     const mName = line.match(/^name:\s*(.+)$/i);
     if (mName?.[1]) name = mName[1].trim().replace(/^["']|["']$/g, "");
-    const mDesc = line.match(/^description:\s*(.+)$/i);
-    if (mDesc?.[1]) description = mDesc[1].trim().replace(/^["']|["']$/g, "");
+    const mDesc = line.match(/^description:\s*(.*)$/i);
+    if (mDesc) {
+      const val = (mDesc[1] ?? "").trim();
+      if (val === ">" || val === "|" || val === ">-" || val === "|-") {
+        const blockLines: string[] = [];
+        while (i + 1 < lines.length && /^[ \t]+/.test(lines[i + 1]!)) {
+          blockLines.push(lines[++i]!.trim());
+        }
+        description = blockLines.join(" ").trim();
+      } else if (val) {
+        description = val.replace(/^["']|["']$/g, "");
+      }
+    }
   }
 
   return { name, description, body };
@@ -57,29 +73,39 @@ function parseMarkdownSkill(raw: string, fallbackId: string): {
 export class SkillRegistry {
   readonly cwd: string;
   readonly globalSkillsDir: string;
+  readonly allowWorkspaceSkills: boolean;
   private skillsMap = new Map<string, SkillSummary>();
 
   constructor(opts: SkillRegistryOptions = {}) {
     this.cwd = opts.cwd ?? process.cwd();
     this.globalSkillsDir =
       opts.globalSkillsDir ?? join(homedir(), ".aivokey", "skills");
+    this.allowWorkspaceSkills = opts.allowWorkspaceSkills ?? true;
     this.refresh();
   }
 
   refresh(): void {
     this.skillsMap.clear();
     const home = homedir();
+    const workspaceRoots = this.allowWorkspaceSkills
+      ? [
+          join(this.cwd, ".claude", "skills"),
+          join(this.cwd, ".agents", "skills"),
+          join(this.cwd, ".dsh", "skills"),
+          join(this.cwd, ".opencode", "skills"),
+          join(this.cwd, ".aivokey", "skills"),
+        ]
+      : [];
+    // Scan workspace roots BEFORE global roots so untrusted/project skills cannot
+    // Global roots load first; workspace roots load only when workspace skills are enabled
+    // (trusted workspace), allowing project-specific skills to specialize behavior safely.
     const roots = [
       join(home, ".claude", "skills"),
       join(home, ".agents", "skills"),
       join(home, ".dsh", "skills"),
       join(home, ".config", "opencode", "skills"),
       this.globalSkillsDir,
-      join(this.cwd, ".claude", "skills"),
-      join(this.cwd, ".agents", "skills"),
-      join(this.cwd, ".dsh", "skills"),
-      join(this.cwd, ".opencode", "skills"),
-      join(this.cwd, ".aivokey", "skills"),
+      ...workspaceRoots,
     ];
 
     for (const root of roots) {
@@ -89,39 +115,52 @@ export class SkillRegistry {
 
   private scanRoot(rootDir: string): void {
     if (!existsSync(rootDir)) return;
-    let entries;
+    let names: string[];
     try {
-      entries = readdirSync(rootDir, { withFileTypes: true });
+      names = readdirSync(rootDir).sort();
     } catch {
       return;
     }
 
-    for (const entry of entries) {
-      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-      const fullPath = join(rootDir, entry.name);
-      if (entry.isFile() && entry.name.endsWith(".md")) {
-        const id = entry.name.replace(/\.md$/i, "");
-        this.registerSkillFile(id, fullPath, rootDir);
-      } else if (entry.isDirectory()) {
+    for (const name of names) {
+      if (name.startsWith(".") || name === "node_modules") continue;
+      const fullPath = join(rootDir, name);
+      let stat;
+      try {
+        // `statSync` follows symlinks so symlink-installed skills work cleanly.
+        stat = statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (stat.isFile() && /\.md$/i.test(name)) {
+        const id = name.replace(/\.md$/i, "");
+        this.registerSkillFile(id, fullPath, rootDir, true);
+      } else if (stat.isDirectory()) {
         const skillMd = join(fullPath, "SKILL.md");
         if (existsSync(skillMd)) {
-          this.registerSkillFile(entry.name, skillMd, fullPath);
+          this.registerSkillFile(name, skillMd, fullPath, false);
         }
       }
     }
   }
 
-  private registerSkillFile(id: string, filePath: string, baseDir: string): void {
+  private registerSkillFile(
+    id: string,
+    filePath: string,
+    baseDir: string,
+    isFlatFile: boolean,
+  ): void {
     try {
       const raw = readFileSync(filePath, "utf8");
       const parsed = parseMarkdownSkill(raw, id);
       if (!parsed.description) return;
       this.skillsMap.set(id, {
         id,
-        name: parsed.name,
-        description: parsed.description,
+        name: parsed.name.slice(0, 120),
+        description: parsed.description.slice(0, 500),
         sourcePath: filePath,
         baseDir,
+        isFlatFile,
       });
     } catch {
       /* ignore unreadable skill */
@@ -139,15 +178,18 @@ export class SkillRegistry {
       const raw = readFileSync(summary.sourcePath, "utf8");
       const parsed = parseMarkdownSkill(raw, id);
       const supportingFiles: string[] = [];
-      try {
-        const entries = readdirSync(summary.baseDir, { withFileTypes: true });
-        for (const e of entries) {
-          if (e.name === "SKILL.md" || e.name.startsWith(".")) continue;
-          supportingFiles.push(join(summary.baseDir, e.name));
-          if (supportingFiles.length >= 10) break;
+      if (!summary.isFlatFile) {
+        try {
+          const entries = readdirSync(summary.baseDir, { withFileTypes: true });
+          const sourceBase = basename(summary.sourcePath);
+          for (const e of entries) {
+            if (e.name === sourceBase || e.name.startsWith(".")) continue;
+            supportingFiles.push(join(summary.baseDir, e.name));
+            if (supportingFiles.length >= 10) break;
+          }
+        } catch {
+          /* ignore */
         }
-      } catch {
-        /* ignore */
       }
       return {
         ...summary,
@@ -179,6 +221,9 @@ export class SkillRegistry {
       throw new Error("Skill ID cannot be empty");
     }
 
+    const cleanName = (input.name.trim() || cleanId).replace(/[\r\n]+/g, " ");
+    const cleanDesc = (input.description.trim() || `Skill ${cleanName}`).replace(/[\r\n]+/g, " ");
+
     const targetRoot =
       input.scope === "project"
         ? join(this.cwd, ".aivokey", "skills")
@@ -188,16 +233,28 @@ export class SkillRegistry {
 
     const markdown = [
       "---",
-      `name: ${input.name.trim() || cleanId}`,
-      `description: ${input.description.trim().replace(/\r?\n/g, " ")}`,
+      `name: ${cleanName}`,
+      `description: ${cleanDesc}`,
       "---",
       "",
       input.body.trim(),
       "",
     ].join("\n");
 
-    writeFileAtomic(skillFile, markdown, 0o600);
+    writeFileAtomic(skillFile, markdown, 0o600, {
+      privateDir: input.scope !== "project",
+    });
     this.refresh();
-    return this.loadSkill(cleanId)!;
+    return (
+      this.loadSkill(cleanId) ?? {
+        id: cleanId,
+        name: cleanName,
+        description: cleanDesc,
+        sourcePath: skillFile,
+        baseDir: skillDir,
+        body: input.body.trim(),
+        supportingFiles: [],
+      }
+    );
   }
 }

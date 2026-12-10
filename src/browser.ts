@@ -18,7 +18,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadImageAttachment, type ImageAttachment } from "./vision.js";
 import { findHeadlessBrowserBinary } from "./computer-use.js";
-import { isPrivateOrLocalHost } from "./web.js";
+import { isLoopbackHost } from "./web.js";
+import { killProcessTree } from "./shared/process-tree.js";
 
 const DEFAULT_ACTION_TIMEOUT_MS = 20_000;
 const MAX_TEXT_CHARS = 24_000;
@@ -324,12 +325,12 @@ class WebSocketClient {
 
   close(): void {
     if (this.closed) return;
-    this.closed = true;
     try {
       this.sendFrame(0x8, Buffer.alloc(0));
     } catch {
       /* ignore */
     }
+    this.closed = true;
     try {
       this.socket?.destroy();
     } catch {
@@ -341,20 +342,29 @@ class WebSocketClient {
 // ── Browser session ────────────────────────────────────────────────────────
 
 export class BrowserSession {
+  private static readonly activeSessions = new Set<BrowserSession>();
   private browser: ChildProcess | null = null;
   private client: WebSocketClient | null = null;
   private sessionId: string | null = null;
-  private targetId: string | null = null;
   private userDataDir: string | null = null;
   private readonly consoleEntries: Array<{ level: string; text: string }> = [];
   private readonly networkErrors: string[] = [];
-  private lastNavigationError: string | null = null;
   private launchedUrl: string | null = null;
 
   constructor(private readonly options: BrowserActionOptions) {}
 
+  static closeAllActive(): void {
+    for (const session of [...BrowserSession.activeSessions]) {
+      try {
+        session.close();
+      } catch {
+        /* best-effort shutdown */
+      }
+    }
+  }
+
   private async ensureStarted(): Promise<void> {
-    if (this.client && this.sessionId) return;
+    if (this.client && this.sessionId && this.browser && !this.browser.killed) return;
     const binary = findHeadlessBrowserBinary();
     if (!binary) {
       throw new Error(
@@ -363,98 +373,135 @@ export class BrowserSession {
     }
     const userDataDir = mkdtempSync(join(tmpdir(), "aivo-browser-"));
     this.userDataDir = userDataDir;
-    const child = spawn(
-      binary,
-      [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-background-networking",
-        "--disable-extensions",
-        "--disable-sync",
-        "--mute-audio",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${userDataDir}`,
-        "about:blank",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-    );
+    const chromeArgs = [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-extensions",
+      "--disable-sync",
+      "--mute-audio",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${userDataDir}`,
+      ...(this.options.network === "deny"
+        ? ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE ::1"]
+        : []),
+      "about:blank",
+    ];
+    const child = spawn(binary, chromeArgs, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    });
+    // Drain stdout so Chrome can never deadlock on a full pipe buffer.
+    child.stdout?.resume();
     this.browser = child;
+    BrowserSession.activeSessions.add(this);
 
-    const wsUrl = await new Promise<string>((resolvePromise, rejectPromise) => {
-      let stderr = "";
-      const timer = setTimeout(() => {
-        rejectPromise(new Error(`Timed out launching headless browser (${stderr.slice(-400)})`));
-      }, 20_000);
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-        const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr);
-        if (match?.[1]) {
+    child.on("exit", () => {
+      if (this.browser === child) {
+        this.client?.close();
+        this.client = null;
+        this.sessionId = null;
+        this.browser = null;
+      }
+    });
+
+    try {
+      const wsUrl = await new Promise<string>((resolvePromise, rejectPromise) => {
+        let stderr = "";
+        let settled = false;
+        const onStderr = (chunk: Buffer) => {
+          if (settled) return;
+          stderr = (stderr + chunk.toString("utf8")).slice(-8_192);
+          const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr);
+          if (match?.[1]) {
+            settled = true;
+            clearTimeout(timer);
+            child.stderr?.off("data", onStderr);
+            child.stderr?.resume();
+            resolvePromise(match[1]);
+          }
+        };
+        const onEarlyExit = (code: number | null) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
-          resolvePromise(match[1]);
-        }
+          child.stderr?.off("data", onStderr);
+          rejectPromise(new Error(`Headless browser exited early (code ${code ?? "null"})`));
+        };
+        const onEarlyError = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          child.stderr?.off("data", onStderr);
+          rejectPromise(err);
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          child.stderr?.off("data", onStderr);
+          rejectPromise(new Error(`Timed out launching headless browser (${stderr.slice(-400)})`));
+        }, 20_000);
+        child.stderr?.on("data", onStderr);
+        child.once("exit", onEarlyExit);
+        child.once("error", onEarlyError);
       });
-      child.on("exit", (code) => {
-        clearTimeout(timer);
-        rejectPromise(new Error(`Headless browser exited early (code ${code ?? "null"})`));
-      });
-      child.on("error", (err) => {
-        clearTimeout(timer);
-        rejectPromise(err);
-      });
-    });
 
-    const client = await WebSocketClient.connect(wsUrl);
-    this.client = client;
+      const client = await WebSocketClient.connect(wsUrl);
+      this.client = client;
 
-    const target = (await client.send("Target.createTarget", { url: "about:blank" })) as {
-      targetId: string;
-    };
-    this.targetId = target.targetId;
-    const attached = (await client.send("Target.attachToTarget", {
-      targetId: target.targetId,
-      flatten: true,
-    })) as { sessionId: string };
-    this.sessionId = attached.sessionId;
-
-    await this.send("Page.enable", {});
-    await this.send("Runtime.enable", {});
-    await this.send("Log.enable", {});
-    await this.send("Network.enable", {});
-
-    client.on("Runtime.consoleAPICalled", (params) => {
-      const row = params as { type?: string; args?: Array<{ value?: unknown; description?: string }> };
-      const text = (row.args ?? [])
-        .map((arg) =>
-          arg.value !== undefined ? String(arg.value) : (arg.description ?? ""),
-        )
-        .join(" ")
-        .slice(0, 2_000);
-      if (!text) return;
-      this.pushConsole(row.type ?? "log", text);
-    });
-    client.on("Runtime.exceptionThrown", (params) => {
-      const row = params as {
-        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      const target = (await client.send("Target.createTarget", { url: "about:blank" })) as {
+        targetId: string;
       };
-      const text =
-        row.exceptionDetails?.exception?.description ??
-        row.exceptionDetails?.text ??
-        "Uncaught exception";
-      this.pushConsole("error", text.slice(0, 2_000));
-    });
-    client.on("Log.entryAdded", (params) => {
-      const row = params as { entry?: { level?: string; text?: string } };
-      if (row.entry?.text) this.pushConsole(row.entry.level ?? "log", row.entry.text);
-    });
-    client.on("Network.loadingFailed", (params) => {
-      const row = params as { errorText?: string; type?: string; canceled?: boolean };
-      if (row.canceled) return;
-      const entry = `${row.type ?? "request"}: ${row.errorText ?? "failed"}`;
-      this.networkErrors.push(entry);
-      if (this.networkErrors.length > MAX_CONSOLE_ENTRIES) this.networkErrors.shift();
-    });
+      const attached = (await client.send("Target.attachToTarget", {
+        targetId: target.targetId,
+        flatten: true,
+      })) as { sessionId: string };
+      this.sessionId = attached.sessionId;
+
+      await this.send("Page.enable", {});
+      await this.send("Runtime.enable", {});
+      await this.send("Log.enable", {});
+      await this.send("Network.enable", {});
+
+      client.on("Runtime.consoleAPICalled", (params) => {
+        const row = params as { type?: string; args?: Array<{ value?: unknown; description?: string }> };
+        const text = (row.args ?? [])
+          .map((arg) =>
+            arg.value !== undefined ? String(arg.value) : (arg.description ?? ""),
+          )
+          .join(" ")
+          .slice(0, 2_000);
+        if (!text) return;
+        this.pushConsole(row.type ?? "log", text);
+      });
+      client.on("Runtime.exceptionThrown", (params) => {
+        const row = params as {
+          exceptionDetails?: { text?: string; exception?: { description?: string } };
+        };
+        const text =
+          row.exceptionDetails?.exception?.description ??
+          row.exceptionDetails?.text ??
+          "Uncaught exception";
+        this.pushConsole("error", text.slice(0, 2_000));
+      });
+      client.on("Log.entryAdded", (params) => {
+        const row = params as { entry?: { level?: string; text?: string } };
+        if (row.entry?.text) this.pushConsole(row.entry.level ?? "log", row.entry.text);
+      });
+      client.on("Network.loadingFailed", (params) => {
+        const row = params as { errorText?: string; type?: string; canceled?: boolean };
+        if (row.canceled) return;
+        const entry = `${row.type ?? "request"}: ${row.errorText ?? "failed"}`;
+        this.networkErrors.push(entry);
+        if (this.networkErrors.length > MAX_CONSOLE_ENTRIES) this.networkErrors.shift();
+      });
+    } catch (err) {
+      this.close();
+      throw err;
+    }
   }
 
   private pushConsole(level: string, text: string): void {
@@ -482,11 +529,11 @@ export class BrowserSession {
     if (parsed.protocol === "file:" || parsed.protocol === "data:" || parsed.protocol === "about:") {
       return;
     }
-    const host = parsed.hostname;
-    if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") return;
-    if (isPrivateOrLocalHost(host)) return;
+    // Under `--network deny`, allow ONLY explicit loopback hosts (never cloud
+    // metadata like 169.254.169.254 or RFC1918 LAN targets).
+    if (isLoopbackHost(parsed.hostname)) return;
     throw new Error(
-      `Network access is denied for this session; refusing to navigate to ${host}. Use --network allow to permit it.`,
+      `Network access is denied for this session; refusing to navigate to ${parsed.hostname}. Use --network allow to permit it.`,
     );
   }
 
@@ -508,7 +555,6 @@ export class BrowserSession {
     await this.ensureStarted();
     this.consoleEntries.length = 0;
     this.networkErrors.length = 0;
-    this.lastNavigationError = null;
 
     const client = this.client!;
     let resolveLoad: () => void = () => {};
@@ -534,17 +580,27 @@ export class BrowserSession {
     }, this.timeoutMs());
     client.on("Page.loadEventFired", onLoad);
 
-    const result = (await this.send("Page.navigate", { url })) as {
-      errorText?: string;
-      loaderId?: string;
-    };
+    let result: { errorText?: string; loaderId?: string };
+    try {
+      result = (await this.send("Page.navigate", { url })) as {
+        errorText?: string;
+        loaderId?: string;
+      };
+    } catch (err) {
+      cleanupLoad();
+      throw err;
+    }
     if (result.errorText) {
       // Detach the pending load listener so a failed navigation cannot leak it.
       cleanupLoad();
-      this.lastNavigationError = result.errorText;
       return { isError: true, output: `Navigation failed: ${result.errorText}` };
     }
-    await loadPromise;
+    if (!result.loaderId) {
+      // Same-document hash navigation never fires Page.loadEventFired.
+      cleanupLoad();
+    } else {
+      await loadPromise;
+    }
     this.launchedUrl = url;
     const snapshot = await this.snapshot();
     return {
@@ -719,20 +775,26 @@ export class BrowserSession {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return false;
       el.focus();
-      const proto = el instanceof HTMLTextAreaElement
-        ? HTMLTextAreaElement.prototype
-        : el instanceof HTMLSelectElement
-          ? HTMLSelectElement.prototype
-          : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      if (setter) setter.call(el, ${JSON.stringify(value)});
-      else el.value = ${JSON.stringify(value)};
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+        const proto = el instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : el instanceof HTMLSelectElement
+            ? HTMLSelectElement.prototype
+            : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(el, ${JSON.stringify(value)});
+        else el.value = ${JSON.stringify(value)};
+      } else if (el instanceof HTMLElement && el.isContentEditable) {
+        el.textContent = ${JSON.stringify(value)};
+      } else {
+        return false;
+      }
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return true;
     })()`);
     if (!ok) {
-      return { isError: true, output: `No input element matched selector: ${selector}` };
+      return { isError: true, output: `No editable element matched selector: ${selector}` };
     }
     await this.waitForIdle();
     return { output: `Filled ${selector} with ${value.length} character(s).` };
@@ -740,20 +802,36 @@ export class BrowserSession {
 
   async pressKey(key: string): Promise<BrowserResult> {
     await this.ensureStarted();
-    const mapping: Record<string, { key: string; code: string; windowsVirtualKeyCode: number }> = {
-      Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 },
+    const mapping: Record<
+      string,
+      { key: string; code: string; windowsVirtualKeyCode: number; text?: string }
+    > = {
+      Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
       Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
       Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
       Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
     };
+    const isLetter = /^[a-zA-Z]$/.test(key);
+    const isDigit = /^[0-9]$/.test(key);
     const spec = mapping[key] ?? {
       key,
-      code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
+      code: isLetter ? `Key${key.toUpperCase()}` : isDigit ? `Digit${key}` : key,
       windowsVirtualKeyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0,
+      ...(key.length === 1 ? { text: key } : {}),
     };
-    for (const type of ["keyDown", "keyUp"] as const) {
-      await this.send("Input.dispatchKeyEvent", { type, ...spec });
-    }
+    await this.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+      ...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
+    });
+    await this.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+    });
     await this.waitForIdle();
     return { output: `Pressed ${key}.` };
   }
@@ -780,7 +858,11 @@ export class BrowserSession {
     await this.ensureStarted();
     const value = await this.evaluate<unknown>(expression);
     const rendered =
-      typeof value === "string" ? value : JSON.stringify(value, null, 2);
+      value === undefined
+        ? "undefined"
+        : typeof value === "string"
+          ? value
+          : (JSON.stringify(value, null, 2) ?? String(value));
     return { output: rendered.slice(0, MAX_TEXT_CHARS) };
   }
 
@@ -836,20 +918,17 @@ export class BrowserSession {
   }
 
   close(): void {
+    BrowserSession.activeSessions.delete(this);
     this.client?.close();
     this.client = null;
     this.sessionId = null;
     if (this.browser && !this.browser.killed) {
-      try {
-        this.browser.kill();
-      } catch {
-        /* ignore */
-      }
+      killProcessTree(this.browser, { sync: true });
     }
     this.browser = null;
     if (this.userDataDir) {
       try {
-        rmSync(this.userDataDir, { recursive: true, force: true });
+        rmSync(this.userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       } catch {
         /* best-effort cleanup */
       }

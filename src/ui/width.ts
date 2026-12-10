@@ -231,7 +231,40 @@ const ZERO_WIDTH_RANGES: ReadonlyArray<readonly [number, number]> = [
 /** East Asian Wide/Fullwidth: two cells. */
 const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0x1100, 0x115f], // Hangul Jamo leading consonants
+  [0x231a, 0x231b], // Watch, Hourglass (Emoji_Presentation=Yes)
   [0x2329, 0x232a], // Angle brackets (East Asian)
+  [0x23e9, 0x23ec], // Fast-forward..Down triangles (Emoji_Presentation=Yes)
+  [0x23f0, 0x23f0], // Alarm clock
+  [0x23f3, 0x23f3], // Hourglass flowing sand
+  [0x25fd, 0x25fe], // White/black medium small square
+  [0x2614, 0x2615], // Umbrella with rain, Hot beverage
+  [0x2648, 0x2653], // Zodiac
+  [0x267f, 0x267f], // Wheelchair
+  [0x2693, 0x2693], // Anchor
+  [0x26a1, 0x26a1], // High voltage ⚡
+  [0x26aa, 0x26ab], // Medium white/black circle
+  [0x26bd, 0x26be], // Soccer/baseball
+  [0x26c4, 0x26c5], // Snowman, sun behind cloud
+  [0x26ce, 0x26ce], // Ophiuchus
+  [0x26d4, 0x26d4], // No entry
+  [0x26ea, 0x26ea], // Church
+  [0x26f2, 0x26f3], // Fountain, flag in hole
+  [0x26f5, 0x26f5], // Sailboat
+  [0x26fa, 0x26fa], // Tent
+  [0x26fd, 0x26fd], // Fuel pump
+  [0x2705, 0x2705], // White heavy check mark ✅
+  [0x270a, 0x270b], // Raised fist/hand
+  [0x2728, 0x2728], // Sparkles ✨
+  [0x274c, 0x274c], // Cross mark ❌
+  [0x274e, 0x274e], // Negative squared cross mark
+  [0x2753, 0x2755], // Question/exclamation marks
+  [0x2757, 0x2757], // Heavy exclamation mark
+  [0x2795, 0x2797], // Heavy plus/minus/division
+  [0x27b0, 0x27b0], // Curly loop
+  [0x27bf, 0x27bf], // Double curly loop
+  [0x2b1b, 0x2b1c], // Black/white large square
+  [0x2b50, 0x2b50], // White medium star ⭐
+  [0x2b55, 0x2b55], // Heavy large circle ⭕
   [0x2e80, 0x2ffb], // CJK Radicals, Kangxi, IDC
   [0x3000, 0x303e], // CJK Symbols and Punctuation
   [0x3041, 0x33ff], // Hiragana, Katakana, Bopomofo, Hangul Compat, Enclosed CJK
@@ -252,6 +285,7 @@ const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0x1f0cf, 0x1f0cf], // Playing card black joker
   [0x1f18e, 0x1f18e],
   [0x1f191, 0x1f19a],
+  [0x1f1e6, 0x1f1ff], // Regional Indicator Symbols (flags)
   [0x1f200, 0x1f320], // Enclosed ideographic supplement
   [0x1f32d, 0x1f335],
   [0x1f337, 0x1f37c],
@@ -312,6 +346,7 @@ export function codePointWidth(cp: number): number {
   let width = 1;
   if (inRanges(cp, ZERO_WIDTH_RANGES)) width = 0;
   else if (inRanges(cp, WIDE_RANGES)) width = 2;
+  if (widthCache.size > 4096) widthCache.clear();
   widthCache.set(cp, width);
   return width;
 }
@@ -331,9 +366,14 @@ function clusterWidth(cluster: string): number {
 
   let width = codePointWidth(cluster.codePointAt(0) ?? 0);
   if (width > 0) {
-    // A ZWJ sequence paints as one glyph, and VS16 forces emoji presentation
-    // (2 cells) even for an otherwise narrow code point such as U+26A0.
-    if (cluster.includes("\u200d") || cluster.includes("\ufe0f")) width = Math.max(width, 2);
+    // VS15 forces narrow text presentation (1 cell).
+    if (cluster.includes("\ufe0e")) {
+      width = 1;
+    } else if (cluster.includes("\u200d") || cluster.includes("\ufe0f")) {
+      // A ZWJ sequence paints as one glyph, and VS16 forces emoji presentation
+      // (2 cells) even for an otherwise narrow code point such as U+26A0.
+      width = Math.max(width, 2);
+    }
   }
   // Bound the cache: transcripts are repetitive but arbitrary text is not.
   if (clusterCache.size > 4096) clusterCache.clear();

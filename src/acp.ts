@@ -11,15 +11,14 @@
  * Spec: https://agentclientprotocol.com/protocol/overview
  */
 import { createInterface } from "node:readline";
-import { basename, isAbsolute, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isAbsolute, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { AivoAgent } from "./agent.js";
-import type { AivoConfig, PermissionMode } from "./config.js";
+import type { AivoConfig, McpServerConfig, PermissionMode } from "./config.js";
 import type { AivoModelInfo } from "./aivokey-client.js";
 import type { SessionStore } from "./session.js";
 import type { ToolExecutionResult } from "./tools/index.js";
-import type { ImageAttachment } from "./vision.js";
+import { detectImageMagic, type ImageAttachment } from "./vision.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 
 const ACP_PROTOCOL_VERSION = 1;
@@ -72,8 +71,8 @@ interface AcpSessionState {
   cwd: string;
   abort: AbortController | null;
   cancelRequested: boolean;
-  toolCalls: Map<string, { title: string; kind: string }>;
-  lastToolCallId: string | null;
+  toolCalls: Map<string, { title: string; kind: string; name: string }>;
+  pendingToolCallIds: Array<{ id: string; name: string }>;
   messageSeq: number;
   promptSeq: number;
 }
@@ -181,6 +180,8 @@ function textFromPrompt(prompt: AcpContentBlock[] | undefined, cwd: string): str
   return parts.join("\n\n").trim();
 }
 
+const MAX_ACP_IMAGE_BYTES = 5 * 1024 * 1024;
+
 function imageAttachmentsFromPrompt(
   prompt: AcpContentBlock[] | undefined,
 ): ImageAttachment[] {
@@ -188,22 +189,90 @@ function imageAttachmentsFromPrompt(
   const images: ImageAttachment[] = [];
   for (const block of prompt) {
     if (block?.type !== "image" || typeof block.data !== "string") continue;
-    const mimeType = block.mimeType ?? "image/png";
-    if (!mimeType.startsWith("image/")) continue;
-    if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(mimeType)) continue;
-    const base64 = block.data;
-    const byteSize = Math.ceil((base64.length * 3) / 4);
+    const declaredMime = block.mimeType ?? "image/png";
+    if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(declaredMime)) continue;
+    const base64 = block.data.replace(/\s+/g, "");
+    const estBytes = Math.ceil((base64.length * 3) / 4);
+    if (estBytes === 0 || estBytes > MAX_ACP_IMAGE_BYTES) continue;
+    let buf: Buffer;
+    try {
+      buf = Buffer.from(base64, "base64");
+    } catch {
+      continue;
+    }
+    if (buf.length === 0 || buf.length > MAX_ACP_IMAGE_BYTES) continue;
+    const detected = detectImageMagic(buf);
+    if (!detected) continue;
     images.push({
       filePath: `acp-image-${images.length + 1}`,
-      mimeType: mimeType as ImageAttachment["mimeType"],
-      width: 0,
-      height: 0,
-      byteSize,
+      mimeType: detected.mimeType,
+      width: detected.width,
+      height: detected.height,
+      byteSize: buf.length,
       base64,
-      dataUrl: `data:${mimeType};base64,${base64}`,
+      dataUrl: `data:${detected.mimeType};base64,${base64}`,
     });
   }
   return images;
+}
+
+function parseAcpMcpServers(raw: unknown[] | undefined): Record<string, McpServerConfig> {
+  if (!Array.isArray(raw)) return {};
+  const servers: Record<string, McpServerConfig> = {};
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const row = item as Record<string, unknown>;
+    const name = typeof row.name === "string" ? row.name.trim() : "";
+    if (!name) continue;
+    if (typeof row.url === "string" && row.url.trim()) {
+      const headers: Record<string, string> = {};
+      if (Array.isArray(row.headers)) {
+        for (const h of row.headers) {
+          if (typeof h === "object" && h !== null) {
+            const hr = h as Record<string, unknown>;
+            if (typeof hr.name === "string" && typeof hr.value === "string") {
+              headers[hr.name] = hr.value;
+            }
+          }
+        }
+      } else if (typeof row.headers === "object" && row.headers !== null) {
+        for (const [k, v] of Object.entries(row.headers as Record<string, unknown>)) {
+          if (typeof v === "string") headers[k] = v;
+        }
+      }
+      servers[name] = {
+        transport: row.type === "sse" ? "sse" : "http",
+        url: row.url.trim(),
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      };
+    } else if (typeof row.command === "string" && row.command.trim()) {
+      const args = Array.isArray(row.args)
+        ? row.args.filter((a): a is string => typeof a === "string")
+        : undefined;
+      const env: Record<string, string> = {};
+      if (Array.isArray(row.env)) {
+        for (const e of row.env) {
+          if (typeof e === "object" && e !== null) {
+            const er = e as Record<string, unknown>;
+            if (typeof er.name === "string" && typeof er.value === "string") {
+              env[er.name] = er.value;
+            }
+          }
+        }
+      } else if (typeof row.env === "object" && row.env !== null) {
+        for (const [k, v] of Object.entries(row.env as Record<string, unknown>)) {
+          if (typeof v === "string") env[k] = v;
+        }
+      }
+      servers[name] = {
+        transport: "stdio",
+        command: row.command.trim(),
+        ...(args ? { args } : {}),
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      };
+    }
+  }
+  return servers;
 }
 
 function toPermissionMode(value: string): PermissionMode | null {
@@ -212,6 +281,8 @@ function toPermissionMode(value: string): PermissionMode | null {
 
 export class AcpServer {
   private readonly sessions = new Map<string, AcpSessionState>();
+  private readonly activePrompts = new Set<Promise<void>>();
+  private readonly postResultHooks: Array<() => void> = [];
   private readonly output: Writable;
   private readonly writeErr: (text: string) => void;
   private initialized = false;
@@ -222,6 +293,9 @@ export class AcpServer {
   constructor(private readonly options: AcpServerOptions) {
     this.output = options.output ?? process.stdout;
     this.writeErr = options.writeErr ?? ((text) => process.stderr.write(text));
+    this.output.on("error", () => {
+      this.closed = true;
+    });
   }
 
   /**
@@ -244,6 +318,10 @@ export class AcpServer {
         }
         await this.handleMessage(message);
       }
+      // Wait for any in-flight prompt turns to finish flushing before tearing down.
+      if (this.activePrompts.size > 0) {
+        await Promise.allSettled([...this.activePrompts]);
+      }
     } finally {
       rl.close();
       this.disposeAll();
@@ -254,7 +332,7 @@ export class AcpServer {
   private async handleMessage(
     message: JsonRpcRequest | JsonRpcNotification | JsonRpcResponse,
   ): Promise<void> {
-    if (typeof message !== "object" || message === null) {
+    if (typeof message !== "object" || message === null || Array.isArray(message)) {
       this.sendError(null, ERROR_CODES.invalidRequest, "Invalid JSON-RPC message");
       return;
     }
@@ -263,7 +341,12 @@ export class AcpServer {
     if (!("method" in message) && "id" in message && message.id !== undefined) {
       const numericId = typeof message.id === "number" ? message.id : Number(message.id);
       const pending = this.pending.get(numericId);
-      if (!pending) return;
+      if (!pending) {
+        if (!("result" in message) && !("error" in message)) {
+          this.sendError(message.id, ERROR_CODES.invalidRequest, "Missing method field");
+        }
+        return;
+      }
       clearTimeout(pending.timer);
       this.pending.delete(numericId);
       const error = (message as JsonRpcResponse).error;
@@ -276,6 +359,11 @@ export class AcpServer {
     }
 
     if (!("method" in message) || typeof message.method !== "string") {
+      const id =
+        "id" in message && (typeof message.id === "string" || typeof message.id === "number")
+          ? message.id
+          : null;
+      this.sendError(id, ERROR_CODES.invalidRequest, "Missing or invalid method");
       return;
     }
 
@@ -287,19 +375,27 @@ export class AcpServer {
     // Prompt turns are long-running; dispatching them concurrently keeps
     // session/cancel (and other control messages) responsive while the agent works.
     if (method === "session/prompt" && !isNotification) {
-      void this.dispatch(method, params, false)
+      const promptPromise = this.dispatch(method, params, false)
         .then((result) => this.sendResult(id, result))
         .catch((err) => {
           const code = err instanceof AcpMethodError ? err.code : ERROR_CODES.internal;
           this.sendError(id, code, errorMessage(err));
+        })
+        .finally(() => {
+          this.activePrompts.delete(promptPromise);
         });
+      this.activePrompts.add(promptPromise);
       return;
     }
 
     try {
       const result = await this.dispatch(method, params, isNotification);
       if (!isNotification) this.sendResult(id, result);
+      for (const hook of this.postResultHooks.splice(0)) {
+        hook();
+      }
     } catch (err) {
+      this.postResultHooks.length = 0;
       if (isNotification) {
         this.writeErr(`ACP notification '${method}' failed: ${errorMessage(err)}\n`);
         return;
@@ -384,9 +480,41 @@ export class AcpServer {
     return resolve(requested ?? this.options.config.cwd);
   }
 
-  private createSessionAgent(cwd: string): AivoAgent {
+  private buildSessionConfig(cwd: string, row: AcpSessionNewParams): AivoConfig {
+    const extraMcp = parseAcpMcpServers(row.mcpServers);
+    const mergedMcp =
+      Object.keys(extraMcp).length > 0
+        ? { ...(this.options.config.mcpServers ?? {}), ...extraMcp }
+        : this.options.config.mcpServers;
+    const extraDirs = Array.isArray(row.additionalDirectories)
+      ? row.additionalDirectories.filter((d): d is string => typeof d === "string" && isAbsolute(d))
+      : [];
+    const basePerms = this.options.config.permissions ?? {};
+    const mergedPerms =
+      extraDirs.length > 0
+        ? {
+            ...basePerms,
+            read: [
+              ...(basePerms.read ?? []),
+              ...extraDirs.map((d) => ({ pattern: `${d.replace(/\\/g, "/").replace(/\/+$/, "")}/**`, action: "allow" as const })),
+            ],
+            write: [
+              ...(basePerms.write ?? []),
+              ...extraDirs.map((d) => ({ pattern: `${d.replace(/\\/g, "/").replace(/\/+$/, "")}/**`, action: "allow" as const })),
+            ],
+          }
+        : this.options.config.permissions;
+    return {
+      ...this.options.config,
+      cwd,
+      ...(mergedMcp ? { mcpServers: mergedMcp } : {}),
+      ...(mergedPerms ? { permissions: mergedPerms } : {}),
+    };
+  }
+
+  private createSessionAgent(cwd: string, row: AcpSessionNewParams): AivoAgent {
     return new AivoAgent({
-      config: { ...this.options.config, cwd },
+      config: this.buildSessionConfig(cwd, row),
       catalog: this.options.catalog,
       sessionStore: this.options.sessionStore,
       fetchFn: this.options.fetchFn,
@@ -398,7 +526,7 @@ export class AcpServer {
     this.ensureInitialized();
     const row = (params ?? {}) as AcpSessionNewParams;
     const cwd = this.sessionCwd(row);
-    const agent = this.createSessionAgent(cwd);
+    const agent = this.createSessionAgent(cwd, row);
     const state: AcpSessionState = {
       id: agent.session.id,
       agent,
@@ -406,13 +534,15 @@ export class AcpServer {
       abort: null,
       cancelRequested: false,
       toolCalls: new Map(),
-      lastToolCallId: null,
+      pendingToolCallIds: [],
       messageSeq: 0,
       promptSeq: 0,
     };
     this.sessions.set(state.id, state);
-    void this.advertiseCommands(state);
-    void this.sendUsage(state);
+    this.postResultHooks.push(() => {
+      void this.advertiseCommands(state);
+      void this.sendUsage(state);
+    });
     return { sessionId: state.id };
   }
 
@@ -427,8 +557,13 @@ export class AcpServer {
       throw new AcpMethodError(ERROR_CODES.unknownSession, `Unknown session: ${row.sessionId}`);
     }
     const cwd = this.sessionCwd(row);
+    const existing = this.sessions.get(stored.id);
+    if (existing) {
+      existing.abort?.abort();
+      existing.agent.dispose();
+    }
     const agent = new AivoAgent({
-      config: { ...this.options.config, cwd },
+      config: this.buildSessionConfig(cwd, row),
       catalog: this.options.catalog,
       sessionStore: this.options.sessionStore,
       session: stored,
@@ -442,7 +577,7 @@ export class AcpServer {
       abort: null,
       cancelRequested: false,
       toolCalls: new Map(),
-      lastToolCallId: null,
+      pendingToolCallIds: [],
       messageSeq: 0,
       promptSeq: 0,
     };
@@ -464,7 +599,9 @@ export class AcpServer {
         });
       }
     }
-    void this.advertiseCommands(state);
+    this.postResultHooks.push(() => {
+      void this.advertiseCommands(state);
+    });
     return {};
   }
 
@@ -512,8 +649,9 @@ export class AcpServer {
         });
       },
       onToolCall: (name, args) => {
-        const toolCallId = `call_${state.id}_${state.toolCalls.size + 1}_${Date.now()}`;
-        state.toolCalls.set(toolCallId, { title: toolTitle(name, args), kind: toolKind(name) });
+        const toolCallId = `call_${state.id}_${++state.messageSeq}_${Date.now()}`;
+        state.toolCalls.set(toolCallId, { title: toolTitle(name, args), kind: toolKind(name), name });
+        state.pendingToolCallIds.push({ id: toolCallId, name });
         this.sendUpdate(state.id, {
           sessionUpdate: "tool_call",
           toolCallId,
@@ -524,11 +662,15 @@ export class AcpServer {
           rawInput: args,
           locations: toolLocations(state.cwd, name, args, undefined),
         });
-        state.lastToolCallId = toolCallId;
       },
       onToolResult: (name, output, isError, details, args) => {
-        const toolCallId = state.lastToolCallId ?? `call_${state.id}_result_${Date.now()}`;
-        state.lastToolCallId = null;
+        const matchIdx = state.pendingToolCallIds.findIndex((entry) => entry.name === name);
+        const matched =
+          matchIdx >= 0
+            ? state.pendingToolCallIds.splice(matchIdx, 1)[0]
+            : state.pendingToolCallIds.shift();
+        const toolCallId = matched?.id ?? `call_${state.id}_result_${Date.now()}`;
+        state.toolCalls.delete(toolCallId);
         const content: unknown[] = [
           {
             type: "content",
@@ -575,11 +717,13 @@ export class AcpServer {
       },
       confirmAction: async (description) => {
         const outcome = await this.requestPermission(state, description);
-        return outcome === "allow";
+        return outcome === "allow-once" || outcome === "allow-always";
       },
       confirmActionChoice: async (description) => {
         const outcome = await this.requestPermission(state, description);
-        return outcome === "allow" ? "yes" : "no";
+        if (outcome === "allow-always") return "always";
+        if (outcome === "allow-once") return "yes";
+        return "no";
       },
       chooseStrategy: async ({ recommendedMode }) => recommendedMode,
     };
@@ -599,6 +743,7 @@ export class AcpServer {
       state.abort = null;
       state.cancelRequested = false;
       state.toolCalls.clear();
+      state.pendingToolCallIds.length = 0;
       void this.sendUsage(state);
     }
     return { stopReason };
@@ -618,6 +763,7 @@ export class AcpServer {
       });
     }
     state.toolCalls.clear();
+    state.pendingToolCallIds.length = 0;
   }
 
   private setMode(params: unknown): unknown {
@@ -659,7 +805,7 @@ export class AcpServer {
   private async requestPermission(
     state: AcpSessionState,
     description: string,
-  ): Promise<"allow" | "reject" | "cancelled"> {
+  ): Promise<"allow-once" | "allow-always" | "reject" | "cancelled"> {
     const id = ++this.messageCounter;
     const response = await this.request("session/request_permission", {
       sessionId: state.id,
@@ -672,7 +818,9 @@ export class AcpServer {
     });
     const outcome = (response as { outcome?: { outcome?: string; optionId?: string } } | null)?.outcome;
     if (!outcome || outcome.outcome === "cancelled") return "cancelled";
-    return outcome.optionId?.startsWith("allow") ? "allow" : "reject";
+    if (outcome.optionId === "allow-always") return "allow-always";
+    if (outcome.optionId?.startsWith("allow")) return "allow-once";
+    return "reject";
   }
 
   private async advertiseCommands(state: AcpSessionState): Promise<void> {
@@ -750,6 +898,9 @@ export class AcpServer {
 
   /** Sends a client-bound request and waits for its response. */
   private request(method: string, params: unknown): Promise<unknown> {
+    if (this.closed) {
+      return Promise.reject(new AcpMethodError(ERROR_CODES.internal, "ACP connection closed"));
+    }
     const id = ++this.messageCounter;
     return new Promise((resolvePromise, rejectPromise) => {
       const pending = this.pending.get(id);

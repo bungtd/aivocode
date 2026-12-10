@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ReasoningEffort } from "./config.js";
 
@@ -635,18 +636,38 @@ export interface CustomAgentDefinition {
   systemPrompt: string;
 }
 
+const VALID_CUSTOM_EFFORTS = new Set<ReasoningEffort>([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
 /**
- * Discovers custom Markdown agent definitions from `.aivokey/agents/*.md` and `.opencode/agents/*.md`.
+ * Discovers custom Markdown agent definitions from `~/.aivokey/agents/*.md`,
+ * and (when workspace agents are enabled) `.aivokey/agents/*.md` and `.opencode/agents/*.md`.
  */
-export function loadCustomAgents(cwd: string): CustomAgentDefinition[] {
-  const dirs = [join(cwd, ".aivokey", "agents"), join(cwd, ".opencode", "agents")];
-  const results: CustomAgentDefinition[] = [];
+export function loadCustomAgents(
+  cwd: string,
+  options: { includeWorkspace?: boolean } = {},
+): CustomAgentDefinition[] {
+  const includeWorkspace = options.includeWorkspace ?? true;
+  const dirs = [
+    join(homedir(), ".aivokey", "agents"),
+    ...(includeWorkspace ? [join(cwd, ".aivokey", "agents"), join(cwd, ".opencode", "agents")] : []),
+  ];
+  const byId = new Map<string, CustomAgentDefinition>();
 
   for (const dir of dirs) {
     if (!existsSync(dir)) continue;
-    let files;
+    let files: string[];
     try {
-      files = readdirSync(dir).filter((f) => f.endsWith(".md"));
+      files = readdirSync(dir)
+        .filter((f) => f.endsWith(".md"))
+        .sort();
     } catch {
       continue;
     }
@@ -658,29 +679,41 @@ export function loadCustomAgents(cwd: string): CustomAgentDefinition[] {
         let description = `Custom agent ${id}`;
         let mode: "primary" | "subagent" | "all" = "subagent";
         let model: string | undefined;
+        let effort: ReasoningEffort | undefined;
         let readOnly = false;
         const body = fm ? (fm[2] ?? "").trim() : raw.trim();
 
         if (fm?.[1]) {
-          for (const line of fm[1].split(/\r?\n/)) {
+          const frontmatter = fm[1];
+          for (const line of frontmatter.split(/\r?\n/)) {
             const mDesc = line.match(/^description:\s*(.+)$/i);
-            if (mDesc?.[1]) description = mDesc[1].trim();
+            if (mDesc?.[1]) description = mDesc[1].trim().replace(/^["']|["']$/g, "");
             const mMode = line.match(/^mode:\s*(primary|subagent|all)$/i);
             if (mMode?.[1]) mode = mMode[1].toLowerCase() as "primary" | "subagent" | "all";
             const mModel = line.match(/^model:\s*(.+)$/i);
-            if (mModel?.[1]) model = mModel[1].trim();
-            if (/action:\s*edit[\s\S]*effect:\s*deny/i.test(fm[1])) {
-              readOnly = true;
+            if (mModel?.[1]) model = mModel[1].trim().replace(/^["']|["']$/g, "");
+            const mEffort = line.match(/^effort:\s*([a-z]+)$/i);
+            if (mEffort?.[1]) {
+              const eff = mEffort[1].toLowerCase() as ReasoningEffort;
+              if (VALID_CUSTOM_EFFORTS.has(eff)) effort = eff;
             }
+            const mReadOnly = line.match(/^read_?only:\s*(true|false)$/i);
+            if (mReadOnly?.[1]) readOnly = mReadOnly[1].toLowerCase() === "true";
+          }
+          if (/action:\s*edit[\s\S]*effect:\s*deny/i.test(frontmatter)) {
+            readOnly = true;
           }
         }
-        results.push({ id, description, mode, model, readOnly, systemPrompt: body });
+        // Global agents load first; do not allow workspace agents to overwrite global definitions of the same id.
+        if (!byId.has(id)) {
+          byId.set(id, { id, description, mode, model, effort, readOnly, systemPrompt: body });
+        }
       } catch {
         /* ignore */
       }
     }
   }
-  return results;
+  return [...byId.values()];
 }
 
 export interface StageExecutionRecord {
@@ -694,6 +727,7 @@ export interface StageExecutionRecord {
 export interface RunTeamWorkflowOptions {
   team: AgentTeam;
   goal: string;
+  signal?: AbortSignal;
   onStageStart?: (stage: WorkflowStage, role: TeamRole, index: number, total: number) => void;
   onStageComplete?: (record: StageExecutionRecord, index: number, total: number) => void;
   executeStageAgent: (
@@ -722,6 +756,9 @@ export async function runTeamWorkflow(
   const total = team.workflowStages.length;
 
   for (let i = 0; i < total; i++) {
+    if (opts.signal?.aborted) {
+      throw new Error("Team workflow aborted.");
+    }
     const stage = team.workflowStages[i]!;
     const role =
       team.roles.find((r) => r.id === stage.roleId) ?? team.roles[0]!;
@@ -732,9 +769,13 @@ export async function runTeamWorkflow(
       stageOutputs.length > 0
         ? [
             "## Handoff Reports from Earlier Team Stages",
-            ...stageOutputs.map(
-              (s) => `### ${s.stageTitle} (${s.roleName})\n${s.output.slice(0, 4000)}`,
-            ),
+            ...stageOutputs.map((s) => {
+              const body =
+                s.output.length > 4000
+                  ? `${s.output.slice(0, 4000)}\n...[truncated ${s.output.length - 4000} chars]`
+                  : s.output;
+              return `### ${s.stageTitle} (${s.roleName})\n${body}`;
+            }),
           ].join("\n\n")
         : "";
 

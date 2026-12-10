@@ -67,7 +67,7 @@ export function detectImageMagic(buf: Buffer): ImageMagicInfo | null {
     buf[9] === 0x45 &&
     buf[10] === 0x42 &&
     buf[11] === 0x50 &&
-    buf.length >= 30
+    buf.length >= 25
   ) {
     let width = 0;
     let height = 0;
@@ -82,6 +82,9 @@ export function detectImageMagic(buf: Buffer): ImageMagicInfo | null {
       const b3 = buf[24]!;
       width = 1 + (((b1 & 0x3f) << 8) | b0);
       height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+    } else if (chunkHeader === "VP8X" && buf.length >= 30) {
+      width = 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16));
+      height = 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16));
     }
     return { mimeType: "image/webp", width, height };
   }
@@ -91,25 +94,35 @@ export function detectImageMagic(buf: Buffer): ImageMagicInfo | null {
     let offset = 2;
     let width = 0;
     let height = 0;
-    while (offset + 9 < buf.length) {
+    while (offset + 1 < buf.length) {
       if (buf[offset] !== 0xff) {
         offset++;
         continue;
       }
-      const marker = buf[offset + 1]!;
+      // Skip repeated 0xFF fill bytes per JPEG spec.
+      while (offset < buf.length && buf[offset] === 0xff) offset++;
+      if (offset >= buf.length) break;
+      const marker = buf[offset]!;
+      offset++;
+      // Standalone markers without length field (TEM, RST0..RST7, SOI, EOI)
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+        if (marker === 0xd9) break;
+        continue;
+      }
+      // Start of Scan (SOS) marks entropy-coded image data; dimensions precede it.
+      if (marker === 0xda) break;
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
       if (
-        marker === 0xc0 ||
-        marker === 0xc1 ||
-        marker === 0xc2 ||
-        marker === 0xc3
+        (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) &&
+        offset + 7 <= buf.length
       ) {
-        height = buf.readUInt16BE(offset + 5);
-        width = buf.readUInt16BE(offset + 7);
+        height = buf.readUInt16BE(offset + 3);
+        width = buf.readUInt16BE(offset + 5);
         break;
       }
-      const segLen = buf.readUInt16BE(offset + 2);
-      if (segLen < 2) break;
-      offset += 2 + segLen;
+      offset += segLen;
     }
     return { mimeType: "image/jpeg", width, height };
   }
@@ -132,6 +145,12 @@ export function loadImageAttachment(absPath: string): ImageAttachment {
   if (st.size > MAX_IMAGE_SOURCE_BYTES) {
     throw new Error(
       `Image file exceeds 20 MiB limit (${(st.size / (1024 * 1024)).toFixed(1)} MiB): ${absPath}`,
+    );
+  }
+  const estimatedBase64Bytes = Math.ceil(st.size / 3) * 4;
+  if (estimatedBase64Bytes > MAX_IMAGE_BASE64_BYTES) {
+    throw new Error(
+      `Encoded base64 image exceeds 5 MiB limit (~${(estimatedBase64Bytes / (1024 * 1024)).toFixed(1)} MiB). Resize or compress the image first: ${absPath}`,
     );
   }
   const buf = readFileSync(absPath);

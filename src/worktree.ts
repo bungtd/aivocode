@@ -12,8 +12,9 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
 
 export interface WorktreeInfo {
   /** Absolute path of the isolated checkout. */
@@ -24,6 +25,8 @@ export interface WorktreeInfo {
   baseCommit: string;
   /** Repository root. */
   repoRoot: string;
+  /** Subdirectory inside repoRoot when invoked from a monorepo subfolder. */
+  subpath?: string;
 }
 
 export interface WorktreeMergeResult {
@@ -58,6 +61,7 @@ function runGit(
     encoding: "utf8",
     windowsHide: true,
     timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
     ...(options.input !== undefined ? { input: options.input } : {}),
   });
   const trim = options.trim ?? true;
@@ -99,7 +103,7 @@ export function createWorktree(options: WorktreeOptions): WorktreeInfo | null {
 
   const root = options.root ?? join(tmpdir(), "aivokey-worktrees", sanitizeLabel(basename(repoRoot)));
   const label = sanitizeLabel(options.label);
-  const suffix = Math.random().toString(36).slice(2, 8);
+  const suffix = randomBytes(4).toString("hex");
   const branch = `aivo/${label}-${suffix}`;
   const worktreePath = join(root, `${label}-${suffix}`);
   const startPoint = options.startPoint ?? "HEAD";
@@ -110,7 +114,9 @@ export function createWorktree(options: WorktreeOptions): WorktreeInfo | null {
   );
   if (!created.ok) return null;
 
-  return { path: worktreePath, branch, baseCommit: head.stdout, repoRoot };
+  const relSub = relative(resolve(repoRoot), resolve(options.cwd));
+  const subpath = relSub && !relSub.startsWith("..") ? relSub : undefined;
+  return { path: worktreePath, branch, baseCommit: head.stdout, repoRoot, subpath };
 }
 
 export interface WorktreeChange {
@@ -119,21 +125,68 @@ export interface WorktreeChange {
   status: string;
 }
 
-/** Lists changed files with their porcelain status codes. */
+/** Lists changed files with their porcelain status codes (including committed & untracked files). */
 export function worktreeChangeDetails(info: WorktreeInfo): WorktreeChange[] {
-  const result = runGit(["status", "--porcelain", "-z"], info.path, { trim: false });
-  if (!result.ok) return [];
-  const entries = result.stdout.split("\0");
   const changes: WorktreeChange[] = [];
-  for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index]!;
-    if (!entry) continue;
-    const status = entry.slice(0, 2);
-    const path = entry.slice(3).trim();
-    if (path) changes.push({ path, status });
-    if (status[0] === "R" || status[0] === "C") {
-      const destination = entries[++index]?.trim();
-      if (destination) changes.push({ path: destination, status: "A " });
+  const seen = new Set<string>();
+
+  // 1. Committed changes made inside the worktree branch relative to baseCommit.
+  const committed = runGit(
+    ["diff", "--name-status", "-z", info.baseCommit, "HEAD"],
+    info.path,
+    { trim: false },
+  );
+  if (committed.ok && committed.stdout) {
+    const tokens = committed.stdout.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const statusToken = tokens[i];
+      if (!statusToken) continue;
+      const code = statusToken[0] ?? "M";
+      if (code === "R" || code === "C") {
+        const oldPath = tokens[++i] ?? "";
+        const newPath = tokens[++i] ?? "";
+        if (oldPath && !seen.has(oldPath)) {
+          seen.add(oldPath);
+          changes.push({ path: oldPath, status: "D " });
+        }
+        if (newPath && !seen.has(newPath)) {
+          seen.add(newPath);
+          changes.push({ path: newPath, status: "A " });
+        }
+      } else {
+        const filePath = tokens[++i] ?? "";
+        if (filePath && !seen.has(filePath)) {
+          seen.add(filePath);
+          changes.push({ path: filePath, status: `${code} ` });
+        }
+      }
+    }
+  }
+
+  // 2. Working tree & staged changes (using -uall so untracked directories list every file).
+  const result = runGit(["status", "--porcelain", "-z", "-uall"], info.path, { trim: false });
+  if (result.ok && result.stdout) {
+    const entries = result.stdout.split("\0");
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]!;
+      if (!entry) continue;
+      const status = entry.slice(0, 2);
+      // In `git status --porcelain -z`, R/C entries emit `XY NEW_PATH\0OLD_PATH\0`.
+      const path = entry.slice(3);
+      if (status[0] === "R" || status[0] === "C") {
+        const origPath = entries[++index] ?? "";
+        if (path && !seen.has(path)) {
+          seen.add(path);
+          changes.push({ path, status: "A " });
+        }
+        if (origPath && !seen.has(origPath)) {
+          seen.add(origPath);
+          changes.push({ path: origPath, status: "D " });
+        }
+      } else if (path && !seen.has(path)) {
+        seen.add(path);
+        changes.push({ path, status });
+      }
     }
   }
   return changes;
@@ -144,11 +197,11 @@ export function worktreeChanges(info: WorktreeInfo): string[] {
   return [...new Set(worktreeChangeDetails(info).map((change) => change.path))];
 }
 
-/** Unified diff of everything the subagent changed. */
+/** Unified diff of everything the subagent changed (both uncommitted and committed since baseCommit). */
 export function worktreeDiff(info: WorktreeInfo): string {
   runGit(["add", "-A"], info.path);
   // Patches are whitespace-significant; trailing newlines must be preserved.
-  const staged = runGit(["diff", "--cached", "--binary"], info.path, { trim: false });
+  const staged = runGit(["diff", "--cached", "--binary", info.baseCommit], info.path, { trim: false });
   return staged.stdout;
 }
 
@@ -179,7 +232,7 @@ export function mergeWorktree(info: WorktreeInfo): WorktreeMergeResult {
       merged: [],
       conflicts: changes,
       added: [],
-      summary: `Could not merge ${changes.length} file(s) automatically: ${apply.stderr || "patch rejected"}`,
+      summary: `Could not merge ${changes.length} file(s) automatically (preserved worktree at ${info.path} on branch ${info.branch}): ${apply.stderr || "patch rejected"}`,
     };
   }
 
@@ -213,8 +266,10 @@ export interface WorktreeRunContext {
   /** Path the subagent should use as its workspace. */
   cwd: string;
   info: WorktreeInfo | null;
-  /** Merges changes back and cleans up the worktree. */
+  /** Merges changes back and cleans up the worktree (preserves worktree on conflict). */
   finish: () => WorktreeMergeResult;
+  /** Discards the worktree without merging (for failed or aborted runs). */
+  abort: () => void;
 }
 
 /**
@@ -233,11 +288,15 @@ export function withWorktree(options: WorktreeOptions): WorktreeRunContext {
         added: [],
         summary: "Worktree isolation unavailable (not a git repo or no commits); used the shared workspace.",
       }),
+      abort: () => {},
     };
   }
+  const effectiveCwd = info.subpath && existsSync(join(info.path, info.subpath))
+    ? join(info.path, info.subpath)
+    : info.path;
   let finished = false;
   return {
-    cwd: info.path,
+    cwd: effectiveCwd,
     info,
     finish: () => {
       if (finished) {
@@ -245,8 +304,16 @@ export function withWorktree(options: WorktreeOptions): WorktreeRunContext {
       }
       finished = true;
       const result = mergeWorktree(info);
-      removeWorktree(info, true);
+      // Never delete a worktree when merge conflicts occur — preserve branch & files for recovery!
+      if (result.conflicts.length === 0) {
+        removeWorktree(info, true);
+      }
       return result;
+    },
+    abort: () => {
+      if (finished) return;
+      finished = true;
+      removeWorktree(info, true);
     },
   };
 }

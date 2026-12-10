@@ -96,18 +96,13 @@ export function resolveStepReasoningEffort(opts: {
   if (testsJustPassed) {
     return "low";
   }
-  // If the previous step had a tool/test error, escalate to 'high' (avoiding 60s+ 'max' over-thinking)
+  // If the previous step had a tool/test error, use the full configured effort for deeper debugging
   if (lastStepHadError) {
-    return configuredEffort === "max" || configuredEffort === "xhigh" ? "high" : configuredEffort;
+    return configuredEffort;
   }
-  // When a read-only Q&A task or pre-hydrated workspace task runs without errors,
-  // or on follow-up steps (step >= 2), use 'low' consistently across steps
-  if (isReadOnlyQa || hasPrehydratedFiles || opts.step >= 2) {
+  // When a read-only Q&A task has pre-hydrated files (or is simple Q&A), step down to 'low'
+  if (isReadOnlyQa || (hasPrehydratedFiles && opts.step >= 2)) {
     return "low";
-  }
-  // On Step 1 of unhydrated tasks, cap 'max'/'xhigh' to 'high' so initial prefill never stalls >30s
-  if (configuredEffort === "max" || configuredEffort === "xhigh") {
-    return "high";
   }
   return configuredEffort;
 }
@@ -174,14 +169,27 @@ export function buildSystemPrompt(
   return sections.join("\n\n");
 }
 
+export interface PromptHydrationOptions {
+  /**
+   * Optional policy predicate checked before hydrating any file into the prompt.
+   * Return `false` to prevent reading sensitive or permission-denied files (e.g. `.env`).
+   */
+  canReadFile?: (absPath: string, relPath: string) => boolean;
+}
+
 /**
  * Expands `@path/to/file.ts`, `@path/to/file.ts#10-40` line-range mentions, AND
  * auto-hydrates existing workspace files/directories referenced in backticks (`src/foo.ts`, `logs/`)
  * so the agent starts Turn 1 with the exact referenced files already in context.
  */
-export function expandFileMentions(prompt: string, cwd: string): string {
+export function expandFileMentions(
+  prompt: string,
+  cwd: string,
+  options?: PromptHydrationOptions,
+): string {
   const attachments: string[] = [];
-  const seen = new Set<string>();
+  const seenFull = new Set<string>();
+  const seenRanges = new Set<string>();
 
   const attachFileRange = (
     relPathRaw: string,
@@ -193,12 +201,13 @@ export function expandFileMentions(prompt: string, cwd: string): string {
     const relPath = relPathRaw.replace(/\\/g, "/").replace(/^\.\//, "");
     const cacheKey =
       startLineRaw !== null ? `${relPath}#${startLineRaw}-${endLineRaw ?? startLineRaw}` : relPath;
-    if (seen.has(cacheKey) || seen.has(relPath)) return false;
+    if (seenFull.has(relPath) || seenRanges.has(cacheKey)) return false;
     if (isImageFilePath(relPath)) return false;
 
     const absPath = resolve(cwd, relPath);
     // Prompt hydration must never bypass the workspace sandbox by reading ../../secrets.
     if (!isPathInside(cwd, absPath)) return false;
+    if (options?.canReadFile && !options.canReadFile(absPath, relPath)) return false;
     if (!existsSync(absPath)) return false;
     try {
       const st = statSync(absPath);
@@ -207,8 +216,10 @@ export function expandFileMentions(prompt: string, cwd: string): string {
       if (content.includes("\0")) return false;
       const allLines = content.split(/\r?\n/);
 
-      seen.add(cacheKey);
-      seen.add(relPath);
+      seenRanges.add(cacheKey);
+      if (startLineRaw === null) {
+        seenFull.add(relPath);
+      }
 
       if (startLineRaw !== null && Number.isFinite(startLineRaw)) {
         const s = Math.max(1, startLineRaw);
@@ -257,6 +268,7 @@ export function expandFileMentions(prompt: string, cwd: string): string {
     if (/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*\/$/.test(candidate)) {
       const dirClean = candidate.replace(/\/+$/, "");
       const absDir = resolve(cwd, dirClean);
+      if (!isPathInside(cwd, absDir)) continue;
       if (existsSync(absDir)) {
         try {
           if (statSync(absDir).isDirectory()) {
@@ -341,7 +353,11 @@ export function expandFileMentions(prompt: string, cwd: string): string {
 /**
  * Extracts `@path/to/image.png` mentions from the prompt and loads them as multimodal Vision attachments.
  */
-export function extractPromptImageAttachments(prompt: string, cwd: string): ImageAttachment[] {
+export function extractPromptImageAttachments(
+  prompt: string,
+  cwd: string,
+  options?: PromptHydrationOptions,
+): ImageAttachment[] {
   const mentionRegex = /(?:^|\s)@([a-zA-Z0-9_./\\-]+\.(?:png|jpe?g|gif|webp))\b/gi;
   const images: ImageAttachment[] = [];
   const seen = new Set<string>();
@@ -354,6 +370,7 @@ export function extractPromptImageAttachments(prompt: string, cwd: string): Imag
 
     const absPath = resolve(cwd, relPath);
     if (!isPathInside(cwd, absPath)) continue;
+    if (options?.canReadFile && !options.canReadFile(absPath, relPath)) continue;
     if (!existsSync(absPath)) continue;
     try {
       images.push(loadImageAttachment(absPath));
@@ -390,22 +407,37 @@ export interface CompactOptions {
   modifiedFiles?: string[];
 }
 
+function compactSingleMessage(m: ChatMessage, toolLimit: number, userLimit: number): ChatMessage {
+  if (m.role === "tool" && m.content.length > toolLimit) {
+    const keep = Math.max(500, Math.floor(toolLimit * 0.75));
+    return {
+      ...m,
+      content:
+        m.content.slice(0, keep) +
+        `\n... [Compacted ${m.content.length - keep} chars of tool output]`,
+    };
+  }
+  if (m.role === "user" && m.content.length > userLimit) {
+    const keepHead = Math.floor(userLimit * 0.7);
+    const keepTail = Math.floor(userLimit * 0.2);
+    return {
+      ...m,
+      content:
+        m.content.slice(0, keepHead) +
+        `\n... [Compacted ${m.content.length - keepHead - keepTail} chars of user message] ...\n` +
+        m.content.slice(-keepTail),
+    };
+  }
+  return m;
+}
+
 export function compactConversation(
   messages: ChatMessage[],
   opts: CompactOptions = {},
 ): ChatMessage[] {
   const keepCount = Math.max(2, opts.keepRecentMessages ?? 6);
   if (messages.length <= keepCount) {
-    return messages.map((m) =>
-      m.role === "tool" && m.content.length > 2000
-        ? {
-            ...m,
-            content:
-              m.content.slice(0, 1500) +
-              `\n... [Compacted ${m.content.length - 1500} chars of tool output]`,
-          }
-        : m,
-    );
+    return messages.map((m) => compactSingleMessage(m, 2000, 16_000));
   }
 
   let splitIdx = messages.length - keepCount;
@@ -414,16 +446,11 @@ export function compactConversation(
   }
 
   const older = messages.slice(0, splitIdx);
-  const recent = messages.slice(splitIdx).map((m) =>
-    m.role === "tool" && m.content.length > 4000
-      ? {
-          ...m,
-          content:
-            m.content.slice(0, 3000) +
-            `\n... [Compacted ${m.content.length - 3000} chars of tool output]`,
-        }
-      : m,
-  );
+  const recent = messages.slice(splitIdx).map((m) => compactSingleMessage(m, 4000, 24_000));
+
+  if (older.length === 0) {
+    return recent;
+  }
 
   const summaryBullets: string[] = [];
   for (const m of older) {

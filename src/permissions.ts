@@ -1,7 +1,7 @@
 import { basename, resolve } from "node:path";
 import type { PermissionMode } from "./config.js";
 import type { NetworkAccess, SandboxMode } from "./sandbox.js";
-import { isPathInside, toWorkspaceRelative } from "./path-utils.js";
+import { isPathInside, policyRealPath, toWorkspaceRelative } from "./path-utils.js";
 
 export type PermissionAction = "allow" | "ask" | "deny";
 export type PermissionKind = "read" | "write" | "shell" | "webfetch";
@@ -103,15 +103,20 @@ export function parsePermissionsConfig(value: unknown): PermissionsConfig | null
   return Object.keys(out).length > 0 ? out : null;
 }
 
-function globToRegExp(pattern: string): RegExp {
+function globToRegExp(pattern: string, dotAll = false): RegExp {
   const normalized = pattern.replace(/\\/g, "/");
   let source = "^";
   for (let i = 0; i < normalized.length; i++) {
     const ch = normalized[i]!;
     if (ch === "*") {
       if (normalized[i + 1] === "*") {
-        source += ".*";
-        i++;
+        if (normalized[i + 2] === "/") {
+          source += "(?:.*/)?";
+          i += 2;
+        } else {
+          source += ".*";
+          i++;
+        }
       } else {
         source += "[^/]*";
       }
@@ -123,31 +128,38 @@ function globToRegExp(pattern: string): RegExp {
       source += ch;
     }
   }
-  return new RegExp(source + "$", "i");
+  return new RegExp(source + "$", dotAll ? "is" : "i");
 }
 
 function matchesPattern(
   pattern: string,
-  subject: string,
   candidates: string[],
+  dotAll = false,
 ): boolean {
-  const regex = globToRegExp(pattern);
+  const regex = globToRegExp(pattern, dotAll);
   return candidates.some((candidate) => regex.test(candidate.replace(/\\/g, "/")));
 }
 
 function lastMatchingRule(
   rules: PermissionRuleConfig[] | undefined,
-  subject: string,
   candidates: string[],
+  basenameCandidates: string[],
   kind: PermissionKind,
+  outsideWorkspace: boolean,
 ): PermissionRuleConfig | undefined {
   if (!rules || rules.length === 0) return undefined;
   let match: PermissionRuleConfig | undefined;
+  const isShell = kind === "shell";
   for (const rule of rules) {
-    // Shell commands often contain slashes (`rm -rf /tmp`), so '*' must span them.
-    const pattern =
-      kind === "shell" ? rule.pattern.replace(/(?<!\*)\*(?!\*)/g, "**") : rule.pattern;
-    if (matchesPattern(pattern, subject, candidates)) match = rule;
+    // Shell commands often contain slashes (`rm -rf /tmp`) and newlines, so '*' must span both.
+    const pattern = isShell
+      ? rule.pattern.replace(/(?<!\*)\*(?!\*)/g, "**")
+      : rule.pattern;
+    const ruleCandidates =
+      !isShell && basenameCandidates.length > 0 && (!outsideWorkspace || rule.action !== "allow")
+        ? [...candidates, ...basenameCandidates]
+        : candidates;
+    if (matchesPattern(pattern, ruleCandidates, isShell)) match = rule;
   }
   return match;
 }
@@ -187,12 +199,22 @@ export class PermissionEngine {
     opts: { absPath?: string; outsideWorkspace?: boolean } = {},
   ): PermissionDecision {
     const absPath = opts.absPath ? resolve(opts.absPath) : undefined;
+    const realAbsPath = absPath ? policyRealPath(absPath) : undefined;
     const outsideWorkspace =
       opts.outsideWorkspace ?? (absPath ? !this.isWithinWorkspace(absPath) : false);
     const relPath = absPath ? toWorkspaceRelative(this.cwd, absPath) : subject;
+    const realRelPath = realAbsPath ? toWorkspaceRelative(this.cwd, realAbsPath) : undefined;
+
+    // Never match against raw unnormalized `subject` when `absPath` is known,
+    // otherwise `src/../../outside.txt` would falsely match `src/**` allow rules.
+    // Basename matching is kept out of outside-workspace allow rules so a rule
+    // like `*.ts` or `package.json` cannot authorize arbitrary external files.
     const candidates = absPath
-      ? [subject, absPath, relPath, basename(absPath)]
+      ? [...new Set([absPath, relPath, ...(realAbsPath ? [realAbsPath] : []), ...(realRelPath ? [realRelPath] : [])])]
       : [subject];
+    const basenameCandidates = absPath
+      ? [...new Set([basename(absPath), ...(realAbsPath ? [basename(realAbsPath)] : [])])]
+      : [];
 
     // Hard security constraints first.
     if (this.mode === "plan" && (kind === "write" || kind === "shell")) {
@@ -218,11 +240,27 @@ export class PermissionEngine {
       return { action: "deny", reason: "network access is disabled by permissions.network" };
     }
 
-    const rule = lastMatchingRule(this.permissions[kind], subject, candidates, kind);
+    const rule = lastMatchingRule(
+      this.permissions[kind],
+      candidates,
+      basenameCandidates,
+      kind,
+      outsideWorkspace,
+    );
     if (rule) {
       return {
         action: rule.action,
         reason: `permission rule '${rule.pattern}' matched ${kind} '${subject}'`,
+      };
+    }
+
+    // Outside-workspace boundary must be enforced before generic `defaults` so
+    // `defaults.read = "allow"` or `defaults.write = "allow"` cannot silently
+    // bypass `allowOutsideWorkspace: false`.
+    if ((kind === "read" || kind === "write") && outsideWorkspace && !this.permissions.allowOutsideWorkspace) {
+      return {
+        action: "ask",
+        reason: `${kind} outside workspace`,
       };
     }
 
@@ -264,9 +302,9 @@ export class PermissionEngine {
       };
     }
 
-    // webfetch
+    // webfetch (network === "deny" was already handled above)
     return {
-      action: this.permissions.network === "deny" ? "deny" : "allow",
+      action: "allow",
       reason: "web fetch",
     };
   }

@@ -4,10 +4,14 @@ import { stdin, stdout } from "node:process";
 import { execShellCapture } from "./shell-util.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 import {
+  isWorkspaceTrusted,
+  listTrustedWorkspaces,
   maskApiKey,
   matchCatalogModelId,
   normalizeGatewayOrigin,
   saveConfigForWorkspace,
+  trustWorkspace,
+  untrustWorkspace,
   VALID_EFFORTS,
   VALID_MODES,
   VALID_STRATEGIES,
@@ -188,17 +192,6 @@ export async function handleSlashCommand(
   const cmd = parts[0]!.toLowerCase();
   const arg = parts.slice(1).join(" ").trim();
 
-  // User-defined commands from .aivokey/commands/*.md and plugins resolve to a prompt.
-  if (agent.customCommands.length > 0) {
-    const expanded = agent.resolveCustomCommand(line);
-    if (expanded !== null) {
-      if (!interactive) {
-        return { output: expanded };
-      }
-      return { output: "", prompt: expanded };
-    }
-  }
-
   switch (cmd) {
     case "/help":
       return {
@@ -206,16 +199,18 @@ export async function handleSlashCommand(
           `${c.cyan("╭─")} ${c.bold("AivoCode Command & Hotkey Reference")} ${c.cyan("─".repeat(38))}`,
           `${c.cyan("│")} ${c.bold("Live Hotkeys (inside Composer):")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Shift+Tab / Ctrl+T"))} ${c.slate("Cycle Mode live: AUTO (Build) → PLAN (Architect) → SAFE (Confirm)")}`,
-          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+K"))}             ${c.slate("Open Interactive Model Switcher Modal (search & arrow keys)")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+K / F2"))}        ${c.slate("Open Model Switcher Modal (Ctrl+K) or cycle models (F2)")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+G"))}             ${c.slate("Pick the subagent & specialist-role models")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+R"))}             ${c.slate("Open the Session Switcher (resume any saved session)")}`,
-          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+U"))}             ${c.slate("Inspect subagent runs, logs and outputs")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Alt+U / Alt+J"))}      ${c.slate("Inspect subagent runs (Alt+U) or background terminal jobs (Alt+J)")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+P"))}             ${c.slate("Open the full command palette")}`,
-          `${c.cyan("│")}  ${c.bold(c.amber("Alt+J"))}              ${c.slate("Inspect background terminal jobs")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+O"))}             ${c.slate("Toggle expanded tool-call outputs / thinking view")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+Y / Ctrl+X"))}    ${c.slate("Copy last answer/code (Ctrl+Y) or clear/cut input (Ctrl+X)")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+B"))}             ${c.slate("Toggle the telemetry sidebar")}`,
-          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+E"))}             ${c.slate("Cycle Reasoning Effort live: minimal → low → medium → high → xhigh → max")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+E"))}             ${c.slate("Cycle Reasoning Effort live: off → minimal → low → medium → high → xhigh → max")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+W"))}             ${c.slate("Cycle AivoKey Wire live: chat → messages → responses")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Ctrl+S"))}             ${c.slate("Open Live AivoKey Telemetry & Quota Inspector")}`,
+          `${c.cyan("│")}  ${c.bold(c.amber("PgUp / PgDn"))}        ${c.slate("Scroll conversation history up / down")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Type /"))}             ${c.slate("Opens Live Floating Slash Command Palette immediately")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("Type @"))}             ${c.slate("Opens Live Fuzzy File Finder immediately")}`,
           `${c.cyan("│")}  ${c.bold(c.amber("!<command>"))}         ${c.slate("Execute shell command directly without spending LLM tokens")}`,
@@ -763,9 +758,18 @@ export async function handleSlashCommand(
         };
       }
       if (action === "clear") {
-        agent.config.permissions = {};
-        saveConfigForWorkspace(agent.config, { permissions: {} });
-        return { output: `${c.emerald("✓")} Cleared custom permission rules.` };
+        const prev = agent.config.permissions ?? {};
+        const preserved = {
+          ...(prev.network !== undefined ? { network: prev.network } : {}),
+          ...(prev.allowOutsideWorkspace !== undefined
+            ? { allowOutsideWorkspace: prev.allowOutsideWorkspace }
+            : {}),
+          ...(prev.defaults !== undefined ? { defaults: prev.defaults } : {}),
+          ...(prev.env !== undefined ? { env: prev.env } : {}),
+        };
+        agent.config.permissions = preserved;
+        saveConfigForWorkspace(agent.config, { permissions: preserved });
+        return { output: `${c.emerald("✓")} Cleared custom read/write/shell/webfetch permission rules (preserved network/sandbox settings).` };
       }
       return {
         output: [
@@ -816,6 +820,7 @@ export async function handleSlashCommand(
           : (eligible[0]?.id ?? "deepseek-v4.1-flash");
 
         agent.config.model = defaultModelId;
+        agent.session.model = defaultModelId;
         agent.config.fastModel = defaultModelId;
         saveConfigForWorkspace(agent.config, {
           apiKey: cleanKey,
@@ -1163,7 +1168,14 @@ export async function handleSlashCommand(
           output: `Usage: ${c.cyan("/btw <question>")} — asks a quick side question without adding to session history.`,
         };
       }
-      const answer = await agent.askSideQuestion(arg);
+      const prevOnTextDelta = agent.callbacks.onTextDelta;
+      agent.callbacks.onTextDelta = undefined;
+      let answer: string;
+      try {
+        answer = await agent.askSideQuestion(arg);
+      } finally {
+        agent.callbacks.onTextDelta = prevOnTextDelta;
+      }
       return {
         output: `${c.cyan("╭─ /btw Side Answer ───────────────────────────────────────────────────────")}\n${sanitizeTerminalText(answer)}\n${c.cyan("╰──────────────────────────────────────────────────────────────────────────")}`,
       };
@@ -1187,6 +1199,15 @@ export async function handleSlashCommand(
     }
 
     case "/memory": {
+      const delMatch = arg.match(/^(?:delete|forget|rm)\s+(\S+)$/i);
+      if (delMatch) {
+        const removed = agent.memory.forget(delMatch[1]!);
+        return {
+          output: removed
+            ? `${c.emerald("✓")} Deleted memory '${sanitizeTerminalText(delMatch[1]!)}'.`
+            : c.amber(`Memory '${sanitizeTerminalText(delMatch[1]!)}' not found.`),
+        };
+      }
       const entries = arg
         ? agent.memory.recall(arg, agent.config.cwd, 10)
         : agent.memory.listAll().slice(-10);
@@ -1197,8 +1218,53 @@ export async function handleSlashCommand(
         output: [
           `${c.cyan("◆")} ${c.bold(`Self-Learning Memory (${entries.length}):`)}`,
           ...entries.map(
-            (m) => `  • [${c.violet(m.category)}] ${c.bold(c.white(sanitizeTerminalText(m.title)))}: ${c.slate(sanitizeTerminalText(m.content))}`,
+            (m) =>
+              `  • ${c.slate(m.id)} [${c.violet(m.category)}] ${c.bold(c.white(sanitizeTerminalText(m.title)))}: ${c.slate(sanitizeTerminalText(m.content))}`,
           ),
+          "",
+          c.slate("Delete an entry: /memory delete <id>"),
+        ].join("\n"),
+      };
+    }
+
+    case "/trust": {
+      const sub = arg.toLowerCase();
+      if (sub === "allow" || sub === "yes" || sub === "add") {
+        trustWorkspace(agent.config.cwd, agent.config.globalConfigPath);
+        agent.config.workspaceTrusted = true;
+        agent.config.untrustedWorkspaceItems = [];
+        return {
+          output: `${c.emerald("✓")} Trusted workspace ${c.white(sanitizeTerminalText(agent.config.cwd))}. Restart AivoCode to load project hooks, plugins, MCP/LSP servers, and custom settings.`,
+        };
+      }
+      if (sub === "revoke" || sub === "remove" || sub === "deny") {
+        untrustWorkspace(agent.config.cwd, agent.config.globalConfigPath);
+        agent.config.workspaceTrusted = false;
+        return {
+          output: `${c.amber("✓")} Revoked trust for ${c.white(sanitizeTerminalText(agent.config.cwd))}. Restart AivoCode for changes to take full effect.`,
+        };
+      }
+      if (sub === "list") {
+        const list = listTrustedWorkspaces(agent.config.globalConfigPath);
+        return {
+          output:
+            list.length === 0
+              ? c.slate("No trusted workspaces configured.")
+              : `${c.cyan("◆")} ${c.bold(`Trusted Workspaces (${list.length}):`)}\n${list.map((p) => `  • ${sanitizeTerminalText(p)}`).join("\n")}`,
+        };
+      }
+      const trusted =
+        Boolean(agent.config.workspaceTrusted) ||
+        isWorkspaceTrusted(agent.config.cwd, agent.config.globalConfigPath);
+      return {
+        output: [
+          `${c.cyan("◆")} Workspace Trust: ${trusted ? c.emerald("TRUSTED") : c.amber("UNTRUSTED")} (${sanitizeTerminalText(agent.config.cwd)})`,
+          ...(agent.config.untrustedWorkspaceItems?.length
+            ? [
+                `  Blocked workspace items: ${agent.config.untrustedWorkspaceItems.join(", ")}`,
+              ]
+            : []),
+          c.slate("  Commands: /trust allow · /trust revoke · /trust list"),
         ].join("\n"),
       };
     }
@@ -1227,6 +1293,9 @@ export async function handleSlashCommand(
 
     case "/screenshot": {
       const res = await executeComputerUse({ action: "screenshot" });
+      if (res.isError) {
+        return { output: `${c.rose("✗")} ${sanitizeTerminalText(res.output)}` };
+      }
       if (res.screenshotAttachment) {
         agent.session.messages.push({
           role: "user",
@@ -1234,7 +1303,7 @@ export async function handleSlashCommand(
           images: [res.screenshotAttachment],
         });
       }
-      return { output: `${c.emerald("✓")} ${res.output}` };
+      return { output: `${c.emerald("✓")} ${sanitizeTerminalText(res.output)}` };
     }
 
     case "/diff": {
@@ -1345,10 +1414,19 @@ export async function handleSlashCommand(
     case "/quit":
       return { output: c.slate("Session saved. Goodbye!"), shouldExit: true };
 
-    default:
+    default: {
+      // User-defined commands from .aivokey/commands/*.md and ~/.aivokey/commands/*.md
+      // are checked AFTER built-in commands so project files can never shadow /login or /permissions.
+      if (agent.customCommands.length > 0) {
+        const expanded = agent.resolveCustomCommand(line);
+        if (expanded !== null) {
+          return { output: interactive ? "" : expanded, prompt: expanded };
+        }
+      }
       return {
-        output: c.amber(`Unknown command '${cmd}'. Type /help for available commands.`),
+        output: c.amber(`Unknown command '${sanitizeTerminalText(cmd)}'. Type /help for available commands.`),
       };
+    }
   }
 }
 
@@ -1444,6 +1522,10 @@ export async function startInteractiveRepl(
           totalPrompt > 0
             ? Math.round((agent.session.totalCacheReadTokens / totalPrompt) * 100)
             : 0;
+        const availableModels = filterEligibleModelsForAccount(
+          agent.catalog.length > 0 ? agent.catalog : DEFAULT_AIVOKEY_CATALOG,
+          keyStatus,
+        );
         return {
           mode: agent.config.mode,
           model: agent.config.model,
@@ -1456,6 +1538,11 @@ export async function startInteractiveRepl(
           balanceMicro: keyStatus?.balanceMicro ?? null,
           gitBranch,
           workspaceFiles,
+          catalogModelIds: availableModels.map((m) => m.id),
+          extraCommands: agent.customCommands.map((cmd) => ({
+            cmd: `/${cmd.name}`,
+            description: cmd.description,
+          })),
         };
       },
       onHotkeyChange: (next) => {
@@ -1584,6 +1671,32 @@ export async function startInteractiveRepl(
     };
     stdin.on("keypress", onStreamKey);
 
+    // Pause Esc-to-abort listener while an interactive confirmation modal owns stdin
+    // so pressing Esc in a confirm bar cancels only the modal instead of killing the turn.
+    const origConfirmAction = agent.callbacks.confirmAction;
+    const origConfirmChoice = agent.callbacks.confirmActionChoice;
+    const origChooseStrategy = agent.callbacks.chooseStrategy;
+    const pauseStreamKeyDuring = async <T>(fn: () => Promise<T>): Promise<T> => {
+      stdin.off("keypress", onStreamKey);
+      try {
+        return await fn();
+      } finally {
+        if (!abortCtrl.signal.aborted) {
+          stdin.on("keypress", onStreamKey);
+        }
+      }
+    };
+    if (origConfirmAction) {
+      agent.callbacks.confirmAction = (desc) => pauseStreamKeyDuring(() => origConfirmAction(desc));
+    }
+    if (origConfirmChoice) {
+      agent.callbacks.confirmActionChoice = (desc) =>
+        pauseStreamKeyDuring(() => origConfirmChoice(desc));
+    }
+    if (origChooseStrategy) {
+      agent.callbacks.chooseStrategy = (dec) => pauseStreamKeyDuring(() => origChooseStrategy(dec));
+    }
+
     onStartTurnSpinner?.(`Waiting for ${agent.config.model} (Esc to interrupt)...`);
 
     try {
@@ -1612,14 +1725,17 @@ export async function startInteractiveRepl(
         typeof (err as { formatUserAdvice?: unknown }).formatUserAdvice === "function"
       ) {
         stdout.write(
-          `\n${c.rose("✗")} ${c.bold((err as { formatUserAdvice(): string }).formatUserAdvice())}\n`,
+          `\n${c.rose("✗")} ${c.bold(sanitizeTerminalText((err as { formatUserAdvice(): string }).formatUserAdvice()))}\n`,
         );
       } else {
         stdout.write(
-          `\n${c.rose("✗")} ${err instanceof Error ? err.message : String(err)}\n`,
+          `\n${c.rose("✗")} ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}\n`,
         );
       }
     } finally {
+      agent.callbacks.confirmAction = origConfirmAction;
+      agent.callbacks.confirmActionChoice = origConfirmChoice;
+      agent.callbacks.chooseStrategy = origChooseStrategy;
       stdin.off("keypress", onStreamKey);
       if (stdin.isTTY) stdin.setRawMode(Boolean(wasRaw));
     }

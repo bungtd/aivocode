@@ -1,14 +1,15 @@
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { writeFileAtomic } from "./fs-util.js";
+import { isPathInside, policyRealPath } from "./path-utils.js";
+import { quotePowerShellLiteral } from "./shared/process-tree.js";
 import { WINDOWS_SANDBOX_HELPER_SCRIPT } from "./win-sandbox-helper.js";
 
 export type SandboxMode = "workspace" | "read-only" | "danger-full-access";
@@ -37,20 +38,18 @@ export interface SandboxedSpawn {
 let bubblewrapAvailable: boolean | null = null;
 let sandboxExecAvailable: boolean | null = null;
 let windowsAppContainerAvailable: boolean | null = null;
-let windowsHelperPath: string | null = null;
 
 function ensureWindowsHelper(): string | null {
   if (process.platform !== "win32") return null;
-  if (windowsHelperPath && existsSync(windowsHelperPath)) return windowsHelperPath;
   const dir = join(homedir(), ".aivokey");
   const path = join(dir, "win-sandbox.ps1");
   try {
-    mkdirSync(dir, { recursive: true });
+    // Re-verify contents on every call so a sandboxed command running under
+    // $HOME cannot tamper with the cached helper script for the next run.
     const current = existsSync(path) ? readFileSync(path, "utf8") : null;
     if (current !== WINDOWS_SANDBOX_HELPER_SCRIPT) {
-      writeFileSync(path, WINDOWS_SANDBOX_HELPER_SCRIPT, { encoding: "utf8", mode: 0o600 });
+      writeFileAtomic(path, WINDOWS_SANDBOX_HELPER_SCRIPT, 0o600);
     }
-    windowsHelperPath = path;
     return path;
   } catch {
     return null;
@@ -139,8 +138,20 @@ function hasBubblewrap(): boolean {
 
 function hasSandboxExec(): boolean {
   if (sandboxExecAvailable !== null) return sandboxExecAvailable;
-  sandboxExecAvailable =
-    process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
+  if (process.platform !== "darwin" || !existsSync("/usr/bin/sandbox-exec")) {
+    sandboxExecAvailable = false;
+    return false;
+  }
+  try {
+    const probe = spawnSync(
+      "/usr/bin/sandbox-exec",
+      ["-p", "(version 1)(allow default)", "/usr/bin/true"],
+      { timeout: 3_000, stdio: "ignore" },
+    );
+    sandboxExecAvailable = probe.status === 0;
+  } catch {
+    sandboxExecAvailable = false;
+  }
   return sandboxExecAvailable;
 }
 
@@ -155,24 +166,52 @@ function existingWritableCaches(): string[] {
   ].filter((dir) => existsSync(dir));
 }
 
+function sensitiveUserDirs(workspaceRoot: string, workdir: string): string[] {
+  const home = homedir();
+  if (!home) return [];
+  const candidates = [
+    join(home, ".aivokey"),
+    join(home, ".ssh"),
+    join(home, ".aws"),
+    join(home, ".gnupg"),
+    join(home, ".dsh"),
+  ];
+  return candidates.filter(
+    (dir) =>
+      existsSync(dir) &&
+      !isPathInside(dir, workspaceRoot) &&
+      !isPathInside(dir, workdir) &&
+      !isPathInside(workspaceRoot, dir),
+  );
+}
+
 function quoteSbplPath(path: string): string {
   return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
-function quotePowerShellArg(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
 function macSandboxProfile(opts: ShellSandboxOptions, workdir: string): string {
-  const writable = [
-    ...(opts.mode === "workspace"
-      ? [...new Set([opts.cwd, workdir]), ...existingWritableCaches()]
-      : []),
-    "/tmp",
-    "/private/tmp",
-    "/dev",
-  ];
-  const writes = writable.map((path) => `(subpath ${quoteSbplPath(path)})`).join(" ");
+  const workspaceDirs =
+    opts.mode === "workspace"
+      ? [
+          ...new Set([
+            opts.cwd,
+            policyRealPath(opts.cwd),
+            workdir,
+            policyRealPath(workdir),
+            ...existingWritableCaches(),
+          ]),
+        ]
+      : [];
+  const writableSubpaths = [...workspaceDirs, "/tmp", "/private/tmp"];
+  const writableLiterals = ["/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"];
+  const writeRules = [
+    ...writableSubpaths.map((path) => `(subpath ${quoteSbplPath(path)})`),
+    ...writableLiterals.map((path) => `(literal ${quoteSbplPath(path)})`),
+  ].join(" ");
+  const deniedReads = sensitiveUserDirs(opts.cwd, workdir)
+    .flatMap((dir) => [...new Set([dir, policyRealPath(dir)])])
+    .map((dir) => `(subpath ${quoteSbplPath(dir)})`);
+
   return [
     "(version 1)",
     "(deny default)",
@@ -181,11 +220,58 @@ function macSandboxProfile(opts: ShellSandboxOptions, workdir: string): string {
     "(allow sysctl-read)",
     "(allow mach-lookup)",
     "(allow file-read*)",
+    ...(deniedReads.length > 0 ? [`(deny file-read* ${deniedReads.join(" ")})`] : []),
     "(allow file-read-metadata)",
     "(allow ipc-posix-shm)",
-    `(allow file-write* ${writes})`,
+    `(allow file-write* ${writeRules})`,
     ...(opts.network === "allow" ? ["(allow network*)"] : []),
   ].join("\n");
+}
+
+export function buildBwrapArgs(
+  opts: ShellSandboxOptions,
+  workdir: string,
+  targetBin: string,
+  targetArgs: string[],
+): string[] {
+  const sensitiveOverlays = sensitiveUserDirs(opts.cwd, workdir).flatMap((dir) => [
+    "--tmpfs",
+    dir,
+  ]);
+  const workspaceBinds =
+    opts.mode === "workspace"
+      ? [...new Set([opts.cwd, workdir, ...existingWritableCaches()])].flatMap((dir) => [
+          "--bind",
+          dir,
+          dir,
+        ])
+      : [];
+
+  return [
+    "--die-with-parent",
+    "--new-session",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    ...(opts.network === "deny" ? ["--unshare-net"] : []),
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--tmpfs",
+    "/tmp",
+    ...(existsSync("/var/tmp") ? ["--tmpfs", "/var/tmp"] : []),
+    ...sensitiveOverlays,
+    ...workspaceBinds,
+    "--chdir",
+    workdir,
+    "--",
+    targetBin,
+    ...targetArgs,
+  ];
 }
 
 /**
@@ -233,39 +319,9 @@ export class ShellSandbox {
       };
     }
     if (this.kind === "bubblewrap") {
-      const args = [
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        ...(this.options.network === "deny" ? ["--unshare-net"] : []),
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        ...(existsSync("/tmp") ? ["--bind", "/tmp", "/tmp"] : []),
-        ...(existsSync("/var/tmp") ? ["--bind", "/var/tmp", "/var/tmp"] : []),
-        ...(this.options.mode === "workspace"
-          ? [...new Set([this.options.cwd, workdir])].flatMap((dir) => [
-              "--bind",
-              dir,
-              dir,
-            ])
-          : []),
-        ...existingWritableCaches().flatMap((dir) => ["--bind", dir, dir]),
-        "--chdir",
-        workdir,
-        "--",
-        shellBin,
-        ...shellArgs,
-      ];
       return {
         bin: "bwrap",
-        args,
+        args: buildBwrapArgs(this.options, workdir, shellBin, shellArgs),
         enforced: true,
         description: `bubblewrap (${this.options.mode}, network ${this.options.network})`,
       };
@@ -273,7 +329,9 @@ export class ShellSandbox {
     if (this.kind === "appcontainer") {
       const helper = ensureWindowsHelper();
       if (!helper) {
-        return { bin: shellBin, args: shellArgs, enforced: false, description: "no OS sandbox" };
+        throw new Error(
+          "Windows AppContainer sandbox helper could not be verified; refusing to fall back to unsandboxed execution.",
+        );
       }
       const hostShell = shellBin === "/bin/sh" ? "powershell.exe" : shellBin;
       return {
@@ -323,35 +381,9 @@ export class ShellSandbox {
       return { bin, args, enforced: false, description: "no OS sandbox" };
     }
     if (this.kind === "bubblewrap") {
-      const wrapArgs = [
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        ...(this.options.network === "deny" ? ["--unshare-net"] : []),
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        ...(existsSync("/tmp") ? ["--bind", "/tmp", "/tmp"] : []),
-        ...(existsSync("/var/tmp") ? ["--bind", "/var/tmp", "/var/tmp"] : []),
-        ...(this.options.mode === "workspace"
-          ? [...new Set([this.options.cwd, workdir])].flatMap((dir) => ["--bind", dir, dir])
-          : []),
-        ...existingWritableCaches().flatMap((dir) => ["--bind", dir, dir]),
-        "--chdir",
-        workdir,
-        "--",
-        bin,
-        ...args,
-      ];
       return {
         bin: "bwrap",
-        args: wrapArgs,
+        args: buildBwrapArgs(this.options, workdir, bin, args),
         enforced: true,
         description: `bubblewrap (${this.options.mode}, network ${this.options.network})`,
       };
@@ -359,9 +391,11 @@ export class ShellSandbox {
     if (this.kind === "appcontainer") {
       const helper = ensureWindowsHelper();
       if (!helper) {
-        return { bin, args, enforced: false, description: "no OS sandbox" };
+        throw new Error(
+          "Windows AppContainer sandbox helper could not be verified; refusing to fall back to unsandboxed execution.",
+        );
       }
-      const command = `& ${[bin, ...args].map(quotePowerShellArg).join(" ")}`;
+      const command = `& ${[bin, ...args].map(quotePowerShellLiteral).join(" ")}`;
       return this.wrap(command, "powershell.exe", [], workdir);
     }
     return {

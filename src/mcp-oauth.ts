@@ -10,13 +10,14 @@
  *
  * Tokens are stored in `~/.aivokey/mcp-auth.json` with mode 0600.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 import { writeFileAtomic } from "./fs-util.js";
+import { isPrivateOrLocalHost } from "./web.js";
 
 export interface OAuthTokens {
   accessToken: string;
@@ -83,13 +84,39 @@ export function protectedResourceMetadataUrls(serverUrl: string): string[] {
   return [...new Set(urls)];
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isAllowedOAuthEndpoint(rawUrl: string, allowLoopback = true): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === "https:") return !isPrivateOrLocalHost(parsed.hostname) || allowLoopback;
+    if (parsed.protocol === "http:" && allowLoopback) {
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      return host === "localhost" || host === "127.0.0.1" || host === "::1";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /** Candidate authorization-server metadata URLs (RFC 8414 + OIDC). */
 export function authorizationServerMetadataUrls(issuer: string): string[] {
   const base = issuer.replace(/\/$/, "");
+  const parsed = new URL(base);
+  const path = parsed.pathname.replace(/\/$/, "");
   return [
     `${base}/.well-known/oauth-authorization-server`,
     `${base}/.well-known/openid-configuration`,
-    `${base}/.well-known/oauth-authorization-server${new URL(base).pathname.replace(/\/$/, "")}`,
+    `${parsed.origin}/.well-known/oauth-authorization-server${path}`,
   ];
 }
 
@@ -132,7 +159,7 @@ export async function discoverServerMetadata(
         scopes_supported?: string[];
       };
       const issuer = prm.authorization_servers?.[0];
-      if (!issuer) continue;
+      if (!issuer || !isAllowedOAuthEndpoint(issuer)) continue;
       for (const metadataUrl of authorizationServerMetadataUrls(issuer)) {
         try {
           const meta = await fetchJson(metadataUrl, { headers: { accept: "application/json" } }, fetchFn);
@@ -144,6 +171,36 @@ export async function discoverServerMetadata(
           ) {
             continue;
           }
+          // RFC 8414 Section 3.3 mix-up protection: if `issuer` is present, it must match.
+          if (
+            typeof raw.issuer === "string" &&
+            raw.issuer.replace(/\/$/, "") !== issuer.replace(/\/$/, "")
+          ) {
+            continue;
+          }
+          if (
+            !isAllowedOAuthEndpoint(raw.authorization_endpoint) ||
+            !isAllowedOAuthEndpoint(raw.token_endpoint)
+          ) {
+            continue;
+          }
+          const registrationEndpoint =
+            typeof raw.registration_endpoint === "string" &&
+            isAllowedOAuthEndpoint(raw.registration_endpoint)
+              ? raw.registration_endpoint
+              : undefined;
+          const codeChallengeMethodsSupported = Array.isArray(raw.code_challenge_methods_supported)
+            ? raw.code_challenge_methods_supported.filter(
+                (item): item is string => typeof item === "string",
+              )
+            : undefined;
+          if (
+            codeChallengeMethodsSupported &&
+            codeChallengeMethodsSupported.length > 0 &&
+            !codeChallengeMethodsSupported.includes("S256")
+          ) {
+            continue;
+          }
           return {
             resource: prm.resource ?? serverUrl,
             scope: prm.scopes_supported?.join(" "),
@@ -151,18 +208,11 @@ export async function discoverServerMetadata(
               issuer: typeof raw.issuer === "string" ? raw.issuer : issuer,
               authorizationEndpoint: raw.authorization_endpoint,
               tokenEndpoint: raw.token_endpoint,
-              registrationEndpoint:
-                typeof raw.registration_endpoint === "string"
-                  ? raw.registration_endpoint
-                  : undefined,
+              registrationEndpoint,
               scopesSupported: Array.isArray(raw.scopes_supported)
                 ? raw.scopes_supported.filter((item): item is string => typeof item === "string")
                 : undefined,
-              codeChallengeMethodsSupported: Array.isArray(raw.code_challenge_methods_supported)
-                ? raw.code_challenge_methods_supported.filter(
-                    (item): item is string => typeof item === "string",
-                  )
-                : undefined,
+              codeChallengeMethodsSupported,
             },
           };
         } catch {
@@ -304,12 +354,15 @@ function parseTokenResponse(body: unknown): OAuthTokens {
       `Token endpoint returned no access_token${typeof raw.error === "string" ? ` (${raw.error})` : ""}`,
     );
   }
-  const expiresIn = typeof raw.expires_in === "number" ? raw.expires_in : undefined;
+  const expiresIn =
+    typeof raw.expires_in === "number" && Number.isFinite(raw.expires_in)
+      ? raw.expires_in
+      : undefined;
   return {
     accessToken: raw.access_token,
     refreshToken: typeof raw.refresh_token === "string" ? raw.refresh_token : undefined,
     tokenType: typeof raw.token_type === "string" ? raw.token_type : "Bearer",
-    expiresAt: expiresIn ? Date.now() + expiresIn * 1_000 : undefined,
+    expiresAt: expiresIn !== undefined ? Date.now() + expiresIn * 1_000 : undefined,
     scope: typeof raw.scope === "string" ? raw.scope : undefined,
   };
 }
@@ -371,20 +424,24 @@ export async function refreshAccessToken(options: {
 // ── Token storage ───────────────────────────────────────────────────────────
 
 export class McpAuthStore {
-  private readonly data: AuthFile;
+  private data: AuthFile;
 
   constructor(private readonly path: string = defaultMcpAuthPath()) {
-    this.data = { version: 1, servers: {} };
-    if (existsSync(path)) {
+    this.data = this.readFromDisk();
+  }
+
+  private readFromDisk(): AuthFile {
+    if (existsSync(this.path)) {
       try {
-        const parsed = JSON.parse(readFileSync(path, "utf8")) as AuthFile;
+        const parsed = JSON.parse(readFileSync(this.path, "utf8")) as AuthFile;
         if (parsed?.servers && typeof parsed.servers === "object") {
-          this.data = { version: 1, servers: parsed.servers };
+          return { version: 1, servers: { ...parsed.servers } };
         }
       } catch {
         // Corrupt auth file: start clean rather than crashing the session.
       }
     }
+    return { version: 1, servers: {} };
   }
 
   private key(serverUrl: string): string {
@@ -392,20 +449,26 @@ export class McpAuthStore {
   }
 
   get(serverUrl: string): StoredAuth | undefined {
+    this.data = this.readFromDisk();
     return this.data.servers[this.key(serverUrl)];
   }
 
   set(serverUrl: string, value: StoredAuth): void {
-    this.data.servers[this.key(serverUrl)] = value;
+    const latest = this.readFromDisk();
+    latest.servers[this.key(serverUrl)] = value;
+    this.data = latest;
     this.save();
   }
 
   clear(serverUrl: string): void {
-    delete this.data.servers[this.key(serverUrl)];
+    const latest = this.readFromDisk();
+    delete latest.servers[this.key(serverUrl)];
+    this.data = latest;
     this.save();
   }
 
   list(): Array<{ serverUrl: string; expiresAt?: number; hasRefreshToken: boolean }> {
+    this.data = this.readFromDisk();
     return Object.values(this.data.servers).map((entry) => ({
       serverUrl: entry.serverUrl,
       expiresAt: entry.tokens?.expiresAt,
@@ -463,9 +526,11 @@ export async function authorizeMcpServer(
   const { metadata, resource, scope } = discovered;
   const requestedScope = options.scope ?? scope;
 
-  const { server, redirectPromise, redirectUri } = await startCallbackServer(
-    options.timeoutMs ?? 300_000,
-  );
+  const state = base64Url(randomBytes(16));
+  const callbackServer = options.manualCode
+    ? null
+    : await startCallbackServer(options.timeoutMs ?? 300_000, state);
+  const redirectUri = callbackServer?.redirectUri ?? "http://127.0.0.1/callback";
   try {
     const registration = await registerOAuthClient({
       metadata,
@@ -476,7 +541,6 @@ export async function authorizeMcpServer(
 
     const verifier = base64Url(randomBytes(32));
     const challenge = base64Url(createHash("sha256").update(verifier).digest());
-    const state = base64Url(randomBytes(16));
     const authorizationUrl = buildAuthorizationUrl({
       metadata,
       registration,
@@ -490,7 +554,9 @@ export async function authorizeMcpServer(
     else process.stderr.write(`\nOpen this URL to authorize MCP server '${options.serverName}':\n${authorizationUrl}\n\n`);
     options.openBrowser?.(authorizationUrl);
 
-    const code = await (options.manualCode ? options.manualCode() : redirectPromise(state));
+    const code = await (options.manualCode
+      ? options.manualCode()
+      : callbackServer!.waitForCode());
     const tokens = await exchangeAuthorizationCode({
       metadata,
       registration,
@@ -501,22 +567,43 @@ export async function authorizeMcpServer(
     });
     return { tokens, registration, metadata, resource };
   } finally {
-    server.close();
+    callbackServer?.dispose();
   }
 }
 
-function startCallbackServer(timeoutMs: number): Promise<{
-  server: ReturnType<typeof createServer>;
+function statesMatch(received: string, expected: string): boolean {
+  if (!expected || !received) return false;
+  const a = Buffer.from(received, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function startCallbackServer(
+  timeoutMs: number,
+  expectedState: string,
+): Promise<{
   redirectUri: string;
-  redirectPromise: (expectedState: string) => Promise<string>;
+  waitForCode: () => Promise<string>;
+  dispose: () => void;
 }> {
   return new Promise((resolvePromise, rejectPromise) => {
     let resolveCode: ((code: string) => void) | null = null;
     let rejectCode: ((error: Error) => void) | null = null;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const codePromise = new Promise<string>((res, rej) => {
       resolveCode = res;
       rejectCode = rej;
     });
+    codePromise.catch(() => {});
+
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn();
+    };
 
     const server = createServer((req, res) => {
       try {
@@ -525,51 +612,55 @@ function startCallbackServer(timeoutMs: number): Promise<{
           res.writeHead(404).end("Not found");
           return;
         }
+        if (settled) {
+          res.writeHead(409, { "content-type": "text/html; charset=utf-8" });
+          res.end("<h1>Authorization already completed</h1>");
+          return;
+        }
         const error = url.searchParams.get("error");
         const code = url.searchParams.get("code");
         const state = url.searchParams.get("state") ?? "";
+        if (!statesMatch(state, expectedState)) {
+          res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
+          res.end("<h1>Invalid OAuth state</h1><p>CSRF state verification failed.</p>");
+          return;
+        }
         if (error) {
-          res.writeHead(400, { "content-type": "text/html" });
-          res.end(`<h1>Authorization failed</h1><p>${error}</p>`);
-          rejectCode?.(new Error(`Authorization denied: ${error}`));
+          res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<h1>Authorization failed</h1><p>${escapeHtml(error)}</p>`);
+          settle(() => rejectCode?.(new Error(`Authorization denied: ${error}`)));
           return;
         }
         if (!code) {
-          res.writeHead(400, { "content-type": "text/html" });
+          res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
           res.end("<h1>Missing authorization code</h1>");
-          rejectCode?.(new Error("OAuth callback missing 'code'"));
+          settle(() => rejectCode?.(new Error("OAuth callback missing 'code'")));
           return;
         }
-        res.writeHead(200, { "content-type": "text/html" });
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end("<h1>AivoCode authorized</h1><p>You can close this window.</p>");
-        pendingState = state;
-        resolveCode?.(code);
+        settle(() => resolveCode?.(code));
       } catch {
         res.writeHead(500).end("Internal error");
       }
     });
-    let pendingState = "";
 
     server.on("error", rejectPromise);
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
       const port = typeof address === "object" && address ? address.port : 0;
-      const timer = setTimeout(() => {
-        rejectCode?.(new Error("Timed out waiting for OAuth authorization"));
+      timer = setTimeout(() => {
+        settle(() => rejectCode?.(new Error("Timed out waiting for OAuth authorization")));
         server.close();
       }, timeoutMs);
       timer.unref?.();
       resolvePromise({
-        server,
         redirectUri: `http://127.0.0.1:${port}/callback`,
-        redirectPromise: (expectedState: string) =>
-          codePromise.then((code) => {
-            if (expectedState && pendingState && pendingState !== expectedState) {
-              throw new Error("OAuth state mismatch; aborting authorization");
-            }
-            clearTimeout(timer);
-            return code;
-          }),
+        waitForCode: () => codePromise,
+        dispose: () => {
+          if (timer) clearTimeout(timer);
+          server.close();
+        },
       });
     });
   });

@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { lookup } from "node:dns/promises";
 import { join } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
+import { writeSpillFile } from "./shared/spill-store.js";
 
 export interface WebSearchSource {
   title: string;
@@ -254,9 +256,11 @@ export class ClientWebSearchRouter {
 
   private markFailure(id: string): void {
     const prev = this.health.get(id) ?? { cooldownUntil: 0, failures: 0 };
+    const now = Date.now();
+    if (prev.cooldownUntil > now) return;
     this.health.set(id, {
       failures: prev.failures + 1,
-      cooldownUntil: Date.now() + DEFAULT_COOLDOWN_MS,
+      cooldownUntil: now + DEFAULT_COOLDOWN_MS,
     });
   }
 
@@ -295,8 +299,8 @@ export class ClientWebSearchRouter {
           input.signal,
         );
         if (sources.length === 0 && provider !== "duckduckgo") {
-          // An empty JSON success from a paid API should not stop the failover chain.
-          throw new Error("provider returned 0 results");
+          errors.push(`${provider}: provider returned 0 results`);
+          continue;
         }
         this.markSuccess(provider);
         return { provider, sources };
@@ -569,13 +573,12 @@ export class ClientWebSearchRouter {
     }
     const html = await res.text();
     const sources: WebSearchSource[] = [];
-    const blockRx =
-      /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>)?/gi;
+    const resultBlocks = html.split(/<div[^>]*class="[^"]*\bresult\b[^"]*"[^>]*>/i).slice(1);
+    const anchorRx = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i;
+    const snippetRx = /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/i;
 
-    let match: RegExpExecArray | null;
-    while ((match = blockRx.exec(html)) !== null && sources.length < maxResults) {
-      let rawUrl = decodeHtmlEntities(match[1] ?? "").trim();
-      // Unwrap DuckDuckGo uddg redirect URL if present
+    const pushAnchorMatch = (hrefRaw: string, titleHtml: string, snippetHtml?: string) => {
+      let rawUrl = decodeHtmlEntities(hrefRaw).trim();
       const uddgMatch = rawUrl.match(/[?&]uddg=([^&]+)/);
       if (uddgMatch?.[1]) {
         try {
@@ -584,14 +587,33 @@ export class ClientWebSearchRouter {
           /* keep rawUrl */
         }
       }
-      if (!/^https?:\/\//i.test(rawUrl)) continue;
-      const title = decodeHtmlEntities((match[2] ?? "").replace(/<[^>]+>/g, "").trim());
-      const snippet = decodeHtmlEntities((match[3] ?? "").replace(/<[^>]+>/g, "").trim());
+      if (!/^https?:\/\//i.test(rawUrl)) return;
+      const title = decodeHtmlEntities(titleHtml.replace(/<[^>]+>/g, "").trim());
+      const snippet = snippetHtml
+        ? decodeHtmlEntities(snippetHtml.replace(/<[^>]+>/g, "").trim())
+        : "";
       sources.push({
         title: title || rawUrl,
         url: rawUrl,
         ...(snippet ? { snippet } : {}),
       });
+    };
+
+    if (resultBlocks.length > 0) {
+      for (const block of resultBlocks) {
+        if (sources.length >= maxResults) break;
+        const aMatch = anchorRx.exec(block);
+        if (!aMatch) continue;
+        const sMatch = snippetRx.exec(block);
+        pushAnchorMatch(aMatch[1] ?? "", aMatch[2] ?? "", sMatch?.[1]);
+      }
+    } else {
+      const globalAnchorRx =
+        /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+      let aMatch: RegExpExecArray | null;
+      while ((aMatch = globalAnchorRx.exec(html)) !== null && sources.length < maxResults) {
+        pushAnchorMatch(aMatch[1] ?? "", aMatch[2] ?? "");
+      }
     }
 
     return sources;
@@ -600,8 +622,17 @@ export class ClientWebSearchRouter {
 
 /**
  * Converts HTML into clean, readable Markdown (OpenCode V2 webfetch style).
+ * Stashes `<pre>` and `<code>` blocks in opaque placeholders before tag stripping
+ * so generics like `<string, number>` inside code blocks are never deleted.
  */
 export function htmlToMarkdown(html: string): string {
+  const stash: string[] = [];
+  const hold = (rendered: string): string => {
+    const token = `\uE000AIVO_CODE_${stash.length}\uE001`;
+    stash.push(rendered);
+    return token;
+  };
+
   let cleaned = html
     .replace(/<script[\s\S]*?<\/script>/gi, "")
     .replace(/<style[\s\S]*?<\/style>/gi, "")
@@ -609,48 +640,42 @@ export function htmlToMarkdown(html: string): string {
     .replace(/<svg[\s\S]*?<\/svg>/gi, "")
     .replace(/<(nav|footer|header|aside)\b[\s\S]*?<\/\1>/gi, "");
 
-  // Fenced code blocks <pre><code>...</code></pre>
   cleaned = cleaned.replace(
     /<pre[^>]*>\s*(?:<code[^>]*>)?([\s\S]*?)(?:<\/code>)?\s*<\/pre>/gi,
-    (_, code) => `\n\`\`\`\n${decodeHtmlEntities(String(code).replace(/<[^>]+>/g, "").trim())}\n\`\`\`\n`,
+    (_, code) =>
+      hold(`\n\`\`\`\n${decodeHtmlEntities(String(code).replace(/<[^>]+>/g, "").trim())}\n\`\`\`\n`),
   );
 
-  // Inline <code>
   cleaned = cleaned.replace(
     /<code[^>]*>([\s\S]*?)<\/code>/gi,
-    (_, code) => `\`${decodeHtmlEntities(String(code).replace(/<[^>]+>/g, "").trim())}\``,
+    (_, code) => hold(`\`${decodeHtmlEntities(String(code).replace(/<[^>]+>/g, "").trim())}\``),
   );
 
-  // Headings <h1>..<h6>
   cleaned = cleaned.replace(
     /<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi,
     (_, level, inner) =>
-      `\n${"#".repeat(Number(level))} ${decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, "").trim())}\n`,
+      `\n${"#".repeat(Number(level))} ${String(inner).replace(/<[^>]+>/g, "").trim()}\n`,
   );
 
-  // Links <a href="...">text</a>
   cleaned = cleaned.replace(
     /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
     (_, href, inner) => {
-      const text = decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, "").trim());
+      const text = String(inner).replace(/<[^>]+>/g, "").trim();
       if (!text) return "";
       return `[${text}](${href})`;
     },
   );
 
-  // Bold / strong
   cleaned = cleaned.replace(
     /<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi,
-    (_, _tag, inner) => `**${decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, "").trim())}**`,
+    (_, _tag, inner) => `**${String(inner).replace(/<[^>]+>/g, "").trim()}**`,
   );
 
-  // List items <li>
   cleaned = cleaned.replace(
     /<li[^>]*>([\s\S]*?)<\/li>/gi,
-    (_, inner) => `\n- ${decodeHtmlEntities(String(inner).replace(/<[^>]+>/g, "").trim())}`,
+    (_, inner) => `\n- ${String(inner).replace(/<[^>]+>/g, "").trim()}`,
   );
 
-  // Paragraphs and line breaks
   cleaned = cleaned
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/p>/gi, "\n\n")
@@ -659,37 +684,92 @@ export function htmlToMarkdown(html: string): string {
 
   cleaned = decodeHtmlEntities(cleaned);
 
-  return cleaned
-    .split("\n")
-    .map((line) => line.replace(/[ \t]+/g, " ").trimEnd())
+  const restored = cleaned.replace(/\uE000AIVO_CODE_(\d+)\uE001/g, (_m, idx: string) => {
+    return stash[Number(idx)] ?? "";
+  });
+
+  const lines = restored.split("\n");
+  let inFence = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      inFence = !inFence;
+      out.push(line.trimEnd());
+      continue;
+    }
+    out.push(inFence ? line.trimEnd() : line.replace(/[ \t]+/g, " ").trimEnd());
+  }
+
+  return out
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
 const PRIVATE_IPV4_RE =
-  /^(?:0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.|100\.(?:6[4-9]|[7-9]\d|1[0-2]\d)\.)/;
+  /^(?:0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+
+function hexPairToIpv4(hiHex: string, loHex: string): string | null {
+  const hi = Number.parseInt(hiHex, 16);
+  const lo = Number.parseInt(loHex, 16);
+  if (!Number.isFinite(hi) || !Number.isFinite(lo) || hi < 0 || hi > 0xffff || lo < 0 || lo > 0xffff) {
+    return null;
+  }
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
 
 /**
- * Blocks obvious SSRF targets (localhost, private/link-local literals) for model-initiated
- * fetches. Hostnames are not DNS-resolved here; redirects are still followed by fetch, so
- * this is a guardrail rather than a complete network sandbox.
+ * Blocks SSRF targets (localhost, loopback, private/CGNAT/link-local IPv4 & IPv6,
+ * IPv4-mapped IPv6 in both dotted and hex WHATWG forms, and cloud metadata hosts).
  */
 export function isPrivateOrLocalHost(hostname: string): boolean {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (!host) return true;
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
   if (host === "metadata.google.internal" || host === "metadata") return true;
-  // IPv4-mapped/compatible IPv6 literals such as `::ffff:127.0.0.1` must be
-  // judged by the embedded IPv4 address, not skipped as an unknown host.
-  const mapped = /^::(?:ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
-  if (mapped) return PRIVATE_IPV4_RE.test(mapped[1]!);
+
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
     return PRIVATE_IPV4_RE.test(host);
   }
-  if (host === "::1" || host === "::" || host.startsWith("fc") || host.startsWith("fd")) return true;
-  if (host.startsWith("fe80:")) return true;
+
+  if (host.includes(":")) {
+    const zoneStripped = host.split("%")[0] ?? host;
+    if (
+      zoneStripped === "::1" ||
+      zoneStripped === "::" ||
+      zoneStripped === "0:0:0:0:0:0:0:1" ||
+      zoneStripped === "0:0:0:0:0:0:0:0"
+    ) {
+      return true;
+    }
+    const dottedMapped = /^::(?:ffff:(?:0:)?)?(\d{1,3}(?:\.\d{1,3}){3})$/.exec(zoneStripped);
+    if (dottedMapped) return PRIVATE_IPV4_RE.test(dottedMapped[1]!);
+
+    const hexMapped = /^::(?:ffff:(?:0:)?)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(zoneStripped);
+    if (hexMapped) {
+      const ipv4 = hexPairToIpv4(hexMapped[1]!, hexMapped[2]!);
+      if (ipv4 && PRIVATE_IPV4_RE.test(ipv4)) return true;
+    }
+
+    const firstGroup = zoneStripped.split(":")[0] ?? "";
+    if (/^f[cd][0-9a-f]{2}$/.test(firstGroup)) return true;
+    if (/^fe[89ab][0-9a-f]$/.test(firstGroup)) return true;
+  }
   return false;
+}
+
+/** True ONLY for explicit loopback hosts (`localhost`, `127.0.0.1`, `::1`). */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "127.0.0.1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    host === "::1" ||
+    host === "::ffff:7f00:1" ||
+    host === "::ffff:127.0.0.1"
+  );
 }
 
 /** Override for users who intentionally want to fetch a local dev server. */
@@ -697,7 +777,35 @@ export function privateFetchAllowed(): boolean {
   return process.env.AIVO_ALLOW_PRIVATE_FETCH === "1" || process.env.AIVO_ALLOW_PRIVATE_FETCH === "true";
 }
 
+class SsrfBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SsrfBlockedError";
+  }
+}
+
+async function assertHostResolvesPublic(hostname: string): Promise<void> {
+  const stripped = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(stripped) || stripped.includes(":")) return;
+  let records: Array<{ address: string }>;
+  try {
+    records = await lookup(stripped, { all: true, verbatim: true });
+  } catch {
+    return;
+  }
+  for (const record of records) {
+    if (isPrivateOrLocalHost(record.address)) {
+      throw new SsrfBlockedError(
+        `Refusing to fetch host '${hostname}' because it resolves to private/local address '${record.address}'.`,
+      );
+    }
+  }
+}
+
 function combineSignals(signals: AbortSignal[]): AbortSignal {
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any(signals);
+  }
   const controller = new AbortController();
   for (const signal of signals) {
     if (signal.aborted) {
@@ -709,21 +817,76 @@ function combineSignals(signals: AbortSignal[]): AbortSignal {
   return controller.signal;
 }
 
+async function readTextCapped(res: Response, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes * 4) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Response body too large (${declared} bytes; limit ${maxBytes} bytes).`);
+  }
+  if (!res.body) {
+    const raw = await res.text();
+    return raw.length > maxBytes
+      ? { text: raw.slice(0, maxBytes), truncated: true }
+      : { text: raw, truncated: false };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let total = 0;
+  let truncated = false;
+  const parts: string[] = [];
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          parts.push(decoder.decode(value.subarray(0, remaining), { stream: true }));
+        }
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      total += value.byteLength;
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+  } finally {
+    reader.releaseLock();
+  }
+  return { text: parts.join(""), truncated };
+}
+
 async function fetchWithRedirectGuard(
   initialUrl: string,
   fetchFn: typeof fetch,
   headers: Record<string, string>,
   signal: AbortSignal,
   allowPrivate: boolean,
+  checkDns: boolean,
+  authorizeHost?: (hostname: string, url: string) => Promise<void>,
 ): Promise<{ res: Response; finalUrl: string }> {
   const redirectStatuses = new Set([301, 302, 303, 307, 308]);
   let current = initialUrl;
   for (let hop = 0; hop <= 5; hop++) {
     const parsed = new URL(current);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new SsrfBlockedError(`Refusing to follow redirect to disallowed protocol '${parsed.protocol}'.`);
+    }
+    if (parsed.username || parsed.password) {
+      throw new SsrfBlockedError("Refusing to follow redirect containing embedded credentials.");
+    }
     if (!allowPrivate && isPrivateOrLocalHost(parsed.hostname)) {
-      throw new Error(
+      throw new SsrfBlockedError(
         `Refusing to follow redirect to local/private host '${parsed.hostname}'.`,
       );
+    }
+    if (!allowPrivate && checkDns) {
+      await assertHostResolvesPublic(parsed.hostname);
+    }
+    if (hop > 0 && authorizeHost) {
+      await authorizeHost(parsed.hostname, current);
     }
     const res = await fetchFn(current, {
       headers,
@@ -733,6 +896,7 @@ async function fetchWithRedirectGuard(
     if (redirectStatuses.has(res.status)) {
       const location = res.headers.get("location");
       if (!location) return { res, finalUrl: current };
+      await res.body?.cancel().catch(() => {});
       current = new URL(location, current).href;
       continue;
     }
@@ -749,6 +913,8 @@ export interface ClientWebFetchOptions {
   fetchFn?: typeof fetch;
   /** Permit localhost/private targets (used by tests and explicit local-dev workflows). */
   allowPrivateHosts?: boolean;
+  /** Optional policy hook invoked on redirect hops and fallback hosts (throws to block). */
+  authorizeHost?: (hostname: string, url: string) => Promise<void>;
 }
 
 export interface ClientWebFetchResult {
@@ -779,7 +945,7 @@ export async function clientWebFetch(
   }
   const allowPrivate = opts.allowPrivateHosts ?? privateFetchAllowed();
   if (!allowPrivate && isPrivateOrLocalHost(parsedUrl.hostname)) {
-    throw new Error(
+    throw new SsrfBlockedError(
       `Refusing to fetch local/private host '${parsedUrl.hostname}'. Set AIVO_ALLOW_PRIVATE_FETCH=1 to override for local development.`,
     );
   }
@@ -790,16 +956,21 @@ export async function clientWebFetch(
   const signal = opts.signal ? combineSignals([opts.signal, timeoutSignal]) : timeoutSignal;
 
   const fetchFn = opts.fetchFn ?? fetch;
+  const checkDns = opts.fetchFn === undefined || opts.fetchFn === fetch;
 
   const tryExaMcpFetch = async (): Promise<ClientWebFetchResult | null> => {
     if (
       format === "html" ||
       allowPrivate ||
-      /^https?:\/\/(?:localhost|127\.0\.0\.1)\b/i.test(url)
+      signal.aborted ||
+      isPrivateOrLocalHost(parsedUrl.hostname)
     ) {
       return null;
     }
     try {
+      if (opts.authorizeHost) {
+        await opts.authorizeHost("mcp.exa.ai", EXA_MCP_BASE_URL);
+      }
       const mcpRes = await fetchFn(EXA_MCP_BASE_URL, {
         method: "POST",
         headers: {
@@ -822,7 +993,7 @@ export async function clientWebFetch(
         signal,
       });
       if (!mcpRes.ok) return null;
-      const mcpBody = await mcpRes.text();
+      const { text: mcpBody } = await readTextCapped(mcpRes, MAX_WEBFETCH_BODY_CHARS);
       const extractedText = parseMcpTextResponse(mcpBody);
       if (extractedText && extractedText.trim().length > 0) {
         return {
@@ -838,6 +1009,7 @@ export async function clientWebFetch(
   };
 
   let res: Response | null = null;
+  let finalUrl = url;
   try {
     const guarded = await fetchWithRedirectGuard(
       url,
@@ -848,19 +1020,26 @@ export async function clientWebFetch(
       },
       signal,
       allowPrivate,
+      checkDns,
+      opts.authorizeHost,
     );
     res = guarded.res;
+    finalUrl = guarded.finalUrl;
   } catch (fetchErr) {
+    if (fetchErr instanceof SsrfBlockedError || signal.aborted) {
+      throw fetchErr;
+    }
     const exaFallback = await tryExaMcpFetch();
     if (exaFallback) return exaFallback;
     throw fetchErr;
   }
 
   if (!res.ok) {
-    // If blocked by Cloudflare / 403 / 429 on direct fetch, fallback to Keyless Exa MCP `web_fetch_exa`!
-    const exaFallback = await tryExaMcpFetch();
-    if (exaFallback) return exaFallback;
-    throw new Error(`HTTP ${res.status} (${res.statusText}) fetching ${url}`);
+    if (res.status === 403 || res.status === 429 || res.status === 503) {
+      const exaFallback = await tryExaMcpFetch();
+      if (exaFallback) return exaFallback;
+    }
+    throw new Error(`HTTP ${res.status} (${res.statusText}) fetching ${finalUrl}`);
   }
 
   const contentType = (res.headers.get("content-type") ?? "text/plain").toLowerCase();
@@ -870,13 +1049,11 @@ export async function clientWebFetch(
     contentType.startsWith("audio/") ||
     contentType.includes("application/octet-stream")
   ) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`Binary content-type '${contentType}' is not supported by web_fetch; use vision tools for images.`);
   }
 
-  let rawBody = await res.text();
-  if (rawBody.length > MAX_WEBFETCH_BODY_CHARS) {
-    rawBody = rawBody.slice(0, MAX_WEBFETCH_BODY_CHARS);
-  }
+  const { text: rawBody } = await readTextCapped(res, MAX_WEBFETCH_BODY_CHARS);
   let formatted: string;
   if (format === "html") {
     formatted = rawBody;
@@ -891,17 +1068,14 @@ export async function clientWebFetch(
 
   let savedFullPath: string | undefined;
   if (formatted.length > MAX_WEBFETCH_INLINE_CHARS) {
-    const spillDir = join(tmpdir(), "aivokey-cli-webfetch");
-    mkdirSync(spillDir, { recursive: true });
-    savedFullPath = join(spillDir, `page-${Date.now()}.md`);
-    writeFileSync(savedFullPath, formatted, "utf8");
+    savedFullPath = writeSpillFile("webfetch", "page", "md", formatted);
     formatted =
       formatted.slice(0, MAX_WEBFETCH_INLINE_CHARS) +
       `\n\n... [Content truncated (${formatted.length} chars total). Full page saved to ${savedFullPath}]`;
   }
 
   return {
-    url,
+    url: finalUrl,
     contentType,
     content: formatted,
     savedFullPath,

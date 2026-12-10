@@ -473,15 +473,17 @@ export function renderComposerFrame(opts: RenderComposerFrameOptions): string {
   const lines: string[] = [statusBar, topBorder, ...middleRows, bottomBorder];
 
   if (opts.notice) {
-    lines.push(`  ${c.teal("⚡")} ${c.slate(opts.notice)}`);
+    lines.push(truncateVisible(`  ${c.teal("⚡")} ${c.slate(sanitizeTerminalText(opts.notice))}`, width));
   }
 
-  // Render live floating dropdown for `/` commands or `@file` fuzzy finder
+  // Render live floating dropdown for `/` commands, arguments, or `@file` fuzzy finder
   if (opts.suggestions.kind !== "none" && opts.suggestions.items.length > 0) {
     const headerLabel =
       opts.suggestions.kind === "slash"
         ? "Slash Commands (↑/↓ navigate · Tab/Enter select)"
-        : "Workspace Files (↑/↓ navigate · Tab/Enter attach)";
+        : opts.suggestions.kind === "arg"
+          ? "Command Arguments (↑/↓ navigate · Tab/Enter select)"
+          : "Workspace Files (↑/↓ navigate · Tab/Enter attach)";
     const total = opts.suggestions.items.length;
     const maxVisible = 10;
     const { start, end } = scrollWindow(total, opts.selectedSuggestionIdx, maxVisible);
@@ -539,6 +541,8 @@ export async function readInteractiveComposerLine(opts: {
     balanceMicro?: bigint | null;
     gitBranch?: string;
     workspaceFiles: string[];
+    catalogModelIds?: string[];
+    extraCommands?: Array<{ cmd: string; description: string }>;
   };
   onHotkeyChange: (next: HotkeyState, description: string) => void;
   history: string[];
@@ -562,7 +566,12 @@ export async function readInteractiveComposerLine(opts: {
   const render = () => {
     clearFrame();
     const st = opts.getState();
-    const suggestions = computeComposerSuggestions(buffer, st.workspaceFiles);
+    const suggestions = computeComposerSuggestions(
+      buffer,
+      st.workspaceFiles,
+      st.catalogModelIds,
+      st.extraCommands,
+    );
     if (selectedSuggestionIdx >= suggestions.items.length) {
       selectedSuggestionIdx = Math.max(0, suggestions.items.length - 1);
     }
@@ -616,8 +625,13 @@ export async function readInteractiveComposerLine(opts: {
     stdout.write("\n");
     render();
 
+    let settled = false;
     const finish = (action: ComposerAction) => {
+      if (settled) return;
+      settled = true;
       stdin.off("keypress", onKeypress);
+      stdin.off("end", onEof);
+      stdin.off("close", onEof);
       clearFrame();
       if (action.type === "submit" && action.line.trim()) {
         const st = opts.getState();
@@ -627,7 +641,7 @@ export async function readInteractiveComposerLine(opts: {
             : st.mode === "safe"
               ? c.amber("❯")
               : c.cyan("❯");
-        stdout.write(`${glyph} ${c.bold(c.white(action.line))}\n`);
+        stdout.write(`${glyph} ${c.bold(c.white(sanitizeTerminalText(action.line)))}\n`);
       }
       if (stdin.isTTY) {
         stdin.setRawMode(Boolean(wasRaw));
@@ -635,12 +649,19 @@ export async function readInteractiveComposerLine(opts: {
       resolvePromise(action);
     };
 
+    const onEof = () => finish({ type: "exit" });
+
     const onKeypress = (
       str: string | undefined,
       key: { name?: string; ctrl?: boolean; shift?: boolean; meta?: boolean } | undefined,
     ) => {
       const st = opts.getState();
-      const suggestions = computeComposerSuggestions(buffer, st.workspaceFiles);
+      const suggestions = computeComposerSuggestions(
+        buffer,
+        st.workspaceFiles,
+        st.catalogModelIds,
+        st.extraCommands,
+      );
 
       // Global Hotkeys: Shift+Tab / Ctrl+T (mode), Ctrl+E (effort), Ctrl+W (wire)
       const hotkeyNext = applyComposerHotkeys(
@@ -858,6 +879,8 @@ export async function readInteractiveComposerLine(opts: {
     };
 
     stdin.on("keypress", onKeypress);
+    stdin.on("end", onEof);
+    stdin.on("close", onEof);
   });
 }
 
@@ -887,7 +910,10 @@ export async function interactiveConfirmBar(
         return c.bgDarkBadge(ch.label);
       })
       .join("  ");
-    stdout.write(`\r\x1b[2K  ${c.amber("?")} ${c.bold(description)}  ${pills}`);
+    const safeDesc = sanitizeTerminalText(description).replace(/\s+/g, " ");
+    const maxCols = Math.max(24, (stdout.columns || 80) - 2);
+    const bar = truncateVisible(`  ${c.amber("?")} ${c.bold(safeDesc)}  ${pills}`, maxCols);
+    stdout.write(`\r\x1b[2K${bar}`);
   };
 
   return new Promise<"yes" | "always" | "no">((resolvePromise) => {
@@ -899,12 +925,19 @@ export async function interactiveConfirmBar(
     stdout.write("\n");
     render();
 
+    let settled = false;
     const cleanup = (result: "yes" | "always" | "no") => {
+      if (settled) return;
+      settled = true;
       stdin.off("keypress", onKey);
+      stdin.off("end", onEof);
+      stdin.off("close", onEof);
       stdout.write("\r\x1b[2K");
       if (stdin.isTTY) stdin.setRawMode(Boolean(wasRaw));
       resolvePromise(result);
     };
+
+    const onEof = () => cleanup("no");
 
     const onKey = (
       str: string | undefined,
@@ -938,5 +971,7 @@ export async function interactiveConfirmBar(
     };
 
     stdin.on("keypress", onKey);
+    stdin.on("end", onEof);
+    stdin.on("close", onEof);
   });
 }

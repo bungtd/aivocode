@@ -1,7 +1,6 @@
 import { emitKeypressEvents } from "node:readline";
 import { PassThrough } from "node:stream";
 import { stdin, stdout } from "node:process";
-import { execSync } from "node:child_process";
 import { execShellCapture } from "../shell-util.js";
 import type { AivoWire, ExecutionStrategy, PermissionMode, ReasoningEffort } from "../config.js";
 import { saveConfigForWorkspace } from "../config.js";
@@ -15,80 +14,119 @@ import { AGENT_TEAMS, getAgentTeam, type TeamId } from "../teams.js";
 import { SLASH_COMMANDS } from "./select.js";
 import {
   DEFAULT_AIVOKEY_CATALOG,
+  filterEligibleModelsForAccount,
   formatMicroUsd,
   type KeyInspectStatus,
 } from "../aivokey-client.js";
-import type { TodoItem } from "../tools/index.js";
 import { walkWorkspaceFiles } from "../tools/index.js";
 import { buildSystemPrompt, estimateConversationTokens } from "../context.js";
-import type { AivoAgent, SubagentRunRecord } from "../agent.js";
-import type { BackgroundJob } from "../background-jobs.js";
-import { filterEligibleModelsForAccount } from "../aivokey-client.js";
+import type { AivoAgent } from "../agent.js";
 import {
   c,
-  formatCompactTokens,
   getGitBranchLabel,
-  modeBadge,
-  padEndVisible,
   renderTodoBoard,
   renderToolCallCard,
   sanitizeTerminalText,
-  sliceToWidth,
-  stripAnsi,
-  visibleLength,
 } from "./theme.js";
 import { graphemes, textWidth } from "./width.js";
 import { renderTerminalMarkdown, renderUnifiedDiff } from "./markdown.js";
 import { charIndexAtCell, windowInputLine } from "./input-line.js";
 import { isNewlineKey, resolveHotkey } from "./keymap.js";
 import {
-  buildJobOptions,
   buildModelOptions,
   buildSessionOptions,
   buildSubagentOptions,
-  buildTeamOptions,
   modelForRole,
-  teamSummary,
 } from "./modal-options.js";
 import {
   appendFilterChar,
   backspaceFilter,
-  chosenItem,
-  clampSelection,
   filterModalItems,
   moveSelection,
-  visibleModalRange,
 } from "./modal-nav.js";
 import {
+  createStdinInputDecoder,
   parseSgrMouseEvent,
   splitMouseAndKeyboardBytes,
   stripMouseEscapeGarbage,
   type SgrMouseEvent,
 } from "./keyboard.js";
-
-// Raw input decoding lives in keyboard.ts; re-exported so existing importers of
-// this module keep working.
-export { parseSgrMouseEvent, splitMouseAndKeyboardBytes, stripMouseEscapeGarbage };
-export type { SgrMouseEvent };
 import type { ChatMessage } from "../protocol.js";
-import {
-  applyComposerHotkeys,
-  computeComposerSuggestions,
-  scrollWindow,
-  type ComposerSuggestions,
-} from "./composer.js";
-import {
-  MAX_INPUT_ROWS,
-  MIN_COLS,
-  MIN_ROWS,
-  computeComposerLayout,
-  inputOffsetFromMouse,
-  viewportGeometry,
-} from "./layout.js";
-
+import { applyComposerHotkeys, computeComposerSuggestions } from "./composer.js";
+import { computeComposerLayout, viewportGeometry } from "./layout.js";
 import { handleSlashCommand } from "../repl.js";
+import { fitLineToWidth, truncateLineToWidth, wrapTranscriptLines } from "./tui/wrap.js";
+import {
+  copyTextToSystemClipboard,
+  extractLastCodeBlock,
+  extractPaneScopedSelection,
+  extractSelectedInputText,
+  type InputSelectionRange,
+  type PaneSelectionRange,
+} from "./tui/clipboard.js";
+import {
+  formatSessionExitBanner,
+  renderFullScreenAnsiBuffer,
+  renderFullScreenViewport,
+  type FullScreenModalState,
+  type FullScreenTuiState,
+  type ModalOption,
+  type SessionExitBannerOptions,
+} from "./tui/viewport.js";
+
+// Re-export pure TUI helpers & types so existing importers of fullscreen.ts keep working.
+export {
+  copyTextToSystemClipboard,
+  extractLastCodeBlock,
+  extractPaneScopedSelection,
+  extractSelectedInputText,
+  fitLineToWidth,
+  formatSessionExitBanner,
+  parseSgrMouseEvent,
+  renderFullScreenAnsiBuffer,
+  renderFullScreenViewport,
+  splitMouseAndKeyboardBytes,
+  stripMouseEscapeGarbage,
+  truncateLineToWidth,
+  wrapTranscriptLines,
+};
+export type {
+  FullScreenModalState,
+  FullScreenTuiState,
+  InputSelectionRange,
+  ModalOption,
+  PaneSelectionRange,
+  SessionExitBannerOptions,
+  SgrMouseEvent,
+};
 
 const BRAILLE_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/** Returns the UTF-16 offset of the start of the grapheme cluster immediately before `offset`. */
+function prevGraphemeOffset(text: string, offset: number): number {
+  if (offset <= 0) return 0;
+  let pos = 0;
+  let prev = 0;
+  for (const cluster of graphemes(text)) {
+    const next = pos + cluster.length;
+    if (next >= offset) return pos;
+    prev = pos;
+    pos = next;
+  }
+  return prev;
+}
+
+/** Returns the UTF-16 offset immediately after the grapheme cluster starting at `offset`. */
+function nextGraphemeOffset(text: string, offset: number): number {
+  if (offset >= text.length) return text.length;
+  let pos = 0;
+  for (const cluster of graphemes(text)) {
+    const next = pos + cluster.length;
+    if (next > offset) return next;
+    pos = next;
+  }
+  return text.length;
+}
 
 /**
  * Transcript lines retained in memory. A long session appends a line per tool
@@ -190,6 +228,10 @@ export async function startFullScreenTui(
   let pendingPermissionKind: PermissionKind | null = null;
   let permissionRuleTarget: { kind: PermissionKind; index: number } | null = null;
   let pendingConfirmResolve: ((choice: "yes" | "always" | "no") => void) | null = null;
+  const confirmQueue: Array<{
+    description: string;
+    resolve: (choice: "yes" | "always" | "no") => void;
+  }> = [];
   const history: string[] = [];
   let historyIdx = 0;
 
@@ -238,6 +280,36 @@ export async function startFullScreenTui(
       ctxCacheKey = key;
     }
     return ctxCacheValue;
+  };
+
+  const getAvailableCatalog = () => {
+    const base = agent.catalog.length > 0 ? agent.catalog : DEFAULT_AIVOKEY_CATALOG;
+    return filterEligibleModelsForAccount(base, keyStatus);
+  };
+
+  const getExtraCommands = () =>
+    agent.customCommands.map((command) => ({
+      cmd: `/${command.name}`,
+      description: command.description,
+    }));
+
+  const computeCurrentSuggestions = () =>
+    computeComposerSuggestions(
+      buffer,
+      workspaceFiles,
+      getAvailableCatalog().map((m) => m.id),
+      getExtraCommands(),
+    );
+
+  const clampScrollOffset = (next: number): number => {
+    const cols = stdout.columns || 110;
+    const rows = stdout.rows || 30;
+    const { mainWidth } = viewportGeometry(cols, rows, showSidebar);
+    const compLayout = computeComposerLayout(buffer, cursorPos, rows);
+    const wrapped = wrapTranscriptLines(transcriptLines, Math.max(20, mainWidth - 2));
+    const availRows = Math.max(1, compLayout.bodyHeight - (busyBaseLabel ? 1 : 0));
+    const maxSc = Math.max(0, wrapped.length - availRows);
+    return Math.max(0, Math.min(maxSc, next));
   };
 
   const computeState = (): FullScreenTuiState => {
@@ -290,15 +362,7 @@ export async function startFullScreenTui(
       cursorPos,
       suggestions: modal
         ? { kind: "none", query: "", items: [] }
-        : computeComposerSuggestions(
-            buffer,
-            workspaceFiles,
-            (agent.catalog.length > 0 ? agent.catalog : DEFAULT_AIVOKEY_CATALOG).map((m) => m.id),
-            agent.customCommands.map((command) => ({
-              cmd: `/${command.name}`,
-              description: command.description,
-            })),
-          ),
+        : computeCurrentSuggestions(),
       selectedSuggestionIdx,
       modal,
       notice,
@@ -309,6 +373,8 @@ export async function startFullScreenTui(
 
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
   let scheduledRenderTimer: ReturnType<typeof setTimeout> | null = null;
+  let exitResolve: (() => void) | null = null;
+  let cleanedUp = false;
 
   /**
    * Trims the transcript to `MAX_TRANSCRIPT_LINES`, keeping the tail.
@@ -331,6 +397,7 @@ export async function startFullScreenTui(
   };
 
   const render = (clearScreen: boolean = false) => {
+    if (cleanedUp) return;
     if (scheduledRenderTimer) {
       clearTimeout(scheduledRenderTimer);
       scheduledRenderTimer = null;
@@ -341,7 +408,7 @@ export async function startFullScreenTui(
   };
   /** Coalesces streaming deltas into at most ~30 fps instead of rendering per token. */
   const scheduleRender = () => {
-    if (scheduledRenderTimer) return;
+    if (cleanedUp || scheduledRenderTimer) return;
     scheduledRenderTimer = setTimeout(() => {
       scheduledRenderTimer = null;
       render();
@@ -358,6 +425,7 @@ export async function startFullScreenTui(
         spinnerFrameIdx++;
         render();
       }, 100);
+      (spinnerTimer as unknown as { unref?: () => void }).unref?.();
     }
     render();
   };
@@ -371,14 +439,13 @@ export async function startFullScreenTui(
     render();
   };
 
-  // Wire agent callbacks into the full-screen transcript pane
-  const showConfirmModal = async (
-    description: string,
-  ): Promise<"yes" | "always" | "no"> => {
+  const openNextConfirmModal = () => {
+    if (pendingConfirmResolve || confirmQueue.length === 0) return;
+    const next = confirmQueue.shift()!;
     stopBusy();
     modal = {
       id: "confirm",
-      title: `Allow ${description}?`,
+      title: `Allow ${next.description}?`,
       filter: "",
       selectedIdx: 0,
       items: [
@@ -391,9 +458,22 @@ export async function startFullScreenTui(
         { value: "no", label: "No, decline", detail: "Skip this operation" },
       ],
     };
+    pendingConfirmResolve = (choice) => {
+      pendingConfirmResolve = null;
+      next.resolve(choice);
+      openNextConfirmModal();
+    };
     render();
+  };
+
+  // Wire agent callbacks into the full-screen transcript pane (FIFO-queued so concurrent prompts never deadlock)
+  const showConfirmModal = (
+    description: string,
+  ): Promise<"yes" | "always" | "no"> => {
+    if (cleanedUp) return Promise.resolve("no");
     return new Promise<"yes" | "always" | "no">((resolveChoice) => {
-      pendingConfirmResolve = resolveChoice;
+      confirmQueue.push({ description, resolve: resolveChoice });
+      openNextConfirmModal();
     });
   };
 
@@ -560,11 +640,6 @@ export async function startFullScreenTui(
 
   let activeSubagentRoleTarget: "explore" | "architect" | "builder" | "reviewer" | "all" = "explore";
 
-  const getAvailableCatalog = () => {
-    const base = agent.catalog.length > 0 ? agent.catalog : DEFAULT_AIVOKEY_CATALOG;
-    return filterEligibleModelsForAccount(base, keyStatus);
-  };
-
   const buildModelModalItems = (): ModalOption[] => {
     const base = agent.catalog.length > 0 ? agent.catalog : DEFAULT_AIVOKEY_CATALOG;
     return buildModelOptions(base, keyStatus);
@@ -687,9 +762,8 @@ export async function startFullScreenTui(
     const items: Array<{ value: ExecutionStrategy; detail: string }> = [
       {
         value: "auto",
-        label: "auto",
         detail: "Auto-detect team, seed live tasks & run build + Review-Fix gate",
-      } as unknown as { value: ExecutionStrategy; detail: string },
+      },
       {
         value: "subagent-driven",
         detail: "Always run multi-stage Architect → Builder → QA team workflow",
@@ -1164,16 +1238,26 @@ export async function startFullScreenTui(
   };
 
   const openCommandPaletteModal = () => {
+    const builtIn = SLASH_COMMANDS.map((s) => ({
+      value: s.cmd,
+      label: s.cmd,
+      detail: s.description,
+    }));
+    const seen = new Set(builtIn.map((i) => i.value.toLowerCase()));
+    const custom = getExtraCommands()
+      .filter((cItem) => !seen.has(cItem.cmd.toLowerCase()))
+      .map((cItem) => ({
+        value: cItem.cmd,
+        label: cItem.cmd,
+        badge: "[custom]",
+        detail: cItem.description,
+      }));
     modal = {
       id: "command",
       title: "AivoCode Command Palette (Ctrl+P)",
       filter: "",
       selectedIdx: 0,
-      items: SLASH_COMMANDS.map((s) => ({
-        value: s.cmd,
-        label: s.cmd,
-        detail: s.description,
-      })),
+      items: [...builtIn, ...custom],
     };
     render();
   };
@@ -1236,7 +1320,14 @@ export async function startFullScreenTui(
     replaySessionMessages(loaded.messages);
     transcriptLines.push("");
     streamingAssistantLineIdx = null;
+    streamingAssistantBuffer = "";
     streamingReasoningLineIdx = null;
+    streamingReasoningBuffer = "";
+    streamingToolProgressLineIdx = null;
+    selection = null;
+    inputSelection = null;
+    isDraggingSelection = false;
+    isDraggingInputSelection = false;
     scrollOffset = 0;
     notice = `Resumed ${loaded.id}`;
     render();
@@ -1377,7 +1468,14 @@ export async function startFullScreenTui(
         );
         transcriptLines.length = 0;
         streamingAssistantLineIdx = null;
+        streamingAssistantBuffer = "";
         streamingReasoningLineIdx = null;
+        streamingReasoningBuffer = "";
+        streamingToolProgressLineIdx = null;
+        selection = null;
+        inputSelection = null;
+        isDraggingSelection = false;
+        isDraggingInputSelection = false;
         notice = `Started fresh session ${agent.session.id}`;
         scrollOffset = 0;
         render();
@@ -1407,7 +1505,9 @@ export async function startFullScreenTui(
         if (bgCmd) {
           const job = agent.startBackgroundJob(bgCmd);
           notice = `Started background job ${job.id} (PID ${job.pid ?? "-"})`;
-          transcriptLines.push(`${c.emerald("●")} Started background terminal ${c.bold(job.id)}: ${bgCmd}`);
+          transcriptLines.push(
+            `${c.emerald("●")} Started background terminal ${c.bold(job.id)}: ${sanitizeTerminalText(bgCmd)}`,
+          );
           render();
         }
         return;
@@ -1484,11 +1584,11 @@ export async function startFullScreenTui(
         typeof (err as { formatUserAdvice?: unknown }).formatUserAdvice === "function"
       ) {
         transcriptLines.push(
-          `  ${c.rose("✗")} ${c.bold((err as { formatUserAdvice(): string }).formatUserAdvice())}`,
+          `  ${c.rose("✗")} ${c.bold(sanitizeTerminalText((err as { formatUserAdvice(): string }).formatUserAdvice()))}`,
         );
       } else {
         transcriptLines.push(
-          `  ${c.rose("✗")} ${err instanceof Error ? err.message : String(err)}`,
+          `  ${c.rose("✗")} ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
         );
       }
       transcriptLines.push("");
@@ -1497,7 +1597,10 @@ export async function startFullScreenTui(
     } finally {
       activeAbort = null;
       streamingAssistantLineIdx = null;
+      streamingAssistantBuffer = "";
       streamingReasoningLineIdx = null;
+      streamingReasoningBuffer = "";
+      streamingToolProgressLineIdx = null;
     }
   };
 
@@ -1512,11 +1615,9 @@ export async function startFullScreenTui(
     });
   };
 
-  let exitResolve: (() => void) | null = null;
-  let cleanedUp = false;
-
   const keyboardStream = new PassThrough();
   emitKeypressEvents(keyboardStream);
+  const stdinDecoder = createStdinInputDecoder();
 
   // Single source of truth for row offsets: the renderer uses the same module,
   // so a click can never land one row away from where the caret is drawn.
@@ -1562,7 +1663,16 @@ export async function startFullScreenTui(
 
     // Columns: 1 = leading space, 2..3 = "❯ " or "  ", 4.. = input text.
     const cellsIntoLine = Math.max(0, x - 4);
-    const cellsIntoWindow = Math.max(0, cellsIntoLine - (windowed.leftEllipsis ? 1 : 0));
+    let cellsIntoWindow = Math.max(0, cellsIntoLine - (windowed.leftEllipsis ? 1 : 0));
+    // Account for the rendered 1-cell caret glyph `▏` when clicking to its right
+    // on the active line (only when no active selection hides the caret).
+    const hasInputSel = Boolean(inputSelection && inputSelection.anchor !== inputSelection.focus);
+    if (!hasInputSel && windowed.caret >= 0) {
+      const caretCell = textWidth(windowed.text.slice(0, windowed.caret));
+      if (cellsIntoWindow > caretCell) {
+        cellsIntoWindow = Math.max(0, cellsIntoWindow - 1);
+      }
+    }
     const charIndex = charIndexAtCell(windowed.text, cellsIntoWindow);
     return Math.min(
       meta.endOffset,
@@ -1572,12 +1682,12 @@ export async function startFullScreenTui(
 
   const handleMouseEvent = (ev: SgrMouseEvent) => {
     if (ev.type === "wheel_up") {
-      scrollOffset += 4;
+      scrollOffset = clampScrollOffset(scrollOffset + 4);
       render();
       return;
     }
     if (ev.type === "wheel_down") {
-      scrollOffset = Math.max(0, scrollOffset - 4);
+      scrollOffset = clampScrollOffset(scrollOffset - 4);
       render();
       return;
     }
@@ -1719,7 +1829,7 @@ export async function startFullScreenTui(
   };
 
   const onRawStdinData = (chunk: Buffer) => {
-    const { keyboardText, mouseEvents } = splitMouseAndKeyboardBytes(chunk);
+    const { keyboardText, mouseEvents } = stdinDecoder.push(chunk);
     for (const ev of mouseEvents) {
       handleMouseEvent(ev);
     }
@@ -1728,9 +1838,31 @@ export async function startFullScreenTui(
     }
   };
 
+  const onStdinEnd = () => {
+    cleanupAndExit();
+  };
+
+  const onTermSignal = () => {
+    cleanupAndExit();
+  };
+
   const cleanupAndExit = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    activeAbort?.abort();
+    if (pendingConfirmResolve) {
+      const fn = pendingConfirmResolve;
+      pendingConfirmResolve = null;
+      fn("no");
+    }
+    while (confirmQueue.length > 0) {
+      confirmQueue.shift()!.resolve("no");
+    }
+    if (pendingStrategyResolve) {
+      const fn = pendingStrategyResolve;
+      pendingStrategyResolve = null;
+      fn("native");
+    }
     if (spinnerTimer) clearInterval(spinnerTimer);
     if (resizeTimer) clearTimeout(resizeTimer);
     if (scheduledRenderTimer) clearTimeout(scheduledRenderTimer);
@@ -1738,10 +1870,15 @@ export async function startFullScreenTui(
     agent.dispose();
     stdout.off("resize", onResize);
     stdin.off("data", onRawStdinData);
+    stdin.off("end", onStdinEnd);
+    stdin.off("close", onStdinEnd);
+    process.off("SIGINT", onTermSignal);
+    process.off("SIGTERM", onTermSignal);
+    process.off("SIGHUP", onTermSignal);
     keyboardStream.off("keypress", onKeypress);
     if (stdin.isTTY) stdin.setRawMode(false);
-    // Explicitly disable all mouse tracking & modifyOtherKeys modes, restore auto-wrap, cursor, and normal screen buffer
-    stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1007l\x1b[>4;0m\x1b[<u\x1b[?7h\x1b[?25h\x1b[?1049l");
+    // Explicitly disable bracketed paste, mouse tracking, and modifyOtherKeys, restore auto-wrap, cursor, and normal screen buffer.
+    stdout.write("\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1007l\x1b[>4;0m\x1b[<u\x1b[?7h\x1b[?25h\x1b[?1049l");
     // Print the session summary card on the normal terminal screen!
     stdout.write(
       "\n" +
@@ -1767,6 +1904,7 @@ export async function startFullScreenTui(
     resizeTimer = setTimeout(() => {
       render(true);
     }, 30);
+    (resizeTimer as unknown as { unref?: () => void }).unref?.();
   };
 
   const onKeypress = (
@@ -2176,7 +2314,7 @@ export async function startFullScreenTui(
       (key?.meta && key.name === "up") ||
       (activeAbort && key?.name === "up")
     ) {
-      scrollOffset += 3;
+      scrollOffset = clampScrollOffset(scrollOffset + 3);
       render();
       return;
     }
@@ -2185,7 +2323,7 @@ export async function startFullScreenTui(
       (key?.meta && key.name === "down") ||
       (activeAbort && key?.name === "down")
     ) {
-      scrollOffset = Math.max(0, scrollOffset - 3);
+      scrollOffset = clampScrollOffset(scrollOffset - 3);
       render();
       return;
     }
@@ -2193,11 +2331,12 @@ export async function startFullScreenTui(
     // 2. Global hotkeys. The key→action mapping lives in keymap.ts so it is
     //    testable and cannot drift from what the footer advertises; this branch
     //    only performs the action.
+    const availableCatalog = getAvailableCatalog();
     const action = resolveHotkey(key, {
       modalOpen: false, // the modal branch returned above
       busy: activeAbort !== null,
       hasInput: buffer.length > 0,
-      hasCatalog: agent.catalog.length > 0,
+      hasCatalog: availableCatalog.length > 0,
     });
 
     if (action) {
@@ -2207,7 +2346,7 @@ export async function startFullScreenTui(
           return;
 
         case "scroll":
-          scrollOffset = Math.max(0, scrollOffset + action.delta);
+          scrollOffset = clampScrollOffset(scrollOffset + action.delta);
           render();
           return;
 
@@ -2242,8 +2381,9 @@ export async function startFullScreenTui(
           }
 
         case "cycle_model": {
-          const idx = agent.catalog.findIndex((m) => m.id === agent.config.model);
-          const next = agent.catalog[(idx + 1) % agent.catalog.length]!;
+          if (availableCatalog.length === 0) return;
+          const idx = availableCatalog.findIndex((m) => m.id === agent.config.model);
+          const next = availableCatalog[(idx + 1) % availableCatalog.length]!;
           agent.config.model = next.id;
           agent.session.model = next.id;
           saveConfigForWorkspace(agent.config, { model: next.id });
@@ -2326,9 +2466,12 @@ export async function startFullScreenTui(
             .find((m) => m.role === "assistant" && m.content.trim().length > 0);
           if (lastAssistant) {
             const ok = copyTextToSystemClipboard(lastAssistant.content);
+            stdout.write(
+              `\x1b]52;c;${Buffer.from(lastAssistant.content, "utf8").toString("base64")}\x07`,
+            );
             notice = ok
               ? `Copied last response (${lastAssistant.content.length} chars) to clipboard!`
-              : "Failed to access system clipboard";
+              : "Sent last response to terminal clipboard (OSC 52)";
           } else {
             notice = "No assistant response to copy yet";
           }
@@ -2357,12 +2500,12 @@ export async function startFullScreenTui(
 
     // PageUp / PageDown -> Scroll Transcript
     if (key?.name === "pageup") {
-      scrollOffset += 8;
+      scrollOffset = clampScrollOffset(scrollOffset + 8);
       render();
       return;
     }
     if (key?.name === "pagedown") {
-      scrollOffset = Math.max(0, scrollOffset - 8);
+      scrollOffset = clampScrollOffset(scrollOffset - 8);
       render();
       return;
     }
@@ -2394,8 +2537,7 @@ export async function startFullScreenTui(
       return;
     }
 
-    const catalogIds = getAvailableCatalog().map((m) => m.id);
-    const suggestions = computeComposerSuggestions(buffer, workspaceFiles, catalogIds);
+    const suggestions = computeCurrentSuggestions();
 
     // Multi-line Newline Insertion: Shift+Enter, Alt+Enter, Ctrl+Enter, Ctrl+J, or CSI-u Shift+Enter
     if (isNewlineKeyEvent(str, key)) {
@@ -2418,8 +2560,7 @@ export async function startFullScreenTui(
     // Up / Down arrows:
     // 1. If `/` or `@` suggestion dropdown is open -> navigate suggestions
     // 2. If buffer is multi-line and no Ctrl -> move cursor up/down between lines inside composer
-    // 3. If buffer is empty -> scroll transcript up/down
-    // 4. Otherwise -> navigate prompt history
+    // 3. If buffer is empty & already scrolled (or no history) -> scroll transcript; otherwise recall prompt history
     if (key?.name === "up") {
       if (suggestions.items.length > 0) {
         selectedSuggestionIdx =
@@ -2440,8 +2581,8 @@ export async function startFullScreenTui(
           return;
         }
       }
-      if (buffer.length === 0 && !key.ctrl) {
-        scrollOffset += 3;
+      if (buffer.length === 0 && !key.ctrl && (scrollOffset > 0 || historyIdx === 0)) {
+        scrollOffset = clampScrollOffset(scrollOffset + 3);
         render();
         return;
       }
@@ -2475,7 +2616,7 @@ export async function startFullScreenTui(
         }
       }
       if (buffer.length === 0 && scrollOffset > 0 && !key.ctrl) {
-        scrollOffset = Math.max(0, scrollOffset - 3);
+        scrollOffset = clampScrollOffset(scrollOffset - 3);
         render();
         return;
       }
@@ -2498,14 +2639,14 @@ export async function startFullScreenTui(
     if (key?.name === "left") {
       if (key.shift) {
         const anchor = inputSelection ? inputSelection.anchor : cursorPos;
-        cursorPos = Math.max(0, cursorPos - 1);
+        cursorPos = prevGraphemeOffset(buffer, cursorPos);
         inputSelection = { anchor, focus: cursorPos };
       } else if (inputSelection && inputSelection.anchor !== inputSelection.focus) {
         cursorPos = Math.min(inputSelection.anchor, inputSelection.focus);
         inputSelection = null;
       } else {
         inputSelection = null;
-        cursorPos = Math.max(0, cursorPos - 1);
+        cursorPos = prevGraphemeOffset(buffer, cursorPos);
       }
       render();
       return;
@@ -2513,14 +2654,14 @@ export async function startFullScreenTui(
     if (key?.name === "right") {
       if (key.shift) {
         const anchor = inputSelection ? inputSelection.anchor : cursorPos;
-        cursorPos = Math.min(buffer.length, cursorPos + 1);
+        cursorPos = nextGraphemeOffset(buffer, cursorPos);
         inputSelection = { anchor, focus: cursorPos };
       } else if (inputSelection && inputSelection.anchor !== inputSelection.focus) {
         cursorPos = Math.max(inputSelection.anchor, inputSelection.focus);
         inputSelection = null;
       } else {
         inputSelection = null;
-        cursorPos = Math.min(buffer.length, cursorPos + 1);
+        cursorPos = nextGraphemeOffset(buffer, cursorPos);
       }
       render();
       return;
@@ -2546,7 +2687,6 @@ export async function startFullScreenTui(
         inputSelection = null;
         cursorPos = buffer.length;
       }
-      scrollOffset = 0;
       render();
       return;
     }
@@ -2610,6 +2750,11 @@ export async function startFullScreenTui(
           }
         }
       }
+      if (activeAbort !== null) {
+        notice = "Agent is busy — press Esc to interrupt first";
+        render();
+        return;
+      }
       const lineToRun = buffer.trim();
       buffer = "";
       cursorPos = 0;
@@ -2636,8 +2781,9 @@ export async function startFullScreenTui(
         return;
       }
       if (cursorPos > 0) {
-        buffer = buffer.slice(0, cursorPos - 1) + buffer.slice(cursorPos);
-        cursorPos--;
+        const prev = prevGraphemeOffset(buffer, cursorPos);
+        buffer = buffer.slice(0, prev) + buffer.slice(cursorPos);
+        cursorPos = prev;
         selectedSuggestionIdx = 0;
         notice = null;
         render();
@@ -2657,7 +2803,8 @@ export async function startFullScreenTui(
         return;
       }
       if (cursorPos < buffer.length) {
-        buffer = buffer.slice(0, cursorPos) + buffer.slice(cursorPos + 1);
+        const next = nextGraphemeOffset(buffer, cursorPos);
+        buffer = buffer.slice(0, cursorPos) + buffer.slice(next);
         selectedSuggestionIdx = 0;
         render();
       }
@@ -2672,13 +2819,11 @@ export async function startFullScreenTui(
         if (inputSelection && inputSelection.anchor !== inputSelection.focus) {
           const s = Math.min(inputSelection.anchor, inputSelection.focus);
           const e = Math.max(inputSelection.anchor, inputSelection.focus);
-          buffer = stripMouseEscapeGarbage(buffer.slice(0, s) + clean + buffer.slice(e));
+          buffer = buffer.slice(0, s) + clean + buffer.slice(e);
           cursorPos = Math.min(buffer.length, s + clean.length);
           inputSelection = null;
         } else {
-          buffer = stripMouseEscapeGarbage(
-            buffer.slice(0, cursorPos) + clean + buffer.slice(cursorPos),
-          );
+          buffer = buffer.slice(0, cursorPos) + clean + buffer.slice(cursorPos);
           cursorPos = Math.min(buffer.length, cursorPos + clean.length);
         }
         selectedSuggestionIdx = 0;
@@ -2689,19 +2834,24 @@ export async function startFullScreenTui(
   };
 
   agent.backgroundJobs.setOnUpdate(() => {
-    render();
+    scheduleRender();
   });
 
-  // Enter Alternate Screen Buffer + Enable Button-Drag SGR Mouse Mode (\x1b[?1002h\x1b[?1006h — only reports button press/drag/wheel, NEVER hover!)
-  // + Enable xterm modifyOtherKeys (\x1b[>4;1m) & Kitty keyboard disambiguation (\x1b[>1u) so Shift+Enter / Ctrl+Enter send distinct newline sequences!
+  // Enter Alternate Screen Buffer + Enable Bracketed Paste (\x1b[?2004h) + Button-Drag SGR Mouse Mode
+  // + xterm modifyOtherKeys (\x1b[>4;1m) & Kitty keyboard disambiguation (\x1b[>1u)
   if (stdin.isTTY) stdin.setRawMode(true);
   stdin.resume();
   stdout.write(
-    "\x1b[?1049h\x1b[?1003l\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u\x1b[?7l\x1b[?25l\x1b[2J\x1b[H",
+    "\x1b[?1049h\x1b[?2004h\x1b[?1003l\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u\x1b[?7l\x1b[?25l\x1b[2J\x1b[H",
   );
 
   stdout.on("resize", onResize);
   stdin.on("data", onRawStdinData);
+  stdin.on("end", onStdinEnd);
+  stdin.on("close", onStdinEnd);
+  process.on("SIGINT", onTermSignal);
+  process.on("SIGTERM", onTermSignal);
+  process.on("SIGHUP", onTermSignal);
   keyboardStream.on("keypress", onKeypress);
   render(true);
 
@@ -2712,777 +2862,6 @@ export async function startFullScreenTui(
   return new Promise<void>((resPromise) => {
     exitResolve = resPromise;
   });
-}
-
-export interface ModalOption {
-  value: string;
-  label: string;
-  badge?: string;
-  detail?: string;
-}
-
-export interface FullScreenModalState {
-  id?:
-    | "model"
-    | "subagent_role"
-    | "subagent_model"
-    | "subagent_effort"
-    | "subagent_inspect_list"
-    | "subagent_inspect_detail"
-    | "jobs_list"
-    | "job_detail"
-    | "strategy_config"
-    | "config"
-    | "permissions"
-    | "permissions_action"
-    | "effort"
-    | "mode"
-    | "wire"
-    | "team"
-    | "command"
-    | "sessions"
-    | "confirm"
-    | "strategy";
-  title: string;
-  filter: string;
-  selectedIdx: number;
-  items: ModalOption[];
-  /** Label for the filter/input line (defaults to "Search"). */
-  filterLabel?: string;
-  /** Hint shown next to the filter count. */
-  filterHint?: string;
-  /** Message shown when no item matches (defaults to "No matching items."). */
-  emptyText?: string;
-}
-
-export interface PaneSelectionRange {
-  startRow: number;
-  startCol: number;
-  endRow: number;
-  endCol: number;
-}
-
-export interface InputSelectionRange {
-  anchor: number;
-  focus: number;
-}
-
-export interface FullScreenTuiState {
-  cols: number;
-  rows: number;
-  showSidebar: boolean;
-  version: string;
-  cwd: string;
-  gitBranch: string;
-  gatewayUrl: string;
-  model: string;
-  fastModel?: string | null;
-  wire: AivoWire;
-  effort: ReasoningEffort;
-  mode: PermissionMode;
-  team?: TeamId;
-  sessionId: string;
-  usedContextTokens: number;
-  maxContextTokens: number;
-  cacheHitPct: number;
-  sessionCostMicro: bigint;
-  balanceMicro?: bigint | null;
-  keyStatus: KeyInspectStatus | null;
-  todos: TodoItem[];
-  modifiedFiles: string[];
-  subagentRuns?: SubagentRunRecord[];
-  backgroundJobs?: BackgroundJob[];
-  transcriptLines: string[];
-  scrollOffset: number;
-  busyLabel: string | null;
-  buffer: string;
-  cursorPos: number;
-  suggestions: ComposerSuggestions;
-  selectedSuggestionIdx: number;
-  modal: FullScreenModalState | null;
-  notice: string | null;
-  selection?: PaneSelectionRange | null;
-  inputSelection?: InputSelectionRange | null;
-}
-
-/**
- * Truncates an ANSI-styled line if it exceeds `width` cells, without padding
- * trailing spaces. Cell-aware, so wide characters never overflow the column.
- */
-export function truncateLineToWidth(line: string, width: number): string {
-  if (width <= 0) return "";
-  if (visibleLength(line) <= width) return line;
-  const { text: head, truncated } = sliceToWidth(line, Math.max(0, width - 1));
-  return truncated ? `${head}\x1b[0m…` : head;
-}
-
-/**
- * Extracts the last fenced code block (` ```...``` `) from a markdown response,
- * or returns the full text if no code block is present.
- */
-export function extractLastCodeBlock(markdown: string): string {
-  const regex = /```[^\r\n]*\r?\n([\s\S]*?)```/g;
-  let lastMatch: string | null = null;
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(markdown)) !== null) {
-    if (m[1]) lastMatch = m[1].trim();
-  }
-  return lastMatch ?? markdown.trim();
-}
-
-/**
- * Copies text directly to the OS clipboard (`Set-Clipboard` on Windows with explicit UTF-8 input encoding, `pbcopy` on macOS, `xclip` on Linux).
- */
-export function copyTextToSystemClipboard(text: string): boolean {
-  try {
-    if (process.platform === "win32") {
-      execSync(
-        'powershell.exe -NoProfile -Command "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"',
-        {
-          input: text,
-          stdio: ["pipe", "ignore", "ignore"],
-        },
-      );
-      return true;
-    }
-    if (process.platform === "darwin") {
-      execSync("pbcopy", { input: text, stdio: ["pipe", "ignore", "ignore"] });
-      return true;
-    }
-    execSync("xclip -selection clipboard || xsel --clipboard --input", {
-      input: text,
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Truncate or pad an ANSI-styled line to an exact visible column width.
- */
-/**
- * Pads or truncates an ANSI-styled line to exactly `width` display cells.
- *
- * Truncation is cell-aware (wide characters count as two) and never splits a
- * grapheme cluster, so a CJK line cannot overflow into the next column.
- */
-export function fitLineToWidth(line: string, width: number): string {
-  if (width <= 0) return "";
-  const vis = visibleLength(line);
-  if (vis === width) return line;
-  if (vis < width) return line + " ".repeat(width - vis);
-
-  const budget = Math.max(0, width - 1); // one cell for the ellipsis
-  const { text: head, truncated } = sliceToWidth(line, budget);
-  const withEllipsis = truncated ? `${head}\x1b[0m…` : head;
-  return padEndVisible(withEllipsis, width);
-}
-
-/**
- * Cell-aware word wrap: prefers breaking at spaces, hard-breaks only a single
- * word longer than the pane. Widths are display cells, so CJK/emoji lines break
- * at the right column, and the active SGR style is reopened on each line.
- */
-export function wrapTranscriptLines(lines: string[], maxWidth: number): string[] {
-  if (maxWidth <= 8) return lines;
-  const wrapped: string[] = [];
-
-  for (const raw of lines) {
-    for (const line of raw.split(/\r?\n/)) {
-      if (visibleLength(line) <= maxWidth) {
-        wrapped.push(line);
-        continue;
-      }
-
-      // Split into ANSI runs and grapheme clusters so we can measure cells
-      // without counting escape bytes.
-      type Token = { ansi: string } | { cluster: string };
-      const tokens: Token[] = [];
-      let i = 0;
-      while (i < line.length) {
-        if (line[i] === "\x1b" && line[i + 1] === "[") {
-          const endSeq = line.indexOf("m", i);
-          if (endSeq !== -1) {
-            tokens.push({ ansi: line.slice(i, endSeq + 1) });
-            i = endSeq + 1;
-            continue;
-          }
-        }
-        const nextEsc = line.indexOf("\x1b[", i);
-        const plainEnd = nextEsc === -1 ? line.length : nextEsc;
-        for (const cluster of graphemes(line.slice(i, plainEnd))) {
-          tokens.push({ cluster });
-        }
-        i = plainEnd;
-      }
-
-      let cur = "";
-      let curCells = 0;
-      let activeAnsi = "";
-      // Character index in `cur` just after the most recent *content* space.
-      // Spaces that make up the leading indent are not break candidates.
-      let lastSpace = -1;
-      let indentLen = 0;
-
-      const emit = (nextIndent: string) => {
-        wrapped.push(cur + (activeAnsi ? "\x1b[0m" : ""));
-        cur = nextIndent + activeAnsi;
-        curCells = nextIndent.length;
-        indentLen = nextIndent.length;
-        lastSpace = -1;
-      };
-
-      for (const token of tokens) {
-        if ("ansi" in token) {
-          cur += token.ansi;
-          if (
-            token.ansi === "\x1b[0m" ||
-            token.ansi === "\x1b[22m" ||
-            token.ansi === "\x1b[39m"
-          ) {
-            activeAnsi = "";
-          } else {
-            activeAnsi += token.ansi;
-          }
-          continue;
-        }
-
-        const cluster = token.cluster;
-        const w = textWidth(cluster);
-
-        // Ensure there is room before adding, and keep breaking until there is:
-        // backtracking to a space can leave the line exactly full, in which case
-        // the current cluster still needs a fresh line.
-        while (curCells + w > maxWidth) {
-          if (cluster === " ") {
-            emit("  ");
-            break;
-          }
-          if (lastSpace > indentLen) {
-            const head = cur.slice(0, lastSpace);
-            const tail = cur.slice(lastSpace + 1);
-            wrapped.push(head + (activeAnsi ? "\x1b[0m" : ""));
-            cur = "  " + activeAnsi + tail;
-            indentLen = 2;
-            curCells = 2 + visibleLength(tail);
-            lastSpace = -1;
-            continue;
-          }
-          // A single word wider than the pane: hard-break it.
-          emit("  ");
-          break;
-        }
-
-        cur += cluster;
-        curCells += w;
-        if (cluster === " " && curCells > indentLen) lastSpace = cur.length - 1;
-      }
-
-      if (curCells > 0 && stripAnsi(cur).trim().length > 0) {
-        wrapped.push(cur + (activeAnsi ? "\x1b[0m" : ""));
-      }
-    }
-  }
-  return wrapped;
-}
-
-function buildSidebarLines(state: FullScreenTuiState, width: number, height: number): string[] {
-  const inner = Math.max(10, width - 2);
-  const rows: string[] = [];
-
-  const addSection = (title: string) => {
-    const hdr = `${c.cyan("◆")} ${c.bold(title)}`;
-    rows.push(fitLineToWidth(hdr, inner));
-  };
-  const addRow = (text: string) => {
-    rows.push(fitLineToWidth(`  ${text}`, inner));
-  };
-  const addDivider = () => {
-    rows.push(c.slate("─".repeat(inner)));
-  };
-
-  addSection("AivoKey Telemetry");
-  const modeStr =
-    state.keyStatus?.mode === "plan" && state.keyStatus.plan
-      ? `${c.violet(sanitizeTerminalText(state.keyStatus.plan.name))}`
-      : c.cyan("PAYG");
-  const balStr =
-    state.balanceMicro !== null && state.balanceMicro !== undefined
-      ? c.emerald(formatMicroUsd(state.balanceMicro))
-      : c.amber("unverified");
-  addRow(`${c.slate("Account :")} ${modeStr}`);
-  addRow(`${c.slate("Balance :")} ${balStr}`);
-  const ctxPct =
-    state.maxContextTokens > 0
-      ? Math.round((state.usedContextTokens / state.maxContextTokens) * 100)
-      : 0;
-  addRow(
-    `${c.slate("Context :")} ${c.white(`${formatCompactTokens(state.usedContextTokens)}/${formatCompactTokens(state.maxContextTokens)}`)} ${c.slate(`(${ctxPct}%)`)}`,
-  );
-  addRow(
-    `${c.slate("Cache   :")} ${c.teal(`${state.cacheHitPct}% hit`)} · ${c.white(formatMicroUsd(state.sessionCostMicro))}`,
-  );
-
-  if (state.keyStatus && state.keyStatus.freeTokens.length > 0) {
-    const freeTotal = state.keyStatus.freeTokens.reduce((a, b) => a + b.remainingTokens, 0n);
-    addRow(`${c.slate("Faucet  :")} ${c.amber(`${formatCompactTokens(Number(freeTotal))} free`)}`);
-  }
-
-  addDivider();
-  addSection("Engine & Agent Team");
-  const activeTeam = getAgentTeam(state.team ?? "fullstack");
-  addRow(
-    `${c.slate("Team    :")} ${c.amber(c.bold(activeTeam?.shortLabel ?? "Full-Stack"))} ${c.slate(`[${activeTeam?.roles.map((r) => r.badge).join("→") ?? "ARCH→QA"}]`)}`,
-  );
-  addRow(`${c.slate("Primary :")} ${c.emerald(c.bold(sanitizeTerminalText(state.model)))}`);
-  if (state.fastModel) {
-    addRow(`${c.slate("Explorer:")} ${c.teal(sanitizeTerminalText(state.fastModel))}`);
-  }
-  addRow(`${c.slate("Wire    :")} ${c.cyan(state.wire)} · ${c.slate("Effort:")} ${c.violet(state.effort)}`);
-  addRow(`${c.slate("Session :")} ${c.dim(sanitizeTerminalText(state.sessionId).slice(0, 18))}`);
-
-  addDivider();
-  const doneCount = state.todos.filter((t) => t.status === "completed").length;
-  addSection(`Tasks (${doneCount}/${state.todos.length})`);
-  if (state.todos.length === 0) {
-    addRow(c.dim("No active tasks"));
-  } else {
-    for (const t of state.todos.slice(0, 5)) {
-      const icon =
-        t.status === "completed"
-          ? c.emerald("✓")
-          : t.status === "in_progress"
-            ? c.amber("▸")
-            : c.slate("○");
-      addRow(`${icon} ${sanitizeTerminalText(t.content)}`);
-    }
-  }
-
-  addDivider();
-  addSection(`Touched Files (${state.modifiedFiles.length})`);
-  if (state.modifiedFiles.length === 0) {
-    addRow(c.dim("No edits in session"));
-  } else {
-    for (const f of state.modifiedFiles.slice(-4)) {
-      const shortF = sanitizeTerminalText(f.replace(/\\/g, "/").split("/").slice(-3).join("/"));
-      addRow(`${c.emerald("•")} ${c.white(shortF)}`);
-    }
-  }
-
-  if (state.subagentRuns && state.subagentRuns.length > 0) {
-    addDivider();
-    addSection(`Subagents (${state.subagentRuns.length}) [Alt+U]`);
-    for (const sub of state.subagentRuns.slice(-3)) {
-      const stIcon =
-        sub.status === "completed"
-          ? c.emerald("✓")
-          : sub.status === "running"
-            ? c.amber("▸")
-            : c.rose("✗");
-      addRow(
-        `${stIcon} ${c.cyan(sanitizeTerminalText(sub.id))} ${sanitizeTerminalText(sub.name)} (${sanitizeTerminalText(sub.model)})`,
-      );
-    }
-  }
-
-  if (state.backgroundJobs && state.backgroundJobs.length > 0) {
-    addDivider();
-    addSection(`Terminals (${state.backgroundJobs.length}) [Alt+J]`);
-    for (const j of state.backgroundJobs.slice(-2)) {
-      const stIcon = j.status === "running" ? c.emerald("●") : c.slate("○");
-      addRow(
-        `${stIcon} ${c.cyan(sanitizeTerminalText(j.id))} ${sanitizeTerminalText(j.detectedUrl ?? j.command.slice(0, 18))}`,
-      );
-    }
-  }
-
-  while (rows.length < height) {
-    rows.push(" ".repeat(inner));
-  }
-  return rows.slice(0, height);
-}
-
-/**
- * Pure function that renders the entire Full-Screen Terminal Viewport (`rows` lines × `cols` columns).
- */
-export function renderFullScreenViewport(state: FullScreenTuiState): string {
-  // A terminal smaller than the minimum cannot hold a coherent frame. Report it
-  // rather than emitting more rows than exist (which would scroll the alternate
-  // screen and corrupt every later frame), but still fill exactly `rows` lines so
-  // nothing from a previous, larger frame is left behind.
-  const rawCols = state.cols || 100;
-  const rawRows = state.rows || 28;
-  if (rawCols < MIN_COLS || rawRows < MIN_ROWS) {
-    const message =
-      `Terminal too small (${rawCols}x${rawRows}) — need ${MIN_COLS}x${MIN_ROWS}. Resize to continue.`;
-    // Fill exactly `rawRows` lines: the caller writes every row, so leaving rows
-    // out would leave stale content from the previous, larger frame visible.
-    const first = truncateLineToWidth(c.rose(message), Math.max(1, rawCols));
-    const lines = [first];
-    while (lines.length < rawRows) lines.push("");
-    return lines.join("\n");
-  }
-
-  const { cols, rows, hasSidebar, sidebarWidth, mainWidth } = viewportGeometry(
-    rawCols,
-    rawRows,
-    state.showSidebar,
-  );
-
-  const composerLayout = computeComposerLayout(state.buffer, state.cursorPos, rows);
-  const visibleInputMeta = composerLayout.visibleLines;
-  const bodyHeight = composerLayout.bodyHeight;
-
-  // ── 1. Top Header Bar (Row 0 & Row 1) ─────────────────────────────────────
-  const safeCwd = sanitizeTerminalText(state.cwd);
-  const shortCwd =
-    safeCwd.length > 34 ? "…" + safeCwd.slice(safeCwd.length - 33) : safeCwd;
-  const gitPart = state.gitBranch
-    ? ` ${c.violet(`(⎇ ${sanitizeTerminalText(state.gitBranch)})`)}`
-    : "";
-  const leftHdr = ` ${c.cyan(c.bold("◆ AIVO CODE"))} ${c.slate(`v${state.version}`)} ${c.slate("│")} ${c.white(shortCwd)}${gitPart}`;
-  const rightHdr = `${modeBadge(state.mode)} ${c.slate("│")} ${c.emerald(c.bold(sanitizeTerminalText(state.model)))} `;
-  const hdrGap = Math.max(1, cols - visibleLength(leftHdr) - visibleLength(rightHdr));
-  const row0 = fitLineToWidth(`${leftHdr}${" ".repeat(hdrGap)}${rightHdr}`, cols);
-
-  const row1 = hasSidebar
-    ? `${c.slate("─".repeat(mainWidth))}${c.slate("┬")}${c.slate("─".repeat(sidebarWidth))}`
-    : c.slate("─".repeat(cols));
-
-  // ── 2. Main Transcript Pane + Optional Right Sidebar ─────────────────────
-  const mainInnerWidth = Math.max(20, mainWidth - 2);
-  const wrappedTranscript = wrapTranscriptLines(state.transcriptLines, mainInnerWidth);
-
-  const reservedBusyRows = state.busyLabel ? 1 : 0;
-  const availTranscriptRows = Math.max(1, bodyHeight - reservedBusyRows);
-
-  const totalLines = wrappedTranscript.length;
-  const maxScroll = Math.max(0, totalLines - availTranscriptRows);
-  const clampedScroll = Math.min(maxScroll, Math.max(0, state.scrollOffset));
-  const endIdx = totalLines - clampedScroll;
-  const startIdx = Math.max(0, endIdx - availTranscriptRows);
-  const visibleSlice = wrappedTranscript.slice(startIdx, endIdx);
-
-  const leftRows: string[] = [];
-  const normSel = state.selection ? normalizeSelection(state.selection) : null;
-
-  for (let r = 0; r < visibleSlice.length; r++) {
-    let line = visibleSlice[r]!;
-    if (normSel && r >= normSel.startRow && r <= normSel.endRow) {
-      const plain = stripAnsi(line);
-      const fromC = r === normSel.startRow ? Math.max(0, normSel.startCol) : 0;
-      const toC = r === normSel.endRow ? Math.min(plain.length, normSel.endCol + 1) : plain.length;
-      if (toC > fromC && fromC < plain.length) {
-        line =
-          plain.slice(0, fromC) +
-          `\x1b[7m${plain.slice(fromC, toC)}\x1b[27m` +
-          plain.slice(toC);
-      }
-    }
-    leftRows.push(
-      hasSidebar ? fitLineToWidth(` ${line}`, mainWidth) : truncateLineToWidth(` ${line}`, mainWidth),
-    );
-  }
-  while (leftRows.length < availTranscriptRows) {
-    leftRows.push(hasSidebar ? " ".repeat(mainWidth) : "");
-  }
-
-  if (state.busyLabel) {
-    const busyLine = ` ${c.cyan("⠋")} ${c.amber(sanitizeTerminalText(state.busyLabel))}`;
-    leftRows.push(
-      hasSidebar ? fitLineToWidth(busyLine, mainWidth) : truncateLineToWidth(busyLine, mainWidth),
-    );
-  }
-
-  // Overlay floating `/` or `@` suggestion dropdown at the bottom of `leftRows` if active
-  if (!state.modal && state.suggestions.kind !== "none" && state.suggestions.items.length > 0) {
-    const maxItems = Math.min(10, Math.max(3, bodyHeight - 3));
-    const total = state.suggestions.items.length;
-    const { start, end } = scrollWindow(total, state.selectedSuggestionIdx, maxItems);
-    const popRows: string[] = [];
-    const title =
-      state.suggestions.kind === "slash"
-        ? "Slash Commands (↑/↓ navigate · Enter/Tab select · Esc close)"
-        : "Workspace Files (↑/↓ navigate · Enter/Tab attach · Esc close)";
-    const position = total > maxItems ? ` ${start + 1}-${end}/${total}` : "";
-    popRows.push(
-      fitLineToWidth(` ${c.cyan("╭─")} ${c.bold(title)}${c.slate(position)} ${c.cyan("─".repeat(20))}`, mainWidth),
-    );
-    if (start > 0) {
-      popRows.push(fitLineToWidth(` ${c.cyan("│")} ${c.slate(`↑ ${start} more`)}`, mainWidth));
-    }
-    for (let idx = start; idx < end; idx++) {
-      const it = state.suggestions.items[idx]!;
-      const sel = idx === state.selectedSuggestionIdx;
-      const ptr = sel ? c.cyan("❯") : " ";
-      const safeLabel = sanitizeTerminalText(it.label);
-      const safeDesc = sanitizeTerminalText(it.description);
-      const lbl = sel ? c.bold(c.cyan(safeLabel.padEnd(24))) : c.white(safeLabel.padEnd(24));
-      const desc = sel ? c.white(safeDesc) : c.slate(safeDesc);
-      popRows.push(fitLineToWidth(` ${c.cyan("│")} ${ptr} ${lbl} ${desc}`, mainWidth));
-    }
-    if (end < total) {
-      popRows.push(fitLineToWidth(` ${c.cyan("│")} ${c.slate(`↓ ${total - end} more`)}`, mainWidth));
-    }
-    popRows.push(fitLineToWidth(` ${c.cyan("╰" + "─".repeat(Math.max(10, mainWidth - 4)))}`, mainWidth));
-
-    const replaceStart = Math.max(0, leftRows.length - popRows.length);
-    for (let i = 0; i < popRows.length && replaceStart + i < leftRows.length; i++) {
-      leftRows[replaceStart + i] = popRows[i]!;
-    }
-  }
-
-  const rightRows = hasSidebar
-    ? buildSidebarLines(state, sidebarWidth, bodyHeight)
-    : [];
-
-  const bodyLines: string[] = [];
-  for (let r = 0; r < bodyHeight; r++) {
-    if (hasSidebar) {
-      const leftCell = leftRows[r] ?? " ".repeat(mainWidth);
-      const rightCell = rightRows[r] ?? " ".repeat(sidebarWidth - 2);
-      bodyLines.push(`${leftCell}${c.slate("│")} ${fitLineToWidth(rightCell, sidebarWidth - 1)}`);
-    } else {
-      bodyLines.push(leftRows[r] ?? "");
-    }
-  }
-
-  // Overlay Centered Modal if `state.modal` is open
-  if (state.modal) {
-    const m = state.modal;
-    const filtered = filterModalItems(m.items, m.filter);
-
-    const modalW = Math.min(cols - 6, 78);
-    const maxList = Math.min(10, Math.max(3, bodyHeight - 5));
-    const modalLines: string[] = [];
-    const innerModalW = modalW - 4;
-    const safeTitle = sanitizeTerminalText(m.title);
-    const safeFilter = sanitizeTerminalText(m.filter);
-
-    modalLines.push(
-      c.cyan(`╭─ ${safeTitle} ${"─".repeat(Math.max(2, modalW - safeTitle.length - 5))}╮`),
-    );
-    const filterLabel = sanitizeTerminalText(m.filterLabel ?? "Search");
-    const filterHint = sanitizeTerminalText(
-      m.filterHint ?? `${filtered.length} items · ↑/↓ · Enter · Esc`,
-    );
-    const filterText = `${filterLabel}: ${safeFilter ? c.white(safeFilter) : c.dim("type…")} (${filterHint})`;
-    modalLines.push(`${c.cyan("│")} ${padEndVisible(fitLineToWidth(filterText, innerModalW), innerModalW)} ${c.cyan("│")}`);
-    modalLines.push(c.cyan(`├${"─".repeat(modalW - 2)}┤`));
-
-    const selIdx = clampSelection(m.selectedIdx, filtered.length);
-    const { start: listStart, end: listEnd } = visibleModalRange(
-      filtered.length,
-      selIdx,
-      maxList,
-    );
-
-    if (filtered.length === 0) {
-      const emptyText = sanitizeTerminalText(m.emptyText ?? "No matching items.");
-      modalLines.push(
-        `${c.cyan("│")} ${padEndVisible(c.rose(emptyText), innerModalW)} ${c.cyan("│")}`,
-      );
-    } else {
-      for (let i = listStart; i < listEnd; i++) {
-        const item = filtered[i]!;
-        const isCur = i === selIdx;
-        const ptr = isCur ? c.cyan("❯") : " ";
-        const safeLabel = sanitizeTerminalText(item.label);
-        const lbl = isCur
-          ? c.bold(c.emerald(safeLabel.padEnd(23).slice(0, 23)))
-          : c.white(safeLabel.padEnd(23).slice(0, 23));
-        const bdg = item.badge ? ` ${c.cyan(sanitizeTerminalText(item.badge))}` : "";
-        const dtl = item.detail ? ` ${c.slate(sanitizeTerminalText(item.detail))}` : "";
-        const rowContent = fitLineToWidth(`${ptr} ${lbl}${bdg}${dtl}`, innerModalW);
-        modalLines.push(`${c.cyan("│")} ${rowContent} ${c.cyan("│")}`);
-      }
-    }
-    modalLines.push(c.cyan(`╰${"─".repeat(modalW - 2)}╯`));
-
-    const startRow = Math.max(0, Math.floor((bodyHeight - modalLines.length) / 2));
-    for (let i = 0; i < modalLines.length && startRow + i < bodyLines.length; i++) {
-      bodyLines[startRow + i] = fitLineToWidth(`  ${modalLines[i]!}`, cols);
-    }
-  }
-
-  // ── 3. Bottom Docked Composer (Borderless left/right so mouse selection copies pure input text!) ──
-  const borderColor =
-    state.mode === "plan" ? c.violet : state.mode === "safe" ? c.amber : c.cyan;
-  const modeLabel =
-    state.mode === "plan"
-      ? "PLAN · ARCHITECT (Read-Only)"
-      : state.mode === "safe"
-        ? "SAFE · CONFIRM EDITS"
-        : "AUTO · BUILD AGENT";
-
-  const scrollTag =
-    clampedScroll > 0 ? ` · ↑ Scrolled +${clampedScroll} lines (PgDn/End)` : "";
-  const noticeTag = state.notice ? ` · ⚡ ${sanitizeTerminalText(state.notice)}` : "";
-  const compHeader = `── ◆ ${modeLabel}${scrollTag}${noticeTag} `;
-  const compTopDash = Math.max(2, cols - compHeader.length);
-  const compTop = truncateLineToWidth(
-    borderColor(`${compHeader}${"─".repeat(compTopDash)}`),
-    cols,
-  );
-
-  const glyph =
-    state.mode === "plan"
-      ? c.violet("❯ ")
-      : state.mode === "safe"
-        ? c.amber("❯ ")
-        : c.cyan("❯ ");
-
-  const innerCompW = Math.max(10, cols - 4);
-  const compMidRows: string[] = [];
-
-  if (!state.buffer) {
-    const placeholder = `${glyph}${c.white("▏")}${c.dim("Ask anything, @file to attach, / for commands, Shift+Enter for new line…")}`;
-    compMidRows.push(` ${truncateLineToWidth(placeholder, innerCompW)}`);
-  } else {
-    const hasInputSel =
-      Boolean(state.inputSelection) &&
-      state.inputSelection!.anchor !== state.inputSelection!.focus;
-    const selStart = hasInputSel
-      ? Math.min(state.inputSelection!.anchor, state.inputSelection!.focus)
-      : -1;
-    const selEnd = hasInputSel
-      ? Math.max(state.inputSelection!.anchor, state.inputSelection!.focus)
-      : -1;
-
-    for (let vIdx = 0; vIdx < visibleInputMeta.length; vIdx++) {
-      const meta = visibleInputMeta[vIdx]!;
-      const linePrefix = meta.lineIdx === 0 ? glyph : "  ";
-      const rawLine = meta.text;
-
-      // The prompt glyph occupies two cells on the first line; the text budget
-      // must be measured in cells, not characters.
-      const textBudget = Math.max(1, innerCompW - 2);
-      const caretOnThisLine =
-        state.cursorPos >= meta.startOffset && state.cursorPos <= meta.endOffset
-          ? state.cursorPos - meta.startOffset
-          : null;
-
-      const windowed = windowInputLine(rawLine, caretOnThisLine ?? -1, textBudget);
-      const prefix = `${windowed.leftEllipsis ? "…" : ""}`;
-      let formattedLine: string;
-
-      if (hasInputSel) {
-        // Selection is expressed in line-relative character offsets; shift them
-        // into the windowed slice before styling.
-        const localSelStart = Math.max(0, selStart - meta.startOffset - windowed.startChar);
-        const localSelEnd = Math.min(
-          windowed.text.length,
-          selEnd - meta.startOffset - windowed.startChar,
-        );
-        if (localSelEnd > localSelStart && localSelStart < windowed.text.length) {
-          const beforeSel = windowed.text.slice(0, localSelStart);
-          const selectedPart = windowed.text.slice(localSelStart, localSelEnd);
-          const afterSel = windowed.text.slice(localSelEnd);
-          formattedLine = `${c.white(prefix + beforeSel)}\x1b[7m${selectedPart}\x1b[27m${c.white(afterSel)}`;
-        } else {
-          formattedLine = c.white(prefix + windowed.text);
-        }
-      } else if (windowed.caret >= 0) {
-        const before = windowed.text.slice(0, windowed.caret);
-        const after = windowed.text.slice(windowed.caret);
-        formattedLine = c.white(`${prefix}${before}▏${after}`);
-      } else {
-        formattedLine = c.white(prefix + windowed.text);
-      }
-
-      const suffix = windowed.rightEllipsis ? "…" : "";
-      // No trailing padding: the row is cleared with `\x1b[2K` before writing,
-      // and padded rows would carry invisible spaces into a copy/paste.
-      compMidRows.push(` ${truncateLineToWidth(`${linePrefix}${formattedLine}${suffix}`, innerCompW)}`);
-    }
-  }
-
-  const compBot = borderColor("─".repeat(Math.max(2, cols)));
-
-  const footerBar = truncateLineToWidth(
-    ` ${c.bold("Shift+Enter:")} Newline ${c.slate("│")} ${c.bold("Shift+Tab:")} Mode ${c.slate("│")} ${c.bold("Ctrl+K:")} Model ${c.slate("│")} ${c.bold("Ctrl+R:")} Sessions ${c.slate("│")} ${c.bold("Alt+U:")} Subagents ${c.slate("│")} ${c.bold("Ctrl+P:")} Cmds`,
-    cols,
-  );
-
-  const allRows = [row0, row1, ...bodyLines, compTop, ...compMidRows, compBot, footerBar];
-  return allRows.slice(0, rows).join("\n");
-}
-
-/**
- * Renders the full-screen viewport using DEC Synchronized Output (`\x1b[?2026h`..`\x1b[?2026l`),
- * Auto-Wrap Disable (`\x1b[?7l`), and explicit per-row cursor positioning (`\x1b[R;1H\x1b[2K`).
- * This guarantees ZERO terminal line-scroll and ZERO duplicate input boxes on resize/maximize!
- */
-export function renderFullScreenAnsiBuffer(
-  state: FullScreenTuiState,
-  clearFirst: boolean = false,
-): string {
-  const rawLines = renderFullScreenViewport(state).split("\n");
-  const positioned = rawLines
-    .map((line, idx) => `\x1b[${idx + 1};1H\x1b[2K${line}`)
-    .join("");
-  const clearSeq = clearFirst ? "\x1b[2J" : "";
-  return `\x1b[?2026h\x1b[?7l${clearSeq}${positioned}\x1b[?2026l`;
-}
-
-function normalizeSelection(sel: PaneSelectionRange): PaneSelectionRange {
-  if (
-    sel.startRow < sel.endRow ||
-    (sel.startRow === sel.endRow && sel.startCol <= sel.endCol)
-  ) {
-    return sel;
-  }
-  return {
-    startRow: sel.endRow,
-    startCol: sel.endCol,
-    endRow: sel.startRow,
-    endCol: sel.startCol,
-  };
-}
-
-/**
- * OpenTUI-style Pane-Scoped Selection Extractor:
- * Extracts selected text ONLY from the Left Transcript Pane lines (`visibleLines`),
- * completely excluding the Right Sidebar (`│ ...`) and trimming trailing whitespace.
- */
-export function extractPaneScopedSelection(
-  visibleLines: string[],
-  sel: PaneSelectionRange,
-): string {
-  const norm = normalizeSelection(sel);
-  const extracted: string[] = [];
-
-  for (let r = norm.startRow; r <= norm.endRow; r++) {
-    if (r < 0 || r >= visibleLines.length) continue;
-    const plain = stripAnsi(visibleLines[r]!);
-    const startCol = r === norm.startRow ? Math.max(0, norm.startCol) : 0;
-    const endCol = r === norm.endRow ? Math.min(plain.length, norm.endCol + 1) : plain.length;
-    if (endCol >= startCol) {
-      let slice = plain.slice(startCol, endCol).trimEnd();
-      if (startCol === 0) {
-        slice = slice.replace(/^  /, "");
-      }
-      extracted.push(slice);
-    }
-  }
-
-  return extracted.join("\n").trim();
-}
-
-/**
- * Extracts the selected substring from `buffer` using `InputSelectionRange` (`anchor`..`focus`).
- */
-export function extractSelectedInputText(
-  buffer: string,
-  sel: InputSelectionRange | null | undefined,
-): string {
-  if (!sel) return "";
-  const start = Math.max(0, Math.min(sel.anchor, sel.focus));
-  const end = Math.min(buffer.length, Math.max(sel.anchor, sel.focus));
-  if (end <= start) return "";
-  return buffer.slice(start, end);
 }
 
 /**
@@ -3503,42 +2882,4 @@ export function isNewlineKeyEvent(
     | undefined,
 ): boolean {
   return isNewlineKey(key, str);
-}
-
-// One newline rule for both composers: `isNewlineKey` in keymap.ts.
-
-export interface SessionExitBannerOptions {
-  sessionId: string;
-  cwd: string;
-  model: string;
-  fastModel?: string | null;
-  messageCount: number;
-  modifiedFilesCount: number;
-  inputTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
-  costMicro: bigint;
-}
-
-/**
- * Formats the session summary card shown on the main terminal after exiting AivoCode.
- */
-export function formatSessionExitBanner(opts: SessionExitBannerOptions): string {
-  const totalIn = opts.inputTokens + opts.cacheReadTokens;
-  const cachePct =
-    totalIn > 0 ? Math.round((opts.cacheReadTokens / totalIn) * 100) : 0;
-
-  return [
-    `${c.cyan("╭─")} ${c.bold("AivoCode Session Summary")} ${c.cyan("─".repeat(48))}`,
-    `${c.cyan("│")} ${c.slate("Session ID     :")} ${c.bold(c.emerald(sanitizeTerminalText(opts.sessionId)))}`,
-    `${c.cyan("│")} ${c.slate("Workspace      :")} ${c.white(sanitizeTerminalText(opts.cwd))}`,
-    `${c.cyan("│")} ${c.slate("Models Used    :")} Primary ${c.emerald(sanitizeTerminalText(opts.model))} · Subagent ${c.teal(sanitizeTerminalText(opts.fastModel ?? opts.model))}`,
-    `${c.cyan("│")} ${c.slate("Activity       :")} ${opts.messageCount} messages · ${opts.modifiedFilesCount} file(s) modified`,
-    `${c.cyan("│")} ${c.slate("Tokens & Cost  :")} in=${opts.inputTokens.toLocaleString("en-US")} · cache=${opts.cacheReadTokens.toLocaleString("en-US")} (${cachePct}% hit) · out=${opts.outputTokens.toLocaleString("en-US")} · total=${c.emerald(formatMicroUsd(opts.costMicro))}`,
-    `${c.cyan("├" + "─".repeat(75))}`,
-    `${c.cyan("│")} ${c.bold("Resume this session anytime:")}`,
-    `${c.cyan("│")}   ${c.amber("aivo -c")}                      ${c.slate("# Resume latest session")}`,
-    `${c.cyan("│")}   ${c.amber(`aivo -s ${opts.sessionId}`)}  ${c.slate("# Resume this specific session")}`,
-    `${c.cyan("╰" + "─".repeat(75))}`,
-  ].join("\n");
 }

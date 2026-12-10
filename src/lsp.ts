@@ -3,7 +3,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { LspServerConfig } from "./config.js";
-import { buildChildEnv } from "./env-utils.js";
+import { buildChildEnv, expandSafeEnvVars } from "./env-utils.js";
+import { isPathInside, toWorkspaceRelative } from "./path-utils.js";
+import { killProcessTree, quoteWindowsCmdArg } from "./shared/process-tree.js";
 
 export interface LspPosition {
   line: number;
@@ -124,14 +126,13 @@ export function formatLspLocation(location: LspLocation, cwd: string): string {
   } catch {
     // Keep the URI for non-file schemes.
   }
-  const relativePath = path.startsWith(cwd)
-    ? path.slice(cwd.length).replace(/^[\\/]/, "")
-    : path;
+  const relativePath =
+    path !== location.uri && isPathInside(cwd, path) ? toWorkspaceRelative(cwd, path) : path;
   return `${relativePath}:${location.range.start.line + 1}:${location.range.start.character + 1}`;
 }
 
 function quoteWindowsShellArg(value: string): string {
-  return `"${value.replace(/"/g, '\\"')}"`;
+  return quoteWindowsCmdArg(value);
 }
 
 /**
@@ -149,14 +150,15 @@ export function documentUriKey(uri: string): string {
   }
 }
 
-function expandEnvVars(value: string): string {
-  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => process.env[name] ?? "");
-}
-
-function expandEnvRecord(record: Record<string, string> | undefined): Record<string, string> | undefined {
+function expandEnvRecord(
+  record: Record<string, string> | undefined,
+  envAllow?: string[],
+): Record<string, string> | undefined {
   if (!record) return undefined;
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(record)) out[key] = expandEnvVars(value);
+  for (const [key, value] of Object.entries(record)) {
+    out[key] = expandSafeEnvVars(value, { allow: envAllow });
+  }
   return out;
 }
 
@@ -166,30 +168,37 @@ function defaultExtensions(name: string, command: string): string[] {
     return [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
   }
   if (key.includes("pyright") || key.includes("pylsp") || key.includes("python")) return [".py"];
-  if (key.includes("rust-analyzer") || key.includes("rust")) return [".rs"];
-  if (key.includes("gopls") || key.includes("go")) return [".go"];
-  if (key.includes("json")) return [".json"];
-  if (key.includes("css")) return [".css", ".scss"];
-  if (key.includes("html")) return [".html"];
+  if (key.includes("rust-analyzer") || /\brust\b/.test(key)) return [".rs"];
+  if (key.includes("gopls") || /\b(?:go|golang)\b/.test(key)) return [".go"];
+  if (/\bjson\b/.test(key)) return [".json"];
+  if (/\bcss\b/.test(key)) return [".css", ".scss"];
+  if (/\bhtml\b/.test(key)) return [".html"];
   return [];
 }
 
-function commandLooksAvailable(command: string, cwd?: string): boolean {
-  const resolved = resolveExecutable(command, cwd);
+function commandLooksAvailable(
+  command: string,
+  cwd?: string,
+  allowWorkspaceBinaries = false,
+): boolean {
+  const resolved = resolveExecutable(command, allowWorkspaceBinaries ? cwd : undefined);
   if (!resolved) return false;
-  const result =
-    process.platform === "win32"
-      ? spawnSync(`"${resolved}" --version`, {
-          timeout: 5_000,
-          windowsHide: true,
-          stdio: "ignore",
-          shell: true,
-        })
-      : spawnSync(resolved, ["--version"], {
-          timeout: 5_000,
-          windowsHide: true,
-          stdio: "ignore",
-        });
+  const probeEnv = buildChildEnv();
+  const isWinShim = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolved);
+  const result = isWinShim
+    ? spawnSync(`${quoteWindowsShellArg(resolved)} --version`, {
+        timeout: 5_000,
+        windowsHide: true,
+        stdio: "ignore",
+        shell: true,
+        env: probeEnv,
+      })
+    : spawnSync(resolved, ["--version"], {
+        timeout: 5_000,
+        windowsHide: true,
+        stdio: "ignore",
+        env: probeEnv,
+      });
   return !result.error && result.status === 0;
 }
 
@@ -197,9 +206,9 @@ const WINDOWS_EXTENSIONS = [".cmd", ".exe", ".bat", ""];
 const POSIX_EXTENSIONS = [""];
 
 /**
- * Resolves a language-server command to an executable path, preferring the
- * workspace's `node_modules/.bin` (where TypeScript/Python servers are usually
- * installed locally) and then PATH. Returns undefined when nothing matches.
+ * Resolves a language-server command to an executable path, checking PATH and
+ * optionally the workspace's `node_modules/.bin` (only when `cwd` is explicitly
+ * provided for a trusted workspace). Returns undefined when nothing matches.
  */
 export function resolveExecutable(command: string, cwd?: string): string | undefined {
   if (command.includes("/") || command.includes("\\")) {
@@ -263,6 +272,7 @@ class LspClient {
     config: LspServerConfig,
     root: string,
     private readonly envAllow: string[],
+    private readonly onCrash?: (errorMessage: string) => void,
   ) {
     this.name = name;
     this.config = config;
@@ -288,12 +298,14 @@ class LspClient {
       cwd,
       env: buildChildEnv({
         allow: this.envAllow,
-        extra: expandEnvRecord(this.config.env),
+        extra: expandEnvRecord(this.config.env, this.envAllow),
       }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       shell: needsWindowsShell,
+      detached: process.platform !== "win32",
     });
+    this.child.unref?.();
 
     this.child.stdin?.on("error", () => {
       // EPIPE during shutdown is expected; avoid an unhandled stream error.
@@ -302,14 +314,18 @@ class LspClient {
     this.child.stderr?.on("data", (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-4_000);
     });
-    this.child.on("error", (err) => this.fail(new LspError(`LSP process error: ${err.message}`)));
+    this.child.on("error", (err) => {
+      const lspErr = new LspError(`LSP process error: ${err.message}`);
+      this.fail(lspErr);
+      this.onCrash?.(lspErr.message);
+    });
     this.child.on("exit", (code, signal) => {
       if (!this.disposed) {
-        this.fail(
-          new LspError(
-            `LSP server '${this.name}' exited (code=${code ?? "null"}, signal=${signal ?? "none"})${this.stderrTail ? `: ${this.stderrTail.trim().slice(-500)}` : ""}`,
-          ),
+        const lspErr = new LspError(
+          `LSP server '${this.name}' exited (code=${code ?? "null"}, signal=${signal ?? "none"})${this.stderrTail ? `: ${this.stderrTail.trim().slice(-500)}` : ""}`,
         );
+        this.fail(lspErr);
+        this.onCrash?.(lspErr.message);
       }
     });
 
@@ -461,21 +477,43 @@ class LspClient {
     const id = message.id;
     const method = message.method;
     if (id === undefined || !method) return;
-    let result: unknown = null;
-    if (method === "workspace/configuration") {
-      const params = message.params as { items?: unknown[] } | undefined;
-      const count = Array.isArray(params?.items) ? params.items.length : 0;
-      result = Array.from({ length: count }, () => this.config.settings ?? {});
-    } else if (method === "workspace/workspaceFolders") {
-      result = [{ uri: pathToFileURL(this.root).href, name: basename(this.root) || "workspace" }];
-    } else if (method === "client/registerCapability" || method === "client/unregisterCapability") {
-      result = null;
-    } else if (method === "window/workDoneProgress/create") {
-      result = null;
-    } else if (method === "workspace/applyEdit") {
-      result = { applied: false, failureReason: "AivoCode does not apply server-initiated edits" };
+    try {
+      if (method === "workspace/configuration") {
+        const params = message.params as { items?: unknown[] } | undefined;
+        const count = Array.isArray(params?.items) ? params.items.length : 0;
+        this.send({
+          jsonrpc: "2.0",
+          id,
+          result: Array.from({ length: count }, () => this.config.settings ?? {}),
+        });
+      } else if (method === "workspace/workspaceFolders") {
+        this.send({
+          jsonrpc: "2.0",
+          id,
+          result: [{ uri: pathToFileURL(this.root).href, name: basename(this.root) || "workspace" }],
+        });
+      } else if (
+        method === "client/registerCapability" ||
+        method === "client/unregisterCapability" ||
+        method === "window/workDoneProgress/create"
+      ) {
+        this.send({ jsonrpc: "2.0", id, result: null });
+      } else if (method === "workspace/applyEdit") {
+        this.send({
+          jsonrpc: "2.0",
+          id,
+          result: { applied: false, failureReason: "AivoCode does not apply server-initiated edits" },
+        });
+      } else {
+        this.send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        });
+      }
+    } catch {
+      // Child already exited/closed stdin; ignore response write error.
     }
-    this.send({ jsonrpc: "2.0", id, result });
   }
 
   private send(message: JsonRpcMessage): void {
@@ -525,7 +563,7 @@ class LspClient {
     return LANGUAGE_IDS[extname(absPath).toLowerCase()] ?? "plaintext";
   }
 
-  async ensureOpen(absPath: string): Promise<string> {
+  async ensureOpen(absPath: string): Promise<{ uri: string; changed: boolean }> {
     const uri = this.uriFor(absPath);
     const key = documentUriKey(uri);
     const text = readFileSync(absPath, "utf8");
@@ -535,15 +573,22 @@ class LspClient {
       this.notify("textDocument/didOpen", {
         textDocument: { uri, languageId: this.languageId(absPath), version: 1, text },
       });
-    } else if (existing.text !== text) {
+      return { uri, changed: true };
+    }
+    if (existing.text !== text) {
       const version = existing.version + 1;
       this.openDocuments.set(key, { version, text });
       this.notify("textDocument/didChange", {
         textDocument: { uri, version },
         contentChanges: [{ text }],
       });
+      this.notify("textDocument/didSave", {
+        textDocument: { uri },
+        text,
+      });
+      return { uri, changed: true };
     }
-    return uri;
+    return { uri, changed: false };
   }
 
   private waitForDiagnostics(
@@ -564,6 +609,7 @@ class LspClient {
         }
         resolvePromise(this.diagnostics.get(uriKey) ?? []);
       }, timeoutMs);
+      timer.unref?.();
       const waiters = this.diagnosticsWaiters.get(uriKey) ?? [];
       waiters.push({ resolve: resolvePromise, timer });
       this.diagnosticsWaiters.set(uriKey, waiters);
@@ -576,12 +622,16 @@ class LspClient {
   ): Promise<LspDiagnostic[]> {
     const key = documentUriKey(this.uriFor(absPath));
     const before = this.diagnosticsGeneration.get(key) ?? 0;
-    await this.ensureOpen(absPath);
+    const { changed } = await this.ensureOpen(absPath);
+    // If file is already open and unchanged and we already received diagnostics, return immediately.
+    if (!changed && before > 0) {
+      return this.diagnostics.get(key) ?? [];
+    }
     return this.waitForDiagnostics(key, before, timeoutMs);
   }
 
   async hover(absPath: string, position: LspPosition): Promise<LspHover | null> {
-    const uri = await this.ensureOpen(absPath);
+    const { uri } = await this.ensureOpen(absPath);
     const result = (await this.request("textDocument/hover", {
       textDocument: { uri },
       position,
@@ -609,7 +659,7 @@ class LspClient {
   }
 
   async definition(absPath: string, position: LspPosition): Promise<LspLocation[]> {
-    const uri = await this.ensureOpen(absPath);
+    const { uri } = await this.ensureOpen(absPath);
     const result = await this.request("textDocument/definition", {
       textDocument: { uri },
       position,
@@ -618,7 +668,7 @@ class LspClient {
   }
 
   async references(absPath: string, position: LspPosition): Promise<LspLocation[]> {
-    const uri = await this.ensureOpen(absPath);
+    const { uri } = await this.ensureOpen(absPath);
     const result = await this.request("textDocument/references", {
       textDocument: { uri },
       position,
@@ -628,7 +678,7 @@ class LspClient {
   }
 
   async documentSymbols(absPath: string): Promise<LspDocumentSymbol[]> {
-    const uri = await this.ensureOpen(absPath);
+    const { uri } = await this.ensureOpen(absPath);
     const result = (await this.request("textDocument/documentSymbol", {
       textDocument: { uri },
     })) as unknown;
@@ -659,8 +709,23 @@ class LspClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    const disposedErr = new LspError(`LSP server '${this.name}' disposed`);
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(disposedErr);
+    }
+    this.pending.clear();
+    for (const [key, waiters] of this.diagnosticsWaiters.entries()) {
+      const current = this.diagnostics.get(key) ?? [];
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(current);
+      }
+    }
+    this.diagnosticsWaiters.clear();
+    this.openDocuments.clear();
     try {
-      this.notify("shutdown", null);
+      this.send({ jsonrpc: "2.0", id: this.nextId++, method: "shutdown", params: null });
     } catch {
       // ignore
     }
@@ -671,19 +736,8 @@ class LspClient {
     }
     const child = this.child;
     this.child = null;
-    if (child?.pid) {
-      if (process.platform === "win32") {
-        try {
-          spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-          });
-        } catch {
-          child.kill();
-        }
-      } else {
-        child.kill();
-      }
+    if (child) {
+      killProcessTree(child, { sync: true });
     }
   }
 }
@@ -709,7 +763,13 @@ function normalizeDocumentSymbols(value: unknown): LspDocumentSymbol[] {
   for (const item of value) {
     if (typeof item !== "object" || item === null) continue;
     const row = item as Record<string, unknown>;
-    if (typeof row.name === "string" && typeof row.kind === "number") {
+    // DocumentSymbol carries `range`; SymbolInformation carries `location.range`.
+    if (
+      typeof row.name === "string" &&
+      typeof row.kind === "number" &&
+      typeof row.range === "object" &&
+      row.range !== null
+    ) {
       out.push({
         name: row.name,
         kind: row.kind,
@@ -721,19 +781,23 @@ function normalizeDocumentSymbols(value: unknown): LspDocumentSymbol[] {
     }
     if (typeof row.name === "string" && typeof row.location === "object" && row.location !== null) {
       const location = row.location as LspLocation;
-      out.push({
-        name: row.name,
-        kind: typeof row.kind === "number" ? row.kind : 0,
-        range: location.range,
-        children: [],
-      });
+      if (location.range) {
+        out.push({
+          name: row.name,
+          kind: typeof row.kind === "number" ? row.kind : 0,
+          range: location.range,
+          children: [],
+        });
+      }
     }
   }
   return out;
 }
 
 export class LspManager {
+  private static readonly activeManagers = new Set<LspManager>();
   private readonly clients = new Map<string, LspClient>();
+  private readonly startingClients = new Map<string, Promise<LspClient>>();
   private readonly configs = new Map<string, LspServerConfig>();
   private readonly extensions = new Map<string, string>();
   private readonly statuses = new Map<string, LspServerStatus>();
@@ -744,8 +808,22 @@ export class LspManager {
       cwd: string;
       servers?: Record<string, LspServerConfig>;
       envAllow?: string[];
+      /** Only probe `<cwd>/node_modules/.bin` when the workspace is explicitly trusted. */
+      allowWorkspaceBinaries?: boolean;
     },
-  ) {}
+  ) {
+    LspManager.activeManagers.add(this);
+  }
+
+  static stopAllActive(): void {
+    for (const manager of [...LspManager.activeManagers]) {
+      try {
+        manager.dispose();
+      } catch {
+        /* best-effort shutdown */
+      }
+    }
+  }
 
   private ensureConfigured(): void {
     if (this.initialized) return;
@@ -762,10 +840,14 @@ export class LspManager {
         entries.push({ name, config });
       }
     } else {
-      // No explicit config: auto-detect only servers that are actually installed.
+      // No explicit config: auto-detect installed servers from PATH (and
+      // `<cwd>/node_modules/.bin` only when the workspace is explicitly trusted).
+      const allowWorkspace = this.opts.allowWorkspaceBinaries === true;
       for (const candidate of AUTO_SERVERS) {
-        if (!commandLooksAvailable(candidate.command, this.opts.cwd)) continue;
-        const resolved = resolveExecutable(candidate.command, this.opts.cwd) ?? candidate.command;
+        if (!commandLooksAvailable(candidate.command, this.opts.cwd, allowWorkspace)) continue;
+        const resolved =
+          resolveExecutable(candidate.command, allowWorkspace ? this.opts.cwd : undefined) ??
+          candidate.command;
         entries.push({
           name: candidate.name,
           config: {
@@ -812,6 +894,54 @@ export class LspManager {
     return this.extensions.get(extname(absPath).toLowerCase());
   }
 
+  private async startOrGetClient(serverName: string): Promise<LspClient> {
+    const existing = this.clients.get(serverName);
+    if (existing) {
+      if (existing.state === "error") {
+        throw new LspError(existing.error ?? `LSP server '${serverName}' failed`);
+      }
+      if (existing.state === "ready") return existing;
+    }
+    const inflight = this.startingClients.get(serverName);
+    if (inflight) return inflight;
+
+    const config = this.configs.get(serverName);
+    if (!config) throw new LspError(`LSP server '${serverName}' is not configured`);
+
+    const status = this.statuses.get(serverName);
+    const client = new LspClient(serverName, config, this.opts.cwd, this.opts.envAllow ?? [], (msg) => {
+      if (status) {
+        status.state = "error";
+        status.error = msg;
+      }
+    });
+    if (status) status.state = "starting";
+
+    const startPromise = (async () => {
+      try {
+        await client.start();
+        this.clients.set(serverName, client);
+        if (status) {
+          status.state = "ready";
+          status.error = undefined;
+        }
+        return client;
+      } catch (err) {
+        client.dispose();
+        if (status) {
+          status.state = "error";
+          status.error = err instanceof Error ? err.message : String(err);
+        }
+        throw err;
+      } finally {
+        this.startingClients.delete(serverName);
+      }
+    })();
+
+    this.startingClients.set(serverName, startPromise);
+    return startPromise;
+  }
+
   private async clientForFile(absPath: string): Promise<LspClient> {
     this.ensureConfigured();
     const serverName = this.getServerForFile(absPath);
@@ -820,28 +950,7 @@ export class LspManager {
         `No LSP server configured for '${extname(absPath) || absPath}'. Add lspServers to ~/.aivokey/config.json or .aivokey.json.`,
       );
     }
-    const existing = this.clients.get(serverName);
-    if (existing) {
-      if (existing.state === "error") throw new LspError(existing.error ?? `LSP server '${serverName}' failed`);
-      return existing;
-    }
-    const config = this.configs.get(serverName);
-    if (!config) throw new LspError(`LSP server '${serverName}' is not configured`);
-    const client = new LspClient(serverName, config, this.opts.cwd, this.opts.envAllow ?? []);
-    this.clients.set(serverName, client);
-    const status = this.statuses.get(serverName);
-    if (status) status.state = "starting";
-    try {
-      await client.start();
-      if (status) status.state = "ready";
-      return client;
-    } catch (err) {
-      if (status) {
-        status.state = "error";
-        status.error = err instanceof Error ? err.message : String(err);
-      }
-      throw err;
-    }
+    return this.startOrGetClient(serverName);
   }
 
   async diagnostics(
@@ -892,23 +1001,9 @@ export class LspManager {
   }
 
   private async clientForFileForServer(serverName: string): Promise<LspClient | null> {
-    const config = this.configs.get(serverName);
-    if (!config) return null;
-    const existing = this.clients.get(serverName);
-    if (existing) return existing.state === "error" ? null : existing;
-    const client = new LspClient(serverName, config, this.opts.cwd, this.opts.envAllow ?? []);
-    this.clients.set(serverName, client);
-    const status = this.statuses.get(serverName);
-    if (status) status.state = "starting";
     try {
-      await client.start();
-      if (status) status.state = "ready";
-      return client;
-    } catch (err) {
-      if (status) {
-        status.state = "error";
-        status.error = err instanceof Error ? err.message : String(err);
-      }
+      return await this.startOrGetClient(serverName);
+    } catch {
       return null;
     }
   }
@@ -947,7 +1042,9 @@ export class LspManager {
   }
 
   dispose(): void {
+    LspManager.activeManagers.delete(this);
     for (const client of this.clients.values()) client.dispose();
     this.clients.clear();
+    this.startingClients.clear();
   }
 }

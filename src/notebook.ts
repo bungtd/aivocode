@@ -5,7 +5,9 @@
  * boundaries, so the agent gets dedicated read/edit operations that preserve
  * cell structure, ids, metadata, and outputs.
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { writeFileAtomic } from "./fs-util.js";
 
 export type NotebookCellType = "code" | "markdown" | "raw";
 
@@ -38,9 +40,13 @@ function sourceToLines(source: unknown): string[] {
     return source.filter((line): line is string => typeof line === "string");
   }
   if (typeof source === "string") {
-    // nbformat stores multi-line sources as arrays; keep the line structure so
-    // round-tripping a hand-written file does not rewrite every cell.
-    const lines = source.split("\n");
+    if (source.length === 0) return [];
+    const normalized = source.replace(/\r\n/g, "\n");
+    const lines = normalized.split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") {
+      lines.pop();
+      return lines.map((line) => `${line}\n`);
+    }
     return lines.map((line, index) => (index === lines.length - 1 ? line : `${line}\n`));
   }
   return [];
@@ -141,10 +147,10 @@ export function readNotebook(path: string): NotebookDocument {
 }
 
 export function writeNotebook(path: string, doc: NotebookDocument): void {
-  writeFileSync(path, serializeNotebook(doc), "utf8");
+  writeFileAtomic(path, serializeNotebook(doc), 0o644, { privateDir: false });
 }
 
-/** Human/agent-friendly rendering with 1-based cell indices. */
+/** Human/agent-friendly rendering with 1-based cell indices (`maxCellChars <= 0` means unlimited). */
 export function formatNotebook(doc: NotebookDocument, maxCellChars = 4_000): string {
   const lines: string[] = [
     `Notebook: ${doc.cells.length} cell(s) · nbformat ${doc.nbformat}.${doc.nbformat_minor}`,
@@ -153,7 +159,7 @@ export function formatNotebook(doc: NotebookDocument, maxCellChars = 4_000): str
     const label = `${index + 1}. [${cell.cell_type}]`;
     const source = cellSource(cell);
     const truncated =
-      source.length > maxCellChars
+      maxCellChars > 0 && source.length > maxCellChars
         ? `${source.slice(0, maxCellChars)}\n… [${source.length - maxCellChars} chars truncated]`
         : source;
     lines.push("", label);
@@ -228,6 +234,7 @@ export function insertNotebookCell(path: string, options: NotebookInsertOptions)
   const type = options.cellType ?? "code";
   const cell: NotebookCell = {
     cell_type: type,
+    id: randomBytes(4).toString("hex"),
     metadata: {},
     source: sourceToLines(options.source),
     ...(type === "code" ? { execution_count: null, outputs: [] } : {}),
@@ -258,7 +265,10 @@ export function notebookToScript(doc: NotebookDocument): string {
   const blocks: string[] = [];
   for (const cell of doc.cells) {
     if (cell.cell_type !== "code") continue;
-    const source = cellSource(cell)
+    const raw = cellSource(cell).trim();
+    // Skip entire cell-magic cells (%%bash, %%html, %%javascript, etc.) so non-Python bodies aren't emitted.
+    if (raw.startsWith("%%")) continue;
+    const source = raw
       .split("\n")
       .filter((line) => !line.trimStart().startsWith("%") && !line.trimStart().startsWith("!"))
       .join("\n")

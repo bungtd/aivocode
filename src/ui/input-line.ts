@@ -67,18 +67,27 @@ export function windowInputLine(line: string, caret: number, width: number): Inp
   const leftEllipsis = startChar > 0;
 
   const remaining = line.slice(startChar);
-  const available = budget - (leftEllipsis ? 1 : 0) - (hasCaret ? 1 : 0);
+  const baseAvailable = Math.max(0, budget - (leftEllipsis ? 1 : 0) - (hasCaret ? 1 : 0));
 
-  // Keep whole clusters until the cell budget is spent.
-  let used = 0;
-  let cut = 0;
-  for (const cluster of graphemes(remaining)) {
-    const w = textWidth(cluster);
-    if (used + w > available) break;
-    used += w;
-    cut += cluster.length;
-  }
+  const takeClusters = (limitCells: number): number => {
+    let used = 0;
+    let cut = 0;
+    for (const cluster of graphemes(remaining)) {
+      const w = textWidth(cluster);
+      if (used + w > limitCells) break;
+      used += w;
+      cut += cluster.length;
+    }
+    return cut;
+  };
+
+  let cut = takeClusters(baseAvailable);
   const rightEllipsis = cut < remaining.length;
+  // When trailing content is clipped, reserve 1 cell for the right ellipsis so
+  // `renderInputLine` NEVER overflows `budget`!
+  if (rightEllipsis && baseAvailable > 0) {
+    cut = takeClusters(Math.max(0, baseAvailable - 1));
+  }
   const text = remaining.slice(0, cut);
 
   return {

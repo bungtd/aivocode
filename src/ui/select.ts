@@ -1,6 +1,6 @@
 import { emitKeypressEvents } from "node:readline";
 import { stdin, stdout } from "node:process";
-import { c, sanitizeTerminalText } from "./theme.js";
+import { c, sanitizeTerminalText, truncateVisible } from "./theme.js";
 
 /**
  * Every slash command the CLI understands, in the order a new user should meet
@@ -32,7 +32,7 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/diff", description: "Show git diff & files modified in this session" },
 
   // Agents & orchestration
-  { cmd: "/subagents", description: "Inspect subagent runs, logs & outputs (Ctrl+U)" },
+  { cmd: "/subagents", description: "Inspect subagent runs, logs & outputs (Alt+U)" },
   { cmd: "/inspect", description: "Show the full log of one subagent (/inspect <id>)" },
   { cmd: "/team", description: "Switch specialist Agent Team (fullstack · backend · frontend · android · blender3d · gamedev · autopilot)" },
   { cmd: "/agents", description: "Alias for /team" },
@@ -41,7 +41,7 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/btw", description: "Ask a quick side question without polluting history (/btw <question>)" },
 
   // Background jobs
-  { cmd: "/jobs", description: "View & manage background terminal jobs (Ctrl+J)" },
+  { cmd: "/jobs", description: "View & manage background terminal jobs (Alt+J)" },
   { cmd: "/ps", description: "Alias for /jobs" },
   { cmd: "/bg", description: "Start a background shell command (/bg <cmd>)" },
   { cmd: "/logs", description: "Tail one background job's output (/logs <id>)" },
@@ -51,6 +51,7 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/mode", description: "Agent mode (auto · safe · plan)" },
   { cmd: "/sandbox", description: "Sandbox policy (workspace · read-only · danger-full-access)" },
   { cmd: "/permissions", description: "Edit allow/ask/deny rules, or show sandbox status" },
+  { cmd: "/trust", description: "Manage Workspace Trust for project hooks, plugins, MCP & LSP" },
   { cmd: "/config", description: "Interactive settings & configuration center (/config [key] [value])" },
   { cmd: "/settings", description: "Alias for /config" },
 
@@ -149,6 +150,9 @@ export async function interactiveSelect<T>(opts: {
   maxVisible?: number;
 }): Promise<T | null> {
   if (!stdin.isTTY || !stdout.isTTY || opts.items.length === 0) {
+    if (opts.initialValue !== undefined && opts.items.some((i) => i.value === opts.initialValue)) {
+      return opts.initialValue;
+    }
     return opts.items[0]?.value ?? null;
   }
 
@@ -187,13 +191,19 @@ export async function interactiveSelect<T>(opts: {
     if (selectedIdx >= filtered.length) {
       selectedIdx = Math.max(0, filtered.length - 1);
     }
+    const maxCols = Math.max(20, (stdout.columns || 80) - 2);
+    const clip = (line: string) => truncateVisible(line, maxCols);
 
     const lines: string[] = [];
     lines.push(
-      `${c.cyan("◆")} ${c.bold(sanitizeTerminalText(opts.title))} ${c.slate("(↑/↓ navigate · type to filter · Enter select · Esc cancel)")}`,
+      clip(
+        `${c.cyan("◆")} ${c.bold(sanitizeTerminalText(opts.title))} ${c.slate("(↑/↓ navigate · type to filter · Enter select · Esc cancel)")}`,
+      ),
     );
     lines.push(
-      `  ${c.slate("Filter:")} ${filter ? c.white(sanitizeTerminalText(filter)) : c.dim("all")} ${c.slate(`(${filtered.length} items)`)}`,
+      clip(
+        `  ${c.slate("Filter:")} ${filter ? c.white(sanitizeTerminalText(filter)) : c.dim("all")} ${c.slate(`(${filtered.length} items)`)}`,
+      ),
     );
 
     if (filtered.length === 0) {
@@ -214,7 +224,7 @@ export async function interactiveSelect<T>(opts: {
         const label = isCurrent ? c.bold(c.cyan(safeLabel)) : c.white(safeLabel);
         const badge = item.badge ? ` ${sanitizeTerminalText(item.badge)}` : "";
         const detail = item.detail ? ` ${c.slate(sanitizeTerminalText(item.detail))}` : "";
-        lines.push(`  ${cursor} ${label}${badge}${detail}`);
+        lines.push(clip(`  ${cursor} ${label}${badge}${detail}`));
       }
     }
 
@@ -230,17 +240,26 @@ export async function interactiveSelect<T>(opts: {
 
     render();
 
-    const onKeypress = (str: string | undefined, key: { name?: string; ctrl?: boolean } | undefined) => {
+    let settled = false;
+    const finish = (value: T | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(value);
+    };
+
+    const onKeypress = (
+      str: string | undefined,
+      key: { name?: string; ctrl?: boolean; meta?: boolean } | undefined,
+    ) => {
       const filtered = getFiltered();
       if (key?.name === "escape" || (key?.ctrl && key?.name === "c")) {
-        cleanup();
-        resolvePromise(null);
+        finish(null);
         return;
       }
       if (key?.name === "return" || key?.name === "enter") {
         const chosen = filtered[selectedIdx]?.value ?? null;
-        cleanup();
-        resolvePromise(chosen);
+        finish(chosen);
         return;
       }
       if (key?.name === "up") {
@@ -261,15 +280,22 @@ export async function interactiveSelect<T>(opts: {
         }
         return;
       }
-      if (str && str.length === 1 && str >= " " && !key?.ctrl) {
-        filter += str;
-        selectedIdx = 0;
-        render();
+      if (str && !key?.ctrl && !key?.meta) {
+        const clean = sanitizeTerminalText(str).replace(/[\r\n]/g, "");
+        if (clean.length > 0) {
+          filter += clean;
+          selectedIdx = 0;
+          render();
+        }
       }
     };
 
+    const onEof = () => finish(null);
+
     const cleanup = () => {
       stdin.off("keypress", onKeypress);
+      stdin.off("end", onEof);
+      stdin.off("close", onEof);
       clearRendered();
       if (stdin.isTTY) {
         stdin.setRawMode(Boolean(wasRaw));
@@ -277,5 +303,7 @@ export async function interactiveSelect<T>(opts: {
     };
 
     stdin.on("keypress", onKeypress);
+    stdin.on("end", onEof);
+    stdin.on("close", onEof);
   });
 }

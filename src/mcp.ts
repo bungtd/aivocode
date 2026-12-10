@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { McpServerConfig } from "./config.js";
@@ -6,13 +6,13 @@ import type { ToolSpec } from "./protocol.js";
 import type { ToolExecutionResult } from "./tools/index.js";
 import { detectImageMagic, type ImageAttachment } from "./vision.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
-import { buildChildEnv } from "./env-utils.js";
+import { buildChildEnv, expandSafeEnvVars } from "./env-utils.js";
 import { ShellSandbox, type NetworkAccess, type SandboxMode } from "./sandbox.js";
+import { killProcessTree, quoteWindowsCmdArg } from "./shared/process-tree.js";
 import {
   McpAuthStore,
   refreshAccessToken,
   tokenNeedsRefresh,
-  type OAuthServerMetadata,
   type StoredAuth,
 } from "./mcp-oauth.js";
 
@@ -175,18 +175,23 @@ interface McpTransport {
   close(): void;
 }
 
-function expandEnvVars(value: string, env: Record<string, string | undefined> = process.env): string {
-  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => env[name] ?? "");
+function expandEnvVars(
+  value: string,
+  env: Record<string, string | undefined> = process.env,
+  allow?: string[],
+): string {
+  return expandSafeEnvVars(value, { base: env, allow });
 }
 
 function expandStringRecord(
   record: Record<string, string> | undefined,
   env: Record<string, string | undefined> = process.env,
+  allow?: string[],
 ): Record<string, string> | undefined {
   if (!record) return undefined;
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(record)) {
-    out[key] = expandEnvVars(value, env);
+    out[key] = expandEnvVars(value, env, allow);
   }
   return out;
 }
@@ -197,35 +202,11 @@ function unrefStream(stream: unknown): void {
 
 /** Quotes one argument for `cmd.exe` when a Windows command shim requires shell:true. */
 function quoteWindowsShellArg(value: string): string {
-  if (value === "") return '""';
-  if (!/[\s"&|<>^()%!]/.test(value)) return value;
-  return `"${value.replace(/"/g, '\\"')}"`;
+  return quoteWindowsCmdArg(value);
 }
 
 function safeDisposeChild(child: ChildProcess): void {
-  if (typeof child.pid === "number") {
-    if (process.platform === "win32") {
-      try {
-        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-          stdio: "ignore",
-          windowsHide: true,
-        });
-      } catch {
-        /* ignore */
-      }
-    } else {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    /* ignore */
-  }
+  killProcessTree(child, { sync: true });
 }
 
 function parseJsonRpcMessages(text: string): JsonRpcMessage[] {
@@ -253,11 +234,24 @@ function parseJsonRpcMessages(text: string): JsonRpcMessage[] {
     }
   }
 
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.startsWith("data:")) continue;
-    const payload = line.slice(5).trim();
+  // Group multi-line SSE `data:` fields per blank-line-delimited event.
+  let dataLines: string[] = [];
+  const flushEvent = () => {
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("\n").trim();
+    dataLines = [];
     if (payload && payload !== "[DONE]") add(payload);
+  };
+  for (const line of text.split(/\r?\n/)) {
+    if (line === "") {
+      flushEvent();
+      continue;
+    }
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).replace(/^ /, ""));
+    }
   }
+  flushEvent();
   return messages;
 }
 
@@ -285,7 +279,7 @@ class StdioTransport implements McpTransport {
     // processes and must receive secrets only through explicit `server.env`.
     const env = buildChildEnv({
       allow: envAllow,
-      extra: expandStringRecord(server.env),
+      extra: expandStringRecord(server.env, process.env, envAllow),
     });
     const commandLower = server.command.toLowerCase();
     const needsWindowsShell =
@@ -379,10 +373,16 @@ class StdioTransport implements McpTransport {
       return;
     }
     if (message.method !== undefined && message.id !== undefined) {
-      // Server-to-client request (roots/ping). Sampling/elicitation are not advertised,
-      // so unsupported methods receive a proper JSON-RPC error.
+      const safeWrite = (payload: JsonRpcMessage) => {
+        if (this.closed) return;
+        try {
+          this.write(payload);
+        } catch {
+          /* transport closed while replying */
+        }
+      };
       if (!this.onRequest) {
-        this.write({
+        safeWrite({
           jsonrpc: "2.0",
           id: message.id,
           error: { code: -32601, message: `Method not supported by AivoCode client: ${message.method}` },
@@ -391,16 +391,14 @@ class StdioTransport implements McpTransport {
       }
       void this.onRequest(message.method, message.params)
         .then((result) => {
-          if (!this.closed) this.write({ jsonrpc: "2.0", id: message.id, result });
+          safeWrite({ jsonrpc: "2.0", id: message.id, result });
         })
         .catch((err) => {
-          if (!this.closed) {
-            this.write({
-              jsonrpc: "2.0",
-              id: message.id,
-              error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
-            });
-          }
+          safeWrite({
+            jsonrpc: "2.0",
+            id: message.id,
+            error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+          });
         });
       return;
     }
@@ -431,27 +429,34 @@ class StdioTransport implements McpTransport {
   }
 
   request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+    if (signal?.aborted) {
+      return Promise.reject(new McpError("MCP request cancelled by user"));
+    }
     const id = this.nextId++;
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        try {
-          this.write({
-            jsonrpc: "2.0",
-            method: "notifications/cancelled",
-            params: { requestId: id, reason: "timeout" },
-          });
-        } catch {
-          /* ignore */
-        }
-        reject(new McpError(`MCP request '${method}' timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-
-      const pending: PendingRequest = { resolve, reject, timer, signal };
+      const pending: PendingRequest = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.pending.delete(id);
+          if (pending.onAbort && signal) signal.removeEventListener("abort", pending.onAbort);
+          try {
+            this.write({
+              jsonrpc: "2.0",
+              method: "notifications/cancelled",
+              params: { requestId: id, reason: "timeout" },
+            });
+          } catch {
+            /* ignore */
+          }
+          reject(new McpError(`MCP request '${method}' timed out after ${timeoutMs}ms`));
+        }, timeoutMs),
+        signal,
+      };
       if (signal) {
         const onAbort = () => {
           this.pending.delete(id);
-          clearTimeout(timer);
+          clearTimeout(pending.timer);
           try {
             this.write({
               jsonrpc: "2.0",
@@ -464,10 +469,6 @@ class StdioTransport implements McpTransport {
           reject(new McpError("MCP request cancelled by user"));
         };
         pending.onAbort = onAbort;
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
         signal.addEventListener("abort", onAbort, { once: true });
       }
 
@@ -476,7 +477,8 @@ class StdioTransport implements McpTransport {
         this.write({ jsonrpc: "2.0", id, method, params });
       } catch (err) {
         this.pending.delete(id);
-        clearTimeout(timer);
+        clearTimeout(pending.timer);
+        if (pending.onAbort && signal) signal.removeEventListener("abort", pending.onAbort);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -539,8 +541,10 @@ class SseTransport implements McpTransport {
   }
 
   private async connect(): Promise<void> {
+    const expandedUrl = expandEnvVars(this.url);
+    const baseOrigin = new URL(expandedUrl).origin;
     try {
-      const res = await this.fetchFn(expandEnvVars(this.url), {
+      const res = await this.fetchFn(expandedUrl, {
         method: "GET",
         headers: {
           accept: "text/event-stream",
@@ -550,7 +554,10 @@ class SseTransport implements McpTransport {
         signal: this.abort.signal,
       });
       if (!res.ok || !res.body) {
-        throw new McpError(`MCP SSE connection failed (${res.status})`);
+        if (res.status === 401 || res.status === 403) {
+          throw new McpAuthError(`MCP SSE authorization failed (${res.status})`);
+        }
+        throw new McpError(`MCP SSE connection failed (${res.status})`, res.status);
       }
       this.reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -569,9 +576,17 @@ class SseTransport implements McpTransport {
         dataLines = [];
         if (currentEvent === "endpoint") {
           try {
-            this.resolveEndpoint(new URL(data.trim(), this.url).href);
-          } catch {
-            /* ignore malformed endpoint event */
+            const candidate = new URL(data.trim(), expandedUrl);
+            if (candidate.origin !== baseOrigin) {
+              throw new McpError(
+                `Refusing cross-origin MCP SSE endpoint '${candidate.origin}' (expected '${baseOrigin}')`,
+              );
+            }
+            this.resolveEndpoint(candidate.href);
+          } catch (endpointErr) {
+            if (endpointErr instanceof McpError) {
+              this.failEndpointWaiters(endpointErr);
+            }
           }
           return;
         }
@@ -604,12 +619,15 @@ class SseTransport implements McpTransport {
         }
       }
       if (!this.closed) {
+        this.closed = true;
         const error = new McpError("MCP SSE stream closed unexpectedly");
         this.onClosed?.(error);
         this.failAll(error);
+        this.failEndpointWaiters(error);
       }
     } catch (err) {
       if (!this.closed) {
+        this.closed = true;
         const error = err instanceof Error ? err : new Error(String(err));
         this.onClosed?.(error);
         this.failAll(error);
@@ -659,15 +677,38 @@ class SseTransport implements McpTransport {
     pending.resolve(message.result);
   }
 
-  private waitForEndpoint(timeoutMs: number): Promise<void> {
+  private waitForEndpoint(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     if (this.endpoint) return Promise.resolve();
     if (this.closed) return Promise.reject(new McpError("MCP SSE transport is closed"));
+    if (signal?.aborted) return Promise.reject(new McpError("MCP request cancelled by user"));
     return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (onAbort && signal) signal.removeEventListener("abort", onAbort);
         this.endpointWaiters = this.endpointWaiters.filter((waiter) => waiter.timer !== timer);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
         reject(new McpError(`MCP SSE endpoint event timed out after ${timeoutMs}ms`));
       }, timeoutMs);
-      this.endpointWaiters.push({ resolve, reject, timer });
+      const onAbort = signal
+        ? () => {
+            cleanup();
+            reject(new McpError("MCP request cancelled by user"));
+          }
+        : undefined;
+      if (onAbort && signal) signal.addEventListener("abort", onAbort, { once: true });
+      this.endpointWaiters.push({
+        resolve: () => {
+          cleanup();
+          resolve();
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+        timer,
+      });
     });
   }
 
@@ -684,8 +725,13 @@ class SseTransport implements McpTransport {
       signal: this.abort.signal,
     });
     if (!res.ok) {
-      throw new McpError(`MCP SSE message POST failed (${res.status})`);
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 401 || res.status === 403) {
+        throw new McpAuthError(`MCP SSE message POST unauthorized (${res.status})`);
+      }
+      throw new McpError(`MCP SSE message POST failed (${res.status})`, res.status);
     }
+    await res.body?.cancel().catch(() => {});
     return res;
   }
 
@@ -699,31 +745,34 @@ class SseTransport implements McpTransport {
   }
 
   async request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
-    await this.waitForEndpoint(timeoutMs);
+    await this.waitForEndpoint(timeoutMs, signal);
+    if (signal?.aborted) throw new McpError("MCP request cancelled by user");
     const id = this.nextId++;
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new McpError(`MCP request '${method}' timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      const pending: PendingRequest = { resolve, reject, timer, signal };
+      const pending: PendingRequest = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.pending.delete(id);
+          if (pending.onAbort && signal) signal.removeEventListener("abort", pending.onAbort);
+          reject(new McpError(`MCP request '${method}' timed out after ${timeoutMs}ms`));
+        }, timeoutMs),
+        signal,
+      };
       if (signal) {
         const onAbort = () => {
           this.pending.delete(id);
-          clearTimeout(timer);
+          clearTimeout(pending.timer);
           reject(new McpError("MCP request cancelled by user"));
         };
         pending.onAbort = onAbort;
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
         signal.addEventListener("abort", onAbort, { once: true });
       }
       this.pending.set(id, pending);
       void this.postMessage({ jsonrpc: "2.0", id, method, params }).catch((err) => {
         this.pending.delete(id);
-        clearTimeout(timer);
+        clearTimeout(pending.timer);
+        if (pending.onAbort && signal) signal.removeEventListener("abort", pending.onAbort);
         reject(err instanceof Error ? err : new Error(String(err)));
       });
     });
@@ -755,15 +804,33 @@ class HttpTransport implements McpTransport {
     private readonly headers: Record<string, string> | undefined,
     private readonly fetchFn: typeof fetch,
     private readonly onRequest?: (method: string, params: unknown) => Promise<unknown>,
+    private readonly onNotification?: (method: string, params: unknown) => void,
   ) {}
 
-  private handleServerRequests(messages: JsonRpcMessage[]): void {
-    if (!this.onRequest) return;
-    for (const message of messages) {
-      if (typeof message.method !== "string" || message.id === undefined) continue;
+  private handleIncomingMessage(message: JsonRpcMessage): void {
+    if (typeof message.method === "string" && message.id === undefined) {
+      this.onNotification?.(message.method, message.params);
+      return;
+    }
+    if (typeof message.method === "string" && message.id !== undefined) {
+      if (!this.onRequest) {
+        void this.post(
+          {
+            jsonrpc: "2.0",
+            id: message.id,
+            error: { code: -32601, message: `Method not supported: ${message.method}` },
+          },
+          15_000,
+        )
+          .then((r) => r.body?.cancel().catch(() => {}))
+          .catch(() => {});
+        return;
+      }
       void this.onRequest(message.method, message.params)
         .then((result) =>
-          this.post({ jsonrpc: "2.0", id: message.id!, result }, 15_000).catch(() => {}),
+          this.post({ jsonrpc: "2.0", id: message.id!, result }, 15_000)
+            .then((r) => r.body?.cancel().catch(() => {}))
+            .catch(() => {}),
         )
         .catch((err) =>
           this.post(
@@ -776,8 +843,16 @@ class HttpTransport implements McpTransport {
               },
             },
             15_000,
-          ).catch(() => {}),
+          )
+            .then((r) => r.body?.cancel().catch(() => {}))
+            .catch(() => {}),
         );
+    }
+  }
+
+  private handleServerRequests(messages: JsonRpcMessage[]): void {
+    for (const message of messages) {
+      this.handleIncomingMessage(message);
     }
   }
 
@@ -845,10 +920,60 @@ class HttpTransport implements McpTransport {
       }
       throw new McpError(`MCP HTTP ${res.status}: ${text.slice(0, 500) || res.statusText}`, res.status);
     }
-    if (res.status === 202) return undefined;
-    const text = await res.text();
-    const messages = parseJsonRpcMessages(text);
-    this.handleServerRequests(messages);
+    if (res.status === 202) {
+      await res.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    let messages: JsonRpcMessage[] = [];
+    if (contentType.includes("text/event-stream") && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let dataLines: string[] = [];
+      const flush = () => {
+        if (dataLines.length === 0) return;
+        const payload = dataLines.join("\n").trim();
+        dataLines = [];
+        if (!payload || payload === "[DONE]") return;
+        try {
+          const parsed = JSON.parse(payload) as JsonRpcMessage | JsonRpcMessage[];
+          const batch = Array.isArray(parsed) ? parsed : [parsed];
+          for (const msg of batch) {
+            messages.push(msg);
+            this.handleIncomingMessage(msg);
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      };
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nl = buffer.indexOf("\n");
+          while (nl !== -1) {
+            const line = buffer.slice(0, nl).replace(/\r$/, "");
+            buffer = buffer.slice(nl + 1);
+            if (line === "") flush();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+            nl = buffer.indexOf("\n");
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim().startsWith("data:")) {
+          dataLines.push(buffer.trim().slice(5).replace(/^ /, ""));
+        }
+        flush();
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const text = await res.text();
+      messages = parseJsonRpcMessages(text);
+      this.handleServerRequests(messages);
+    }
     const match =
       messages.find((message) => message.id === id) ??
       messages.find((message) => message.result !== undefined || message.error !== undefined);
@@ -872,6 +997,7 @@ class HttpTransport implements McpTransport {
       const text = await res.text().catch(() => "");
       throw new McpError(`MCP HTTP notification failed (${res.status}): ${text.slice(0, 300)}`);
     }
+    await res.body?.cancel().catch(() => {});
   }
 
   close(): void {
@@ -995,6 +1121,7 @@ class McpConnection {
       if (this.state === "ready") {
         this.state = "error";
         this.error = error.message;
+        this.retryAt = Date.now() + 5_000;
       }
     };
     const onRequest = (method: string, params: unknown) => this.handleServerRequest(method, params);
@@ -1004,7 +1131,7 @@ class McpConnection {
     }
     if (this.transportKind === "http") {
       if (!url) throw new McpError("HTTP MCP server is missing 'url'");
-      return new HttpTransport(url, headers, this.fetchFn, onRequest);
+      return new HttpTransport(url, headers, this.fetchFn, onRequest, onNotification);
     }
     const serverMode =
       this.config.sandbox && this.config.sandbox !== "inherit"
@@ -1052,61 +1179,83 @@ class McpConnection {
     // recorded expiry says otherwise, so force a refresh on the retry.
     const forceRefresh = this.forceTokenRefresh;
     this.forceTokenRefresh = false;
+    const expandedUrl = expandEnvVars(this.config.url);
     try {
-      const provided = await this.handlers.authProvider(this.name, this.config.url, {
+      const provided = await this.handlers.authProvider(this.name, expandedUrl, {
         forceRefresh,
       });
       if (!provided?.accessToken) return;
       this.authHeaders = { authorization: `Bearer ${provided.accessToken}` };
       this.auth = {
-        serverUrl: this.config.url,
+        serverUrl: expandedUrl,
         tokens: { accessToken: provided.accessToken, tokenType: "Bearer" },
       };
     } catch (err) {
-      // Auth failure should surface as a connection error, not silently retry.
       throw new McpError(
         `OAuth authorization failed for MCP server '${this.name}': ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
 
+  private starting = false;
+
   async start(): Promise<void> {
     this.state = "starting";
+    this.starting = true;
+    let authRetryAttempted = false;
     try {
-      await this.prepareAuth();
-      this.transport = this.createTransport();
-      const init = (await this.transport.request(
-        "initialize",
-        {
-          protocolVersion: MCP_PROTOCOL_VERSION,
-          capabilities: this.clientCapabilities(),
-          clientInfo: { name: "aivocode", version: AIVO_CLIENT_VERSION },
-        },
-        Math.min(DEFAULT_START_TIMEOUT_MS, this.requestTimeoutMs),
-      )) as InitializeResult | undefined;
+      while (true) {
+        try {
+          await this.prepareAuth();
+          this.transport = this.createTransport();
+          const init = (await this.transport.request(
+            "initialize",
+            {
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              capabilities: this.clientCapabilities(),
+              clientInfo: { name: "aivocode", version: AIVO_CLIENT_VERSION },
+            },
+            Math.min(DEFAULT_START_TIMEOUT_MS, this.requestTimeoutMs),
+          )) as InitializeResult | undefined;
 
-      if (init && typeof init === "object") {
-        this.serverName = typeof init.serverInfo?.name === "string" ? init.serverInfo.name : undefined;
-        this.serverVersion =
-          typeof init.serverInfo?.version === "string" ? init.serverInfo.version : undefined;
-        const capabilities =
-          typeof init.capabilities === "object" && init.capabilities !== null
-            ? init.capabilities
-            : {};
-        this.toolsSupported = capabilities.tools !== undefined;
-        this.supportsResources = capabilities.resources !== undefined;
-        this.supportsPrompts = capabilities.prompts !== undefined;
-        this.instructions =
-          typeof init.instructions === "string" && init.instructions.trim()
-            ? init.instructions.trim()
-            : undefined;
+          if (init && typeof init === "object") {
+            this.serverName = typeof init.serverInfo?.name === "string" ? init.serverInfo.name : undefined;
+            this.serverVersion =
+              typeof init.serverInfo?.version === "string" ? init.serverInfo.version : undefined;
+            const capabilities =
+              typeof init.capabilities === "object" && init.capabilities !== null
+                ? init.capabilities
+                : {};
+            this.toolsSupported = capabilities.tools !== undefined;
+            this.supportsResources = capabilities.resources !== undefined;
+            this.supportsPrompts = capabilities.prompts !== undefined;
+            this.instructions =
+              typeof init.instructions === "string" && init.instructions.trim()
+                ? init.instructions.trim()
+                : undefined;
+          }
+
+          await this.transport.notify("notifications/initialized");
+          if (this.toolsSupported) await this.refreshTools(false);
+          this.state = "ready";
+          this.error = undefined;
+          this.retryAt = 0;
+          return;
+        } catch (err) {
+          if (
+            err instanceof McpAuthError &&
+            this.handlers?.authProvider !== undefined &&
+            !authRetryAttempted
+          ) {
+            authRetryAttempted = true;
+            this.forceTokenRefresh = true;
+            this.transport?.close();
+            this.transport = null;
+            continue;
+          }
+          throw err;
+        }
       }
-
-      await this.transport.notify("notifications/initialized");
-      if (this.toolsSupported) await this.refreshTools();
-      this.state = "ready";
-      this.error = undefined;
-      this.retryAt = 0;
     } catch (err) {
       this.state = "error";
       this.error = err instanceof Error ? err.message : String(err);
@@ -1114,6 +1263,8 @@ class McpConnection {
       this.transport?.close();
       this.transport = null;
       throw err;
+    } finally {
+      this.starting = false;
     }
   }
 
@@ -1121,8 +1272,7 @@ class McpConnection {
     try {
       return await fn();
     } catch (err) {
-      // A dropped HTTP session and a rejected bearer token both recover the same
-      // way: re-run `prepareAuth` (which refreshes OAuth tokens) and reconnect once.
+      if (this.starting) throw err;
       const recoverable =
         err instanceof McpSessionExpiredError ||
         (err instanceof McpAuthError && this.handlers?.authProvider !== undefined);
@@ -1138,14 +1288,16 @@ class McpConnection {
     params: unknown,
     timeoutMs: number = this.requestTimeoutMs,
     signal?: AbortSignal,
+    allowSessionRetry = true,
   ): Promise<unknown> {
-    return this.withSessionRetry(async () => {
+    const exec = async () => {
       if (!this.transport) throw new McpError(`MCP server '${this.name}' is not connected`);
       return this.transport.request(method, params, timeoutMs, signal);
-    });
+    };
+    return allowSessionRetry ? this.withSessionRetry(exec) : exec();
   }
 
-  async refreshTools(): Promise<void> {
+  async refreshTools(allowSessionRetry = true): Promise<void> {
     if (!this.transport || !this.toolsSupported) return;
     const tools: McpToolDefinition[] = [];
     let cursor: string | undefined;
@@ -1154,6 +1306,8 @@ class McpConnection {
         "tools/list",
         cursor ? { cursor } : {},
         this.requestTimeoutMs,
+        undefined,
+        allowSessionRetry,
       )) as { tools?: unknown[]; nextCursor?: unknown } | undefined;
       const rows = Array.isArray(result?.tools) ? result.tools : [];
       for (const row of rows) {
@@ -1418,11 +1572,12 @@ export class McpManager {
   private bindings = new Map<string, McpToolBinding>();
   private started = false;
   private startPromise: Promise<void> | null = null;
+  private retryPromise: Promise<void> | null = null;
   private disposed = false;
 
   constructor(
     servers: Record<string, McpServerConfig>,
-    private readonly opts: {
+    opts: {
       cwd: string;
       fetchFn: typeof fetch;
       sandbox?: McpSandboxOptions;
@@ -1430,6 +1585,7 @@ export class McpManager {
       oauth?: McpOAuthConfig;
     },
   ) {
+    const authStore = opts.oauth ? new McpAuthStore(opts.oauth.authPath) : null;
     for (const [name, config] of Object.entries(servers)) {
       if (config.enabled === false) continue;
       const transportKind =
@@ -1446,7 +1602,6 @@ export class McpManager {
         this.configErrors.set(name, "stdio MCP server is missing 'command'");
         continue;
       }
-      const authStore = opts.oauth ? new McpAuthStore(opts.oauth.authPath) : null;
       const handlers: McpClientHandlers = {
         sampling: opts.handlers?.sampling,
         elicitation: opts.handlers?.elicitation,
@@ -1482,10 +1637,10 @@ export class McpManager {
                     authStore.set(serverUrl, { ...stored, tokens: refreshed });
                     return { accessToken: refreshed.accessToken };
                   } catch {
-                    // Fall through to the (possibly expired) cached token.
+                    return null;
                   }
                 }
-                if (needsRefresh && !stored.tokens.refreshToken) return null;
+                if (needsRefresh) return null;
                 return { accessToken: stored.tokens.accessToken };
               }
             : undefined),
@@ -1521,16 +1676,26 @@ export class McpManager {
     }
     if (this.startPromise) await this.startPromise;
 
-    const retryTargets = [...this.connections.values()].filter(
-      (connection) =>
-        connection.state === "error" &&
-        connection.retryAt > 0 &&
-        Date.now() >= connection.retryAt,
-    );
-    if (retryTargets.length > 0) {
-      await Promise.allSettled(retryTargets.map((connection) => connection.restart()));
-      this.rebuildBindings();
+    if (!this.retryPromise) {
+      const retryTargets = [...this.connections.values()].filter(
+        (connection) =>
+          connection.state === "error" &&
+          connection.retryAt > 0 &&
+          Date.now() >= connection.retryAt,
+      );
+      if (retryTargets.length > 0) {
+        this.retryPromise = Promise.allSettled(
+          retryTargets.map((connection) => connection.restart()),
+        )
+          .then(() => {
+            this.rebuildBindings();
+          })
+          .finally(() => {
+            this.retryPromise = null;
+          });
+      }
     }
+    if (this.retryPromise) await this.retryPromise;
 
     const dirty = [...this.connections.values()].filter(
       (connection) => connection.state === "ready" && connection.toolsDirty,
@@ -1618,9 +1783,10 @@ export class McpManager {
     const specs: ToolSpec[] = [];
     const readOnlyOnly = opts.readOnlyOnly || opts.mode === "plan";
     for (const binding of this.bindings.values()) {
-      if (readOnlyOnly && !binding.readOnlyHint) continue;
       const connection = this.connections.get(binding.server);
-      const tool = connection?.tools.find((candidate) => candidate.name === binding.toolName);
+      if (!connection || connection.config.approval === "deny") continue;
+      if (readOnlyOnly && !binding.readOnlyHint) continue;
+      const tool = connection.tools.find((candidate) => candidate.name === binding.toolName);
       if (!tool) continue;
       specs.push({
         name: binding.exposedName,
@@ -1816,6 +1982,12 @@ export class McpManager {
         output: `MCP server '${server}' is not ready${connection?.error ? `: ${connection.error}` : ""}`,
       };
     }
+    if (connection.config.approval === "deny") {
+      return {
+        isError: true,
+        output: `Blocked: MCP server '${server}' has approval='deny'.`,
+      };
+    }
     try {
       const result = (await connection.getPrompt(name, args, signal)) as
         | { description?: unknown; messages?: unknown[] }
@@ -1896,6 +2068,12 @@ export class McpManager {
       return {
         isError: true,
         output: `MCP server '${server}' is not ready${connection?.error ? `: ${connection.error}` : ""}`,
+      };
+    }
+    if (connection.config.approval === "deny") {
+      return {
+        isError: true,
+        output: `Blocked: MCP server '${server}' has approval='deny'.`,
       };
     }
     try {

@@ -1,15 +1,22 @@
-import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { spawnSync } from "node:child_process";
 import {
   DEFAULT_FAST_MODEL,
   DEFAULT_MODEL,
+  listTrustedWorkspaces,
   looksLikeApiKey,
   maskApiKey,
   normalizeGatewayOrigin,
   normalizeModelId,
   resolveConfig,
   saveConfigForWorkspace,
+  trustWorkspace,
+  untrustWorkspace,
+  VALID_EFFORTS,
+  VALID_MODES,
+  VALID_STRATEGIES,
+  VALID_TEAMS,
+  VALID_WIRES,
   type AivoWire,
   type PermissionMode,
   type ReasoningEffort,
@@ -32,8 +39,8 @@ import { ShellSandbox, type NetworkAccess, type SandboxMode } from "./sandbox.js
 import { formatDetailedStatus, formatModelsTable, startInteractiveRepl } from "./repl.js";
 import { startFullScreenTui } from "./ui/fullscreen.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
-import { EVENT_STREAM_VERSION, createJsonlEventSink, toolEndEvent } from "./events.js";
-import { Tracer } from "./telemetry.js";
+import { EVENT_STREAM_VERSION, createJsonlEventSink, todoEvent, toolEndEvent } from "./events.js";
+import { Tracer, loadPersistedMetrics, persistMetricsSnapshot } from "./telemetry.js";
 import { checkForUpdate, formatUpdateNotice, runUpdate } from "./update.js";
 import { AGENT_TEAMS, type TeamId } from "./teams.js";
 import { SessionStore } from "./session.js";
@@ -60,6 +67,7 @@ export type CliCommand =
   | "workflow"
   | "teams"
   | "config"
+  | "trust"
   | "models"
   | "status"
   | "doctor"
@@ -96,8 +104,14 @@ export interface ParsedCliArgs {
   metricsProm?: boolean;
   /** `aivo update --check`: report the newest release without installing. */
   checkUpdate?: boolean;
+  /** `--trust-workspace`: explicitly trust workspace config/hooks/plugins/MCP/LSP for this invocation. */
+  trustWorkspace?: boolean;
+  /** Populated when a CLI flag has a missing or invalid value (fail-closed). */
+  parseError?: string;
   cliConfig: Partial<UserConfigFile>;
 }
+
+const VALID_SANDBOXES = new Set<SandboxMode>(["workspace", "read-only", "danger-full-access"]);
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const cliConfig: Partial<UserConfigFile> = {};
@@ -112,58 +126,137 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let metricsJson = false;
   let metricsProm = false;
   let checkUpdate = false;
+  let trustWorkspaceFlag = false;
+  let parseError: string | undefined;
   let explicitPrompt: string | undefined;
   let filterFlag = "";
+
+  const takeValue = (flag: string, idx: number): { value: string; nextIdx: number } => {
+    const next = argv[idx + 1];
+    if (next === undefined) {
+      if (!parseError) parseError = `Flag '${flag}' requires a value.`;
+      return { value: "", nextIdx: idx };
+    }
+    return { value: next, nextIdx: idx + 1 };
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "-p" || arg === "--prompt") {
-      explicitPrompt = argv[++i] ?? "";
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      explicitPrompt = taken.value;
     } else if (arg === "-m" || arg === "--model") {
-      cliConfig.model = normalizeModelId(argv[++i]);
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) cliConfig.model = normalizeModelId(taken.value);
     } else if (arg === "--fast-model" || arg === "--subagent-model") {
-      cliConfig.fastModel = normalizeModelId(argv[++i]);
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) cliConfig.fastModel = normalizeModelId(taken.value);
     } else if (arg === "--architect-model") {
-      cliConfig.architectModel = normalizeModelId(argv[++i]);
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) cliConfig.architectModel = normalizeModelId(taken.value);
     } else if (arg === "--builder-model") {
-      cliConfig.builderModel = normalizeModelId(argv[++i]);
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) cliConfig.builderModel = normalizeModelId(taken.value);
     } else if (arg === "--reviewer-model") {
-      cliConfig.reviewerModel = normalizeModelId(argv[++i]);
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) cliConfig.reviewerModel = normalizeModelId(taken.value);
     } else if (arg === "--strategy") {
-      cliConfig.strategy = (argv[++i] ?? "auto") as UserConfigFile["strategy"];
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase() as NonNullable<UserConfigFile["strategy"]>;
+      if (val && VALID_STRATEGIES.has(val)) {
+        cliConfig.strategy = val;
+      } else if (!parseError) {
+        parseError = `Invalid --strategy '${taken.value}'. Valid: auto, subagent-driven, native, ask.`;
+      }
     } else if (arg === "--wire") {
-      cliConfig.wire = (argv[++i] ?? "chat") as AivoWire;
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase() as AivoWire;
+      if (val && VALID_WIRES.has(val)) {
+        cliConfig.wire = val;
+      } else if (!parseError) {
+        parseError = `Invalid --wire '${taken.value}'. Valid: chat, messages, responses.`;
+      }
     } else if (arg === "--effort") {
-      cliConfig.reasoningEffort = (argv[++i] ?? "off") as ReasoningEffort;
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase() as ReasoningEffort;
+      if (val && VALID_EFFORTS.has(val)) {
+        cliConfig.reasoningEffort = val;
+      } else if (!parseError) {
+        parseError = `Invalid --effort '${taken.value}'. Valid: ${[...VALID_EFFORTS].join(", ")}.`;
+      }
     } else if (arg === "--mode") {
-      cliConfig.mode = (argv[++i] ?? "auto") as PermissionMode;
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase() as PermissionMode;
+      if (val && VALID_MODES.has(val)) {
+        cliConfig.mode = val;
+      } else if (!parseError) {
+        parseError = `Invalid --mode '${taken.value}'. Valid: auto, safe, plan.`;
+      }
     } else if (arg === "--sandbox") {
-      cliConfig.sandbox = (argv[++i] ?? "workspace") as SandboxMode;
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase() as SandboxMode;
+      if (val && VALID_SANDBOXES.has(val)) {
+        cliConfig.sandbox = val;
+      } else if (!parseError) {
+        parseError = `Invalid --sandbox '${taken.value}'. Valid: workspace, read-only, danger-full-access.`;
+      }
     } else if (arg === "--no-worktrees") {
       cliConfig.worktreeIsolation = false;
     } else if (arg === "--worktrees") {
       cliConfig.worktreeIsolation = true;
+    } else if (arg === "--trust-workspace") {
+      trustWorkspaceFlag = true;
     } else if (arg === "--network") {
-      const network = (argv[++i] ?? "allow") as NetworkAccess;
-      cliConfig.permissions = {
-        ...(cliConfig.permissions ?? {}),
-        network: network === "deny" ? "deny" : "allow",
-      };
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const net = taken.value.trim().toLowerCase();
+      if (net === "allow" || net === "deny") {
+        cliConfig.permissions = {
+          ...(cliConfig.permissions ?? {}),
+          network: net as NetworkAccess,
+        };
+      } else if (!parseError) {
+        parseError = `Invalid --network '${taken.value}'. Valid: allow, deny.`;
+      }
     } else if (arg === "--allow-outside-workspace") {
       cliConfig.permissions = {
         ...(cliConfig.permissions ?? {}),
         allowOutsideWorkspace: true,
       };
     } else if (arg === "--team" || arg === "-t") {
-      cliConfig.team = (argv[++i] ?? "fullstack") as TeamId;
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase() as TeamId;
+      if (val && VALID_TEAMS.has(val)) {
+        cliConfig.team = val;
+      } else if (!parseError) {
+        parseError = `Invalid --team '${taken.value}'. Valid: ${[...VALID_TEAMS].join(", ")}.`;
+      }
     } else if (arg === "--mini") {
       mini = true;
     } else if (arg === "--base-url") {
-      cliConfig.baseUrl = normalizeGatewayOrigin(argv[++i]);
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) cliConfig.baseUrl = normalizeGatewayOrigin(taken.value);
     } else if (arg === "--api-key") {
-      cliConfig.apiKey = (argv[++i] ?? "").trim();
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) cliConfig.apiKey = taken.value.trim();
     } else if (arg === "--session" || arg === "-s") {
-      sessionId = argv[++i];
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) sessionId = taken.value;
     } else if (arg === "--continue" || arg === "-c") {
       continueLast = true;
     } else if (arg === "--web-search") {
@@ -175,7 +268,9 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     } else if (arg === "--full-output") {
       fullOutput = true;
     } else if (arg === "--trace") {
-      tracePath = argv[++i];
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) tracePath = taken.value;
     } else if (arg === "--metrics-json") {
       metricsJson = true;
     } else if (arg === "--metrics-prom") {
@@ -195,344 +290,92 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
   }
 
+  const shared = {
+    sessionId,
+    continueLast,
+    json,
+    eventsJson,
+    fullOutput,
+    tracePath,
+    metricsJson,
+    metricsProm,
+    trustWorkspace: trustWorkspaceFlag,
+    ...(parseError ? { parseError } : {}),
+    cliConfig,
+  };
+
   if (explicitPrompt !== undefined) {
-    return {
-      command: "run",
-      prompt: explicitPrompt,
-      filter: filterFlag,
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "run", prompt: explicitPrompt, filter: filterFlag, ...shared };
   }
 
   const first = (positionals[0] ?? "").toLowerCase();
   if (first === "mini") {
-    return {
-      command: "mini",
-      prompt: positionals.slice(1).join(" "),
-      filter: filterFlag,
-      sessionId,
-      continueLast,
-      mini: true,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "mini", prompt: positionals.slice(1).join(" "), filter: filterFlag, mini: true, ...shared };
   }
   if (first === "workflow") {
-    return {
-      command: "workflow",
-      prompt: positionals.slice(1).join(" "),
-      filter: filterFlag,
-      sessionId,
-      continueLast,
-      mini,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "workflow", prompt: positionals.slice(1).join(" "), filter: filterFlag, mini, ...shared };
   }
   if (first === "teams") {
-    return {
-      command: "teams",
-      prompt: "",
-      filter: filterFlag,
-      sessionId,
-      continueLast,
-      mini,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "teams", prompt: "", filter: filterFlag, mini, ...shared };
   }
   if (first === "config" || first === "settings") {
-    return {
-      command: "config",
-      prompt: positionals.slice(1).join(" "),
-      filter: filterFlag,
-      sessionId,
-      continueLast,
-      mini,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "config", prompt: positionals.slice(1).join(" "), filter: filterFlag, mini, ...shared };
+  }
+  if (first === "trust") {
+    return { command: "trust", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "update" || first === "upgrade") {
-    return {
-      command: "update",
-      prompt: "",
-      filter: "",
-      sessionId,
-      continueLast,
-      checkUpdate,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "update", prompt: "", filter: "", checkUpdate, ...shared };
   }
   if (first === "version") {
-    return {
-      command: "version",
-      prompt: "",
-      filter: filterFlag,
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "version", prompt: "", filter: filterFlag, ...shared };
   }
   if (first === "run") {
-    return {
-      command: "run",
-      prompt: positionals.slice(1).join(" "),
-      filter: filterFlag,
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "run", prompt: positionals.slice(1).join(" "), filter: filterFlag, ...shared };
   }
   if (first === "models") {
-    return {
-      command: "models",
-      prompt: "",
-      filter: filterFlag || positionals.slice(1).join(" "),
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "models", prompt: "", filter: filterFlag || positionals.slice(1).join(" "), ...shared };
   }
   if (first === "status" || first === "key" || first === "usage") {
-    return {
-      command: "status",
-      prompt: "",
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "status", prompt: "", filter: "", ...shared };
   }
   if (first === "doctor") {
-    return {
-      command: "doctor",
-      prompt: "",
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "doctor", prompt: "", filter: "", ...shared };
   }
   if (first === "mcp") {
-    return {
-      command: "mcp",
-      prompt: positionals.slice(1).join(" "),
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "mcp", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
-
   if (first === "lsp") {
-    return {
-      command: "lsp",
-      prompt: positionals.slice(1).join(" "),
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "lsp", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "hooks") {
-    return {
-      command: "hooks",
-      prompt: "",
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "hooks", prompt: "", filter: "", ...shared };
   }
   if (first === "plugins") {
-    return {
-      command: "plugins",
-      prompt: "",
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "plugins", prompt: "", filter: "", ...shared };
   }
   if (first === "acp") {
-    return {
-      command: "acp",
-      prompt: positionals.slice(1).join(" "),
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "acp", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "trace" || first === "metrics") {
-    return {
-      command: first,
-      prompt: positionals.slice(1).join(" "),
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: first, prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "login" || first === "auth") {
-    return {
-      command: "login",
-      prompt: positionals[1] ?? "",
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "login", prompt: positionals[1] ?? "", filter: "", ...shared };
   }
   if (first === "sessions") {
-    return {
-      command: "sessions",
-      prompt: "",
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "sessions", prompt: "", filter: "", ...shared };
   }
   if (first === "help") {
-    return {
-      command: "help",
-      prompt: "",
-      filter: "",
-      sessionId,
-      continueLast,
-      json,
-      eventsJson,
-      fullOutput,
-      tracePath,
-      metricsJson,
-      metricsProm,
-      cliConfig,
-    };
+    return { command: "help", prompt: "", filter: "", ...shared };
   }
 
   return {
     command: mini ? "mini" : "repl",
     prompt: positionals.join(" "),
     filter: filterFlag,
-    sessionId,
-    continueLast,
     mini,
-    json,
-    cliConfig,
+    ...shared,
   };
 }
 
@@ -596,19 +439,93 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   const writeErr = opts.writeErr ?? ((text: string) => process.stderr.write(text + "\n"));
   const fetchFn = opts.fetchFn ?? fetch;
 
-  const config = resolveConfig({
+  if (parsed.parseError) {
+    writeErr(`Error: ${parsed.parseError}`);
+    return 1;
+  }
+
+  let config = resolveConfig({
     cwd: opts.cwd,
     env: opts.env,
     globalConfigPath: opts.globalConfigPath,
     cli: parsed.cliConfig,
+    trustWorkspace: parsed.trustWorkspace,
   });
-  if (parsed.command === "run" && !parsed.cliConfig.team) {
+  const envRef = opts.env ?? process.env;
+  if (parsed.command === "run" && !parsed.cliConfig.team && !envRef.AIVOKEY_TEAM) {
     delete config.team;
   }
 
   if (parsed.command === "version") {
     writeOut(`aivocode ${AIVO_CLIENT_VERSION}`);
     return 0;
+  }
+
+  if (parsed.command === "trust") {
+    const sub = parsed.prompt.trim().toLowerCase();
+    if (sub === "list") {
+      const list = listTrustedWorkspaces(config.globalConfigPath);
+      if (parsed.json) {
+        writeOut(JSON.stringify({ trustedWorkspaces: list }, null, 2));
+      } else if (list.length === 0) {
+        writeOut("No trusted workspaces configured.");
+      } else {
+        writeOut(list.map((p) => `  • ${p}`).join("\n"));
+      }
+      return 0;
+    }
+    if (sub === "revoke" || sub === "remove") {
+      untrustWorkspace(config.cwd, config.globalConfigPath);
+      writeOut(`${c.amber("✓")} Revoked trust for workspace: ${config.cwd}`);
+      return 0;
+    }
+    trustWorkspace(config.cwd, config.globalConfigPath);
+    writeOut(`${c.emerald("✓")} Trusted workspace: ${config.cwd}`);
+    return 0;
+  }
+
+  // Interactive workspace trust gate when an untrusted repository defines sensitive project settings.
+  if (
+    config.untrustedWorkspaceItems &&
+    config.untrustedWorkspaceItems.length > 0 &&
+    parsed.command !== "help" &&
+    parsed.command !== "update"
+  ) {
+    const itemsList = config.untrustedWorkspaceItems.join(", ");
+    if (
+      (parsed.command === "repl" || parsed.command === "mini") &&
+      stdin.isTTY &&
+      stdout.isTTY &&
+      !opts.writeOut &&
+      !parsed.json &&
+      !parsed.eventsJson
+    ) {
+      const decision = await interactiveConfirmBar(
+        `Untrusted workspace (${config.cwd}) defines sensitive project settings: ${itemsList}. Trust this workspace?`,
+      );
+      if (decision === "always") {
+        trustWorkspace(config.cwd, config.globalConfigPath);
+        config = resolveConfig({
+          cwd: opts.cwd,
+          env: opts.env,
+          globalConfigPath: opts.globalConfigPath,
+          cli: parsed.cliConfig,
+          trustWorkspace: true,
+        });
+      } else if (decision === "yes") {
+        config = resolveConfig({
+          cwd: opts.cwd,
+          env: opts.env,
+          globalConfigPath: opts.globalConfigPath,
+          cli: parsed.cliConfig,
+          trustWorkspace: true,
+        });
+      }
+    } else if (!parsed.json && !parsed.eventsJson) {
+      writeErr(
+        `⚠ Untrusted workspace: skipped project ${itemsList}. Run 'aivo trust' or pass '--trust-workspace' to enable them.`,
+      );
+    }
   }
 
   // One-shot commands cannot prompt for a key or a prompt, so fail fast before network work.
@@ -642,6 +559,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  aivo -p \"<prompt>\"            Alias for `aivo run`",
         "  aivo workflow \"<goal>\"        Execute a multi-stage Specialist Agent Team workflow",
         "  aivo teams                    List all 7 specialist Agent Teams (Full-Stack, Backend, Frontend, Android, Blender 3D, GameDev, Autopilot)",
+        "  aivo config [key value]       Inspect or update persistent AivoCode configuration",
+        "  aivo trust [list|revoke]      Manage Workspace Trust for project hooks, plugins, MCP & LSP",
         "  aivo models [--tools|--free]  List live AivoKey models, prices & capabilities",
         "  aivo status                   Inspect live AivoKey balance, free tokens & plan quota",
         "  aivo doctor                   Verify AivoKey gateway connectivity, key & model setup",
@@ -659,7 +578,11 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "",
         c.bold("Flags:"),
         `  -m, --model <id>              Canonical model ID (default: ${DEFAULT_MODEL})`,
-        "  --fast-model <id>             Fast model for explore subagents",
+        "  --fast-model, --subagent-model <id>  Fast model for explore subagents",
+        "  --architect-model <id>        Model for Team Stage 1 Architect role",
+        "  --builder-model <id>          Model for Team Stage 2 Builder role",
+        "  --reviewer-model <id>         Model for QA / Automated Review-Fix gate",
+        "  --strategy <auto|subagent-driven|native|ask>  Workflow execution strategy",
         "  -t, --team <id>               Specialist team (fullstack|backend|frontend|android|blender3d|gamedev|autopilot)",
         "  --wire <chat|messages|responses> Protocol wire (default: chat)",
         "  --effort <off|minimal..max>   Reasoning effort level (default: off for instant streaming)",
@@ -668,7 +591,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "                                OS/path sandbox policy (default: workspace)",
         "  --network <allow|deny>        Allow/deny network for permissions and shell sandbox",
         "  --allow-outside-workspace     Allow read/write outside the workspace without asking",
-        "  --no-worktrees                Disable per-subagent git worktree isolation",
+        "  --trust-workspace             Trust workspace .aivokey.json / plugins / hooks for this run",
+        "  --worktrees / --no-worktrees  Enable/disable per-subagent git worktree isolation",
         "  --mini                        Use inline terminal mode instead of TUI Studio",
         "  --base-url <url>              AivoKey gateway URL (default: https://api.aivokey.dev)",
         "  --api-key <key>               AivoKey API key (or set AIVOKEY_API_KEY)",
@@ -677,6 +601,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  --json                        Machine-readable final result for one-shot runs",
         "  --events-json                 Newline-delimited JSON event stream (headless/CI)",
         "  --full-output                 Include full tool output in --events-json",
+        "  --trace <path>                Write JSONL execution trace to file",
+        "  --metrics-json / --metrics-prom  Print collected metrics after run",
       ].join("\n"),
     );
     return 0;
@@ -791,6 +717,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       cwd: config.cwd,
       servers: config.lspServers,
       envAllow: config.permissions?.env,
+      allowWorkspaceBinaries: Boolean(config.workspaceTrusted),
     });
     try {
       const restartMatch = parsed.prompt.match(/^restart(?:\s+(.+))?$/i);
@@ -814,12 +741,15 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       config: config.hooks,
       envAllow: config.permissions?.env,
     });
+    const customCommands = loadCustomCommands(config.cwd, {
+      includeWorkspace: Boolean(config.workspaceTrusted),
+    });
     if (parsed.json) {
       writeOut(
         JSON.stringify(
           {
             hooks: config.hooks ?? {},
-            customCommands: loadCustomCommands(config.cwd).map((command) => ({
+            customCommands: customCommands.map((command) => ({
               name: command.name,
               description: command.description,
               scope: command.scope,
@@ -831,11 +761,10 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       );
     } else {
       writeOut(runner.formatStatus());
-      const commands = loadCustomCommands(config.cwd);
-      if (commands.length > 0) {
+      if (customCommands.length > 0) {
         writeOut("");
         writeOut(
-          `Custom commands: ${commands.map((command) => `/${command.name}`).join(", ")}`,
+          `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}`,
         );
       }
     }
@@ -845,7 +774,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   if (parsed.command === "plugins") {
     const runtime = new PluginRuntime({
       cwd: config.cwd,
-      onNotice: (message) => writeOut(message),
+      allowWorkspacePlugins: Boolean(config.workspaceTrusted),
+      onNotice: (message) => (parsed.json ? writeErr(message) : writeOut(message)),
     });
     await runtime.ensureLoaded();
     if (parsed.json) {
@@ -858,6 +788,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
               event: hook.event,
               matcher: hook.matcher,
             })),
+            skippedWorkspacePlugins: runtime.skippedWorkspacePlugins,
             errors: runtime.errors,
           },
           null,
@@ -866,6 +797,25 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       );
     } else {
       writeOut(runtime.formatStatus());
+    }
+    return 0;
+  }
+
+  if (parsed.command === "sessions") {
+    const sessionStore = new SessionStore();
+    const list = sessionStore.listSessions(15);
+    if (list.length === 0) {
+      writeOut("No saved sessions found.");
+    } else if (parsed.json) {
+      writeOut(JSON.stringify({ sessions: list, current: parsed.sessionId ?? null }, null, 2));
+    } else {
+      for (const s of list) {
+        writeOut(
+          `${c.cyan(sanitizeTerminalText(s.id))}  [${c.emerald(sanitizeTerminalText(s.model))}]  msgs=${s.messageCount}  cost=${formatMicroUsd(BigInt(s.totalCostMicro || "0"))}  ${c.slate(s.updatedAt)}`,
+        );
+      }
+      writeOut("");
+      writeOut(c.slate("Resume: aivo -c (most recent)  ·  aivo -s <id> (specific)  ·  inside the TUI: Ctrl+R or /sessions"));
     }
     return 0;
   }
@@ -891,7 +841,9 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     const { readTraceFile, formatTraceSummary } = await import("./telemetry-cli.js");
     if (parsed.command === "metrics") {
       const { globalMetrics } = await import("./telemetry.js");
-      writeOut(parsed.json ? JSON.stringify(globalMetrics.toJSON(), null, 2) : globalMetrics.toPrometheus());
+      const combined = loadPersistedMetrics();
+      combined.mergeFromJSON(globalMetrics.toJSON());
+      writeOut(parsed.json ? JSON.stringify(combined.toJSON(), null, 2) : combined.toPrometheus());
       return 0;
     }
     const tracePath = parsed.prompt.trim();
@@ -926,6 +878,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
 
     let loginCatalog: AivoModelInfo[] = DEFAULT_AIVOKEY_CATALOG;
     let loginKeyStatus = null as KeyInspectStatus | null;
+    let loginKeyErr: string | null = null;
     await Promise.all([
       fetchModels(config.baseUrl, fetchFn)
         .then((m) => {
@@ -936,7 +889,9 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         .then((k) => {
           loginKeyStatus = k;
         })
-        .catch(() => {}),
+        .catch((err) => {
+          loginKeyErr = err instanceof Error ? err.message : String(err);
+        }),
     ]);
 
     const eligible = filterEligibleModelsForAccount(loginCatalog, loginKeyStatus, {
@@ -955,9 +910,15 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     let chosenSubEffort: ReasoningEffort = "low";
 
     if (stdin.isTTY && stdout.isTTY && !opts.writeOut) {
-      writeOut(
-        `\n${c.emerald("✓")} Verified AivoKey Account: ${loginKeyStatus ? sanitizeTerminalText(formatKeyStatusSummary(loginKeyStatus)) : "Connected"}`,
-      );
+      if (loginKeyStatus) {
+        writeOut(
+          `\n${c.emerald("✓")} Verified AivoKey Account: ${sanitizeTerminalText(formatKeyStatusSummary(loginKeyStatus))}`,
+        );
+      } else {
+        writeOut(
+          `\n${c.amber("⚠")} Could not verify API key against gateway${loginKeyErr ? ` (${sanitizeTerminalText(loginKeyErr)})` : ""}. Proceeding with offline defaults.`,
+        );
+      }
       writeOut(
         `  ${c.cyan("◆")} Detected ${c.bold(String(eligible.length))} eligible models for your account (${loginKeyStatus?.mode === "plan" && !loginKeyStatus.fallbackEnabled ? "Plan-filtered" : "All active models"}).\n`,
       );
@@ -1107,6 +1068,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       cwd: config.cwd,
       servers: config.lspServers,
       envAllow: config.permissions?.env,
+      allowWorkspaceBinaries: Boolean(config.workspaceTrusted),
     });
     const lspStatuses = doctorLsp.getStatuses();
     doctorLsp.dispose();
@@ -1152,29 +1114,32 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     if (recent) initialSession = sessionStore.loadSession(recent.id) ?? undefined;
   }
 
-  if (parsed.command === "sessions") {
-    const list = sessionStore.listSessions(15);
-    if (list.length === 0) {
-      writeOut("No saved sessions found.");
-    } else if (parsed.json) {
-      writeOut(JSON.stringify({ sessions: list, current: parsed.sessionId ?? null }, null, 2));
-    } else {
-      for (const s of list) {
-        writeOut(
-          `${c.cyan(s.id)}  [${c.emerald(s.model)}]  msgs=${s.messageCount}  cost=${formatMicroUsd(BigInt(s.totalCostMicro || "0"))}  ${c.slate(s.updatedAt)}`,
-        );
-      }
-      writeOut("");
-      writeOut(c.slate("Resume: aivo -c (most recent)  ·  aivo -s <id> (specific)  ·  inside the TUI: Ctrl+R or /sessions"));
-    }
-    return 0;
-  }
-
   let inThinkingBlock = false;
   let thinkingStartMs = 0;
+  let streamedAnyText = false;
   const turnSpinner = new TerminalSpinner();
   const textSanitizer = createTerminalSanitizer();
   const reasoningSanitizer = createTerminalSanitizer();
+  const closeThinkingBlock = () => {
+    if (!inThinkingBlock) return;
+    const tail = reasoningSanitizer.flush();
+    if (tail) {
+      process.stderr.write(c.dim(tail.replace(/\n/g, `\n${c.slate("│ ")}`)));
+    }
+    const secs = ((Date.now() - thinkingStartMs) / 1000).toFixed(1);
+    process.stderr.write(
+      `\n${c.slate(`╰─ Thought for ${secs}s ───────────────────────────────────────`)}\n\n`,
+    );
+    inThinkingBlock = false;
+  };
+  const flushTextStream = () => {
+    closeThinkingBlock();
+    const tail = textSanitizer.flush();
+    if (tail && !parsed.json && !emitEvent) {
+      streamedAnyText = true;
+      process.stdout.write(tail);
+    }
+  };
   const emitEvent = parsed.eventsJson
     ? createJsonlEventSink((line) => writeOut(line.replace(/\n$/, "")))
     : null;
@@ -1186,11 +1151,13 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     jsonlPath: parsed.tracePath,
   });
 
+  const isEphemeralCommand = parsed.command === "status" || parsed.command === "config";
   const agent = new AivoAgent({
     config,
     catalog,
     sessionStore,
     session: initialSession,
+    ephemeralSession: isEphemeralCommand,
     fetchFn,
     tracer,
     callbacks: {
@@ -1207,7 +1174,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           inThinkingBlock = true;
           thinkingStartMs = Date.now();
           process.stderr.write(
-            `\n${c.slate(`╭─ 💭 Thinking (${config.reasoningEffort}) ──────────────────────────────`)}\n${c.slate("│ ")}`,
+            `\n${c.slate(`╭─ 💭 Thinking (${agent.config.reasoningEffort}) ──────────────────────────────`)}\n${c.slate("│ ")}`,
           );
         }
         const formatted = safe.replace(/\n/g, `\n${c.slate("│ ")}`);
@@ -1220,15 +1187,12 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         }
         if (parsed.json) return;
         turnSpinner.stop();
-        if (inThinkingBlock) {
-          const secs = ((Date.now() - thinkingStartMs) / 1000).toFixed(1);
-          process.stderr.write(
-            `\n${c.slate(`╰─ Thought for ${secs}s ───────────────────────────────────────`)}\n\n`,
-          );
-          inThinkingBlock = false;
-        }
+        closeThinkingBlock();
         const safe = textSanitizer.push(d);
-        if (safe) process.stdout.write(safe);
+        if (safe) {
+          streamedAnyText = true;
+          process.stdout.write(safe);
+        }
       },
       onToolCall: (name, args) => {
         if (emitEvent) {
@@ -1237,15 +1201,14 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         }
         if (parsed.json) return;
         turnSpinner.stop();
-        if (inThinkingBlock) {
-          const secs = ((Date.now() - thinkingStartMs) / 1000).toFixed(1);
-          process.stderr.write(
-            `\n${c.slate(`╰─ Thought for ${secs}s ───────────────────────────────────────`)}\n`,
-          );
-          inThinkingBlock = false;
-        }
+        closeThinkingBlock();
         turnSpinner.start(`Running ${name}...`);
         void args;
+      },
+      onTodoUpdate: (todos) => {
+        if (emitEvent) {
+          emitEvent(todoEvent(todos));
+        }
       },
       onToolCallProgress: (target, bytes, lines, preview) => {
         if (emitEvent) {
@@ -1339,50 +1302,72 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
 
   if (parsed.command === "status") {
     writeOut(formatDetailedStatus(agent, keyStatus));
+    agent.dispose();
     return 0;
   }
 
   if (parsed.command === "config") {
     const { handleSlashCommand } = await import("./repl.js");
     const cleanArg = parsed.prompt.replace(/^set\s+/i, "").trim();
-    const res = await handleSlashCommand(
-      cleanArg ? `/config ${cleanArg}` : "/config",
-      agent,
-      keyStatus,
-      fetchFn,
-      false,
-    );
-    writeOut(res.output);
-    return 0;
+    try {
+      const res = await handleSlashCommand(
+        cleanArg ? `/config ${cleanArg}` : "/config",
+        agent,
+        keyStatus,
+        fetchFn,
+        false,
+      );
+      writeOut(res.output);
+      return 0;
+    } finally {
+      agent.dispose();
+    }
   }
 
   if (parsed.command === "workflow") {
     if (!parsed.prompt.trim()) {
       writeOut('Usage: aivo workflow "<goal>" [--team <id>]');
+      agent.dispose();
       return 1;
     }
     if (!config.apiKey) {
       writeOut(
         "Error: AIVOKEY_API_KEY is not set. Run `aivo login <sk-aivo_...>` or pass `--api-key`.",
       );
+      agent.dispose();
       return 1;
     }
-    const out = await agent.executeTeamWorkflow(parsed.prompt, config.team);
-    agent.backgroundJobs.stopAll();
-    agent.dispose();
-    writeOut(out);
-    return 0;
+    try {
+      const out = await agent.executeTeamWorkflow(parsed.prompt, config.team);
+      flushTextStream();
+      if (parsed.json) {
+        writeOut(JSON.stringify({ sessionId: agent.session.id, text: out }));
+      } else if (opts.writeOut || !streamedAnyText) {
+        writeOut(out);
+      } else {
+        writeOut("");
+      }
+      return 0;
+    } finally {
+      turnSpinner.stop();
+      closeThinkingBlock();
+      persistMetricsSnapshot(agent.metrics);
+      agent.backgroundJobs.stopAll();
+      agent.dispose();
+    }
   }
 
   if (parsed.command === "run") {
     if (!parsed.prompt.trim()) {
       writeOut('Usage: aivo run "<prompt>" (or aivo -p "<prompt>")');
+      agent.dispose();
       return 1;
     }
     if (!config.apiKey) {
       writeOut(
         "Error: AIVOKEY_API_KEY is not set. Run `aivo login <sk-aivo_...>` or pass `--api-key`.",
       );
+      agent.dispose();
       return 1;
     }
     const agentT0 = Date.now();
@@ -1393,61 +1378,68 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       model: agent.config.model,
       cwd: agent.config.cwd,
     });
-    let res;
     try {
-      res = await agent.runUserPrompt(parsed.prompt);
-    } catch (err) {
-      emitEvent?.({
-        type: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-      throw err;
-    }
-    const agentTimeMs = Math.max(1, Date.now() - agentT0);
-    emitEvent?.({
-      type: "result",
-      text: res.finalText,
-      steps: res.steps,
-      usage: {
-        inputTokens: res.turnUsage.inputTokens,
-        outputTokens: res.turnUsage.outputTokens,
-        cacheReadTokens: res.turnUsage.cacheReadTokens,
-        cacheWriteTokens: res.turnUsage.cacheWriteTokens,
-      },
-      costMicro: res.turnCostMicro.toString(),
-      cacheSavedMicro: res.turnCacheSavedMicro.toString(),
-      elapsedMs: Date.now() - streamStartMs,
-    });
-    if (parsed.json && !parsed.eventsJson) {
-      writeOut(
-        JSON.stringify({
-          sessionId: agent.session.id,
-          model: agent.config.model,
-          text: res.finalText,
-          steps: res.steps,
-          agentTimeMs,
-          usage: res.turnUsage,
-          costMicro: res.turnCostMicro.toString(),
-          cacheSavedMicro: res.turnCacheSavedMicro.toString(),
-        }),
-      );
-    } else if (!parsed.eventsJson) {
-      writeOut("");
-    }
-    if (parsed.metricsProm || parsed.metricsJson) {
-      const metrics = agent.metrics;
-      if (parsed.metricsJson) {
-        writeOut(JSON.stringify(metrics.toJSON(), null, 2));
-      } else {
-        writeOut(metrics.toPrometheus());
+      let res;
+      try {
+        res = await agent.runUserPrompt(parsed.prompt);
+      } catch (err) {
+        emitEvent?.({
+          type: "error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
       }
+      flushTextStream();
+      const agentTimeMs = Math.max(1, Date.now() - agentT0);
+      emitEvent?.({
+        type: "result",
+        text: res.finalText,
+        steps: res.steps,
+        usage: {
+          inputTokens: res.turnUsage.inputTokens,
+          outputTokens: res.turnUsage.outputTokens,
+          cacheReadTokens: res.turnUsage.cacheReadTokens,
+          cacheWriteTokens: res.turnUsage.cacheWriteTokens,
+        },
+        costMicro: res.turnCostMicro.toString(),
+        cacheSavedMicro: res.turnCacheSavedMicro.toString(),
+        elapsedMs: Date.now() - streamStartMs,
+      });
+      if (parsed.json && !parsed.eventsJson) {
+        writeOut(
+          JSON.stringify({
+            sessionId: agent.session.id,
+            model: agent.config.model,
+            text: res.finalText,
+            steps: res.steps,
+            agentTimeMs,
+            usage: res.turnUsage,
+            costMicro: res.turnCostMicro.toString(),
+            cacheSavedMicro: res.turnCacheSavedMicro.toString(),
+          }),
+        );
+      } else if (!parsed.eventsJson) {
+        writeOut("");
+      }
+      if (parsed.metricsProm || parsed.metricsJson) {
+        const metrics = agent.metrics;
+        if (parsed.metricsJson) {
+          writeOut(JSON.stringify(metrics.toJSON(), null, 2));
+        } else {
+          writeOut(metrics.toPrometheus());
+        }
+      }
+      if (parsed.tracePath) {
+        writeErr(`Trace written to ${parsed.tracePath} (${agent.tracer.listSpans().length} spans)`);
+      }
+      return 0;
+    } finally {
+      turnSpinner.stop();
+      closeThinkingBlock();
+      persistMetricsSnapshot(agent.metrics);
+      agent.backgroundJobs.stopAll();
+      agent.dispose();
     }
-    if (parsed.tracePath) {
-      writeErr(`Trace written to ${parsed.tracePath} (${agent.tracer.listSpans().length} spans)`);
-    }
-    agent.backgroundJobs.stopAll();
-    agent.dispose();
-    return 0;
   }
 
   const updateNotice = await maybeUpdateNotice(parsed, {
@@ -1466,16 +1458,21 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       return 1;
     }
     if (updateNotice) writeErr(c.amber(`◆ ${updateNotice}`));
-    await startInteractiveRepl(
-      agent,
-      keyStatus,
-      fetchFn,
-      (label) => turnSpinner.start(label),
-      () => turnSpinner.stop(),
-    );
-    agent.backgroundJobs.stopAll();
-    agent.dispose();
-    return 0;
+    try {
+      await startInteractiveRepl(
+        agent,
+        keyStatus,
+        fetchFn,
+        (label) => turnSpinner.start(label),
+        () => turnSpinner.stop(),
+      );
+      return 0;
+    } finally {
+      turnSpinner.stop();
+      persistMetricsSnapshot(agent.metrics);
+      agent.backgroundJobs.stopAll();
+      agent.dispose();
+    }
   }
 
   if (parsed.command === "repl" && (!stdin.isTTY || !stdout.isTTY)) {
@@ -1490,13 +1487,19 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   const noKeyNotice = !config.apiKey
     ? "No AivoKey API key configured. Run `aivo login <key>` or use /login inside the TUI."
     : null;
-  await startFullScreenTui(
-    agent,
-    keyStatus,
-    fetchFn,
-    parsed.prompt,
-    [noKeyNotice, updateNotice].filter(Boolean).join(" · ") || null,
-  );
-  agent.dispose();
-  return 0;
+  try {
+    await startFullScreenTui(
+      agent,
+      keyStatus,
+      fetchFn,
+      parsed.prompt,
+      [noKeyNotice, updateNotice].filter(Boolean).join(" · ") || null,
+    );
+    return 0;
+  } finally {
+    turnSpinner.stop();
+    persistMetricsSnapshot(agent.metrics);
+    agent.backgroundJobs.stopAll();
+    agent.dispose();
+  }
 }

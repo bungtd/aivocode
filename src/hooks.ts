@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { buildChildEnv } from "./env-utils.js";
+import { killProcessTree } from "./shared/process-tree.js";
 import type { PermissionMode } from "./config.js";
 
 export type HookEvent =
@@ -57,12 +58,6 @@ export interface HookResult {
   additionalContext: string[];
   warnings: string[];
 }
-
-const EMPTY_RESULT: HookResult = {
-  blocked: false,
-  additionalContext: [],
-  warnings: [],
-};
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;
@@ -168,7 +163,8 @@ export class HookRunner {
       try {
         return new RegExp(hook.matcher).test(toolName);
       } catch {
-        return true;
+        this.opts.onWarning?.(`Invalid ${event} plugin hook matcher regex: '${hook.matcher}'`);
+        return false;
       }
     });
   }
@@ -194,7 +190,8 @@ export class HookRunner {
       try {
         return new RegExp(hook.matcher).test(toolName);
       } catch {
-        return true;
+        this.opts.onWarning?.(`Invalid ${event} hook matcher regex: '${hook.matcher}'`);
+        return false;
       }
     });
   }
@@ -202,7 +199,9 @@ export class HookRunner {
   async run(event: HookEvent, payload: HookRunPayload): Promise<HookResult> {
     const handlers = this.matchingProgrammatic(event, payload.tool?.name);
     const hooks = this.matchingHooks(event, payload.tool?.name);
-    if (handlers.length === 0 && hooks.length === 0) return { ...EMPTY_RESULT };
+    if (handlers.length === 0 && hooks.length === 0) {
+      return { blocked: false, additionalContext: [], warnings: [] };
+    }
 
     const merged: HookResult = {
       blocked: false,
@@ -211,10 +210,12 @@ export class HookRunner {
       args: undefined,
     };
 
+    let currentPayload: HookRunPayload = payload;
+
     // In-process plugin hooks first: they are cheap and can short-circuit.
     for (const handler of handlers) {
       try {
-        const raw = await handler.handler(payload);
+        const raw = await handler.handler(currentPayload);
         if (typeof raw !== "object" || raw === null) continue;
         const row = raw as Record<string, unknown>;
         const contextRaw = row.additionalContext ?? row.additional_context;
@@ -229,11 +230,26 @@ export class HookRunner {
           typeof row.args === "object" && row.args !== null && !Array.isArray(row.args)
             ? (row.args as Record<string, unknown>)
             : undefined;
-        if (replacementArgs) merged.args = replacementArgs;
-        const block = typeof row.block === "string" ? row.block : undefined;
-        if (block) {
+        if (replacementArgs) {
+          merged.args = replacementArgs;
+          if (currentPayload.tool) {
+            currentPayload = {
+              ...currentPayload,
+              tool: { ...currentPayload.tool, args: replacementArgs },
+            };
+          }
+        }
+        const blockReason =
+          typeof row.block === "string"
+            ? row.block
+            : row.blocked === true
+              ? typeof row.reason === "string" && row.reason.trim()
+                ? row.reason
+                : `blocked by ${event} plugin hook`
+              : undefined;
+        if (blockReason) {
           merged.blocked = true;
-          merged.reason = block;
+          merged.reason = blockReason;
           for (const warning of merged.warnings) this.opts.onWarning?.(warning);
           return merged;
         }
@@ -249,22 +265,29 @@ export class HookRunner {
       return merged;
     }
 
-    const input = JSON.stringify({
-      event,
-      sessionId: payload.sessionId,
-      cwd: payload.cwd,
-      mode: payload.mode,
-      tool: payload.tool,
-      prompt: payload.prompt,
-      result: payload.result,
-      stopReason: payload.stopReason,
-    });
-
     for (const hook of hooks) {
+      const input = JSON.stringify({
+        event,
+        sessionId: currentPayload.sessionId,
+        cwd: currentPayload.cwd,
+        mode: currentPayload.mode,
+        tool: currentPayload.tool,
+        prompt: currentPayload.prompt,
+        result: currentPayload.result,
+        stopReason: currentPayload.stopReason,
+      });
       const outcome = await this.runOne(event, hook, input);
       merged.additionalContext.push(...outcome.additionalContext);
       merged.warnings.push(...outcome.warnings);
-      if (outcome.args) merged.args = outcome.args;
+      if (outcome.args) {
+        merged.args = outcome.args;
+        if (currentPayload.tool) {
+          currentPayload = {
+            ...currentPayload,
+            tool: { ...currentPayload.tool, args: outcome.args },
+          };
+        }
+      }
       if (outcome.blocked) {
         merged.blocked = true;
         merged.reason = outcome.reason ?? `blocked by ${event} hook`;
@@ -315,20 +338,10 @@ export class HookRunner {
       };
 
       timer = setTimeout(() => {
-        try {
-          if (process.platform === "win32" && child.pid) {
-            spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-              stdio: "ignore",
-              windowsHide: true,
-            });
-          } else {
-            child.kill("SIGKILL");
-          }
-        } catch {
-          child.kill();
-        }
+        killProcessTree(child);
         finish({
-          ...EMPTY_RESULT,
+          blocked: false,
+          additionalContext: [],
           warnings: [`${event} hook timed out after ${timeoutMs}ms: ${hook.command}`],
         });
       }, timeoutMs);
@@ -345,7 +358,8 @@ export class HookRunner {
 
       child.on("error", (err) => {
         finish({
-          ...EMPTY_RESULT,
+          blocked: false,
+          additionalContext: [],
           warnings: [`${event} hook failed to start: ${err.message}`],
         });
       });
@@ -370,7 +384,7 @@ export class HookRunner {
 
         if (code !== 0) {
           finish({
-            ...EMPTY_RESULT,
+            blocked: false,
             args: parsed.args,
             additionalContext: parsed.additionalContext,
             warnings: [
@@ -431,14 +445,27 @@ interface ParsedHookOutput {
 function parseHookOutput(stdout: string): ParsedHookOutput {
   const trimmed = stdout.trim();
   if (!trimmed) return { json: false, additionalContext: [] };
-  const candidates = [trimmed];
-  // Hooks may print log lines before/between JSON; try the last JSON object.
-  const lastBrace = trimmed.lastIndexOf("{");
-  if (lastBrace > 0) candidates.push(trimmed.slice(lastBrace));
+  const candidates: string[] = [trimmed];
+  // Hooks may emit log lines before a JSON object (possibly containing nested `{}`).
+  // Scan trailing lines and `{` offsets from the start of each line so nested JSON parses cleanly.
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const tail = lines.slice(i).join("\n").trim();
+    if (tail.startsWith("{") && tail !== trimmed) {
+      candidates.push(tail);
+    }
+  }
+  let braceIdx = trimmed.lastIndexOf("{");
+  let attempts = 0;
+  while (braceIdx > 0 && attempts < 16) {
+    candidates.push(trimmed.slice(braceIdx));
+    braceIdx = trimmed.lastIndexOf("{", braceIdx - 1);
+    attempts++;
+  }
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as Record<string, unknown>;
-      if (typeof parsed !== "object" || parsed === null) continue;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
       const decision =
         typeof parsed.decision === "string" ? parsed.decision.toLowerCase() : undefined;
       const reason = typeof parsed.reason === "string" ? parsed.reason : undefined;
@@ -530,25 +557,33 @@ function readCommandDir(dir: string, scope: "workspace" | "user"): CustomCommand
 }
 
 /**
- * Discovers custom slash commands from `.aivokey/commands` (workspace) and
- * `~/.aivokey/commands` (user). Workspace definitions win on name collisions.
+ * Discovers custom slash commands from `.aivokey/commands` (workspace, when trusted)
+ * and `~/.aivokey/commands` (user). Workspace definitions win on name collisions
+ * when `includeWorkspace` is enabled.
  */
-export function loadCustomCommands(cwd: string): CustomCommand[] {
+export function loadCustomCommands(
+  cwd: string,
+  options: { includeWorkspace?: boolean } = {},
+): CustomCommand[] {
   const userCommands = readCommandDir(join(homedir(), ".aivokey", "commands"), "user");
-  const workspaceCommands = readCommandDir(join(cwd, ".aivokey", "commands"), "workspace");
+  const workspaceCommands =
+    options.includeWorkspace === false
+      ? []
+      : readCommandDir(join(cwd, ".aivokey", "commands"), "workspace");
   const byName = new Map<string, CustomCommand>();
   for (const command of userCommands) byName.set(command.name, command);
   for (const command of workspaceCommands) byName.set(command.name, command);
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** Expands `$ARGUMENTS` (and `$1`..`$9`) in a custom command template. */
+/** Expands `$ARGUMENTS` (and `$1`..`$9`) in a custom command template in a single pass. */
 export function renderCustomCommand(command: CustomCommand, rawArguments: string): string {
   const args = rawArguments.trim();
   const positional = args.length > 0 ? args.split(/\s+/) : [];
-  return command.template
-    .replace(/\$ARGUMENTS\b/g, args)
-    .replace(/\$([1-9])\b/g, (_match, index: string) => positional[Number(index) - 1] ?? "");
+  return command.template.replace(/\$(?:ARGUMENTS|([1-9]))\b/g, (_match, index?: string) => {
+    if (index) return positional[Number(index) - 1] ?? "";
+    return args;
+  });
 }
 
 export function findCustomCommand(

@@ -1,19 +1,30 @@
 import { realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
- * Resolves symlinks for an existing path (or its nearest existing parent) so a symlink
- * inside the workspace cannot be used to read/write outside it unnoticed.
+ * Resolves symlinks for an existing path (or its nearest existing ancestor) so a
+ * symlink anywhere inside the workspace cannot be used to read/write outside it
+ * unnoticed — even through multiple non-existent subdirectories — and symlinked
+ * workspace roots (e.g. macOS `/tmp` -> `/private/tmp`) remain consistent.
  */
 export function policyRealPath(target: string): string {
   const abs = resolve(target);
   try {
     return realpathSync.native(abs);
   } catch {
-    try {
-      return join(realpathSync.native(dirname(abs)), basename(abs));
-    } catch {
-      return abs;
+    const trailing: string[] = [];
+    let cursor = abs;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) return abs;
+      trailing.push(basename(cursor));
+      cursor = parent;
+      try {
+        const realAncestor = realpathSync.native(cursor);
+        return trailing.length > 0 ? join(realAncestor, ...trailing.reverse()) : realAncestor;
+      } catch {
+        // Keep walking upward until an existing ancestor is found.
+      }
     }
   }
 }
@@ -21,7 +32,9 @@ export function policyRealPath(target: string): string {
 /** True when `target` resolves to the same path as `root` or lives beneath it. */
 export function isPathInside(root: string, target: string): boolean {
   const rel = relative(policyRealPath(root), policyRealPath(target));
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  if (rel === "") return true;
+  if (isAbsolute(rel)) return false;
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !rel.startsWith("..\\");
 }
 
 /** Normalized workspace-relative path using forward slashes (or "." for the root). */

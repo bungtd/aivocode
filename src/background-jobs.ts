@@ -1,9 +1,12 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { writeFileAtomic } from "./fs-util.js";
 import { buildChildEnv } from "./env-utils.js";
+import type { ShellSandbox } from "./sandbox.js";
+import { killProcessTree } from "./shared/process-tree.js";
 
 export interface BackgroundJob {
   id: string;
@@ -16,7 +19,7 @@ export interface BackgroundJob {
   endedAt: string | null;
   detectedUrl: string | null;
   logs: string[];
-  /** Shell/args used to start the job, so it can be restarted after a crash. */
+  /** Informational shell binary used to start the job (restarts always re-apply current sandbox). */
   shellBin?: string;
   shellArgs?: string[];
 }
@@ -26,10 +29,17 @@ export interface BackgroundJobManagerOptions {
   dir?: string;
   /** Maximum persisted jobs retained on disk. Default 50. */
   maxJobs?: number;
+  /** Current session sandbox applied when restarting persisted jobs. */
+  sandbox?: ShellSandbox;
+  /** Current session env allowlist applied when restarting persisted jobs. */
+  envAllow?: string[];
 }
 
 const MAX_JOB_LOG_LINES = 500;
-const URL_REGEX = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+(?:\/[^\s"']*)?/i;
+// eslint-disable-next-line no-control-regex
+const ANSI_STRIP_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const URL_REGEX =
+  /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+(?:\/[^\s"'<>)\],.;]*)?/i;
 
 /** Default per-session background-job directory. */
 export function defaultBackgroundJobsDir(sessionId: string): string {
@@ -47,11 +57,15 @@ export class BackgroundJobManager {
   private disposed = false;
   private readonly dir: string | undefined;
   private readonly maxJobs: number;
+  private sandbox: ShellSandbox | undefined;
+  private envAllow: string[] | undefined;
 
   constructor(onUpdate?: () => void, options: BackgroundJobManagerOptions = {}) {
     this.onUpdate = onUpdate;
     this.dir = options.dir;
     this.maxJobs = Math.max(1, options.maxJobs ?? 50);
+    this.sandbox = options.sandbox;
+    this.envAllow = options.envAllow;
     if (this.dir) {
       try {
         mkdirSync(this.dir, { recursive: true });
@@ -61,6 +75,15 @@ export class BackgroundJobManager {
       }
     }
     BackgroundJobManager.activeManagers.add(this);
+  }
+
+  setPolicy(options: { sandbox?: ShellSandbox; envAllow?: string[] }): void {
+    this.sandbox = options.sandbox;
+    this.envAllow = options.envAllow;
+  }
+
+  getOnUpdate(): (() => void) | undefined {
+    return this.onUpdate;
   }
 
   private jobPath(id: string): string {
@@ -87,18 +110,36 @@ export class BackgroundJobManager {
     const restored: BackgroundJob[] = [];
     for (const name of entries) {
       try {
-        const raw = JSON.parse(readFileSync(join(this.dir, name), "utf8")) as BackgroundJob;
+        const raw = JSON.parse(readFileSync(join(this.dir, name), "utf8")) as Partial<BackgroundJob>;
         if (!raw?.id || typeof raw.command !== "string") continue;
-        // A job marked "running" cannot survive the process that hosted it.
-        if (raw.status === "running") {
-          raw.status = "lost";
-          raw.endedAt = raw.endedAt ?? new Date().toISOString();
-          raw.logs = [
-            ...(raw.logs ?? []),
+        const startedAt =
+          typeof raw.startedAt === "string" && raw.startedAt.length > 0
+            ? raw.startedAt
+            : new Date(0).toISOString();
+        const logs = Array.isArray(raw.logs)
+          ? raw.logs.filter((l): l is string => typeof l === "string")
+          : [];
+        const normalized: BackgroundJob = {
+          id: raw.id,
+          pid: typeof raw.pid === "number" ? raw.pid : null,
+          command: raw.command,
+          cwd: typeof raw.cwd === "string" ? raw.cwd : process.cwd(),
+          status: raw.status ?? "lost",
+          exitCode: typeof raw.exitCode === "number" ? raw.exitCode : null,
+          startedAt,
+          endedAt: typeof raw.endedAt === "string" ? raw.endedAt : null,
+          detectedUrl: typeof raw.detectedUrl === "string" ? raw.detectedUrl : null,
+          logs,
+        };
+        if (normalized.status === "running") {
+          normalized.status = "lost";
+          normalized.endedAt = normalized.endedAt ?? new Date().toISOString();
+          normalized.logs = [
+            ...normalized.logs,
             "[lost] Process ended with the previous AivoCode session; use /jobs restart <id> to relaunch.",
           ];
         }
-        restored.push({ ...raw, logs: raw.logs ?? [] });
+        restored.push(normalized);
       } catch {
         // Skip corrupt job files.
       }
@@ -109,6 +150,23 @@ export class BackgroundJobManager {
       this.jobs.set(job.id, job);
       const numeric = Number(job.id.replace(/[^0-9]/g, ""));
       if (Number.isFinite(numeric)) this.counter = Math.max(this.counter, numeric);
+    }
+    this.pruneDisk(kept);
+  }
+
+  private pruneRuntime(): void {
+    if (this.jobs.size <= this.maxJobs) return;
+    const all = [...this.jobs.values()];
+    const kept: BackgroundJob[] = [];
+    const overflow = all.length - this.maxJobs;
+    let dropped = 0;
+    for (const job of all) {
+      if (dropped < overflow && !this.procs.has(job.id)) {
+        this.jobs.delete(job.id);
+        dropped++;
+        continue;
+      }
+      kept.push(job);
     }
     this.pruneDisk(kept);
   }
@@ -133,18 +191,30 @@ export class BackgroundJobManager {
     }
   }
 
-  /** Relaunches a job that was lost when the previous process exited. */
+  /**
+   * Relaunches a job that was lost/exited in a previous process, re-applying the
+   * current session's sandbox and env policy instead of replaying stale disk args.
+   */
   restartJob(id: string): BackgroundJob | null {
     const job = this.jobs.get(id);
     if (!job) return null;
     if (job.status === "running") return job;
+    const isWin = process.platform === "win32";
+    const baseBin = isWin ? "powershell.exe" : "/bin/sh";
+    const baseArgs = isWin ? ["-NoProfile", "-Command", job.command] : ["-c", job.command];
+    const wrapped = this.sandbox
+      ? this.sandbox.wrap(job.command, baseBin, baseArgs, job.cwd)
+      : { bin: baseBin, args: baseArgs };
     const restarted = this.startJob({
       command: job.command,
       cwd: job.cwd,
-      shellBin: job.shellBin,
-      shellArgs: job.shellArgs,
+      shellBin: wrapped.bin,
+      shellArgs: wrapped.args,
+      env: buildChildEnv({
+        allow: this.envAllow,
+        extra: { CI: "true", GIT_TERMINAL_PROMPT: "0", TERM: "dumb" },
+      }),
     });
-    // Keep the old log for context, then point the record at the new process.
     restarted.logs.unshift(`[restart] ${new Date().toISOString()} relaunched ${job.id} (was ${job.status})`);
     this.persist(restarted);
     return restarted;
@@ -181,10 +251,8 @@ export class BackgroundJobManager {
 
     const child = spawn(shellBin, shellArgs, {
       cwd: input.cwd,
-      env: input.env ?? buildChildEnv(),
+      env: input.env ?? buildChildEnv({ allow: this.envAllow }),
       stdio: ["ignore", "pipe", "pipe"],
-      // POSIX: new process group so `killJob` can terminate grandchildren (npm/node/dev servers).
-      // `unref` + unreferenced stdio keep the CLI process itself from hanging after it exits.
       detached: process.platform !== "win32",
       windowsHide: true,
     });
@@ -210,36 +278,56 @@ export class BackgroundJobManager {
 
     this.jobs.set(id, job);
     this.procs.set(id, child);
+    this.pruneRuntime();
     this.persist(job);
     let lastPersistAt = Date.now();
 
-    const appendLines = (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      const lines = text.split(/\r?\n/).filter((l) => l.length > 0);
-      for (const l of lines) {
-        job.logs.push(l);
+    const makeStreamHandler = () => {
+      const decoder = new StringDecoder("utf8");
+      let remainder = "";
+      const pushLine = (line: string) => {
+        if (!line) return;
+        job.logs.push(line);
         if (!job.detectedUrl) {
-          const m = l.match(URL_REGEX);
+          const clean = line.replace(ANSI_STRIP_RE, "");
+          const m = clean.match(URL_REGEX);
           if (m?.[0]) {
             job.detectedUrl = m[0].replace("0.0.0.0", "127.0.0.1");
           }
         }
-      }
-      if (job.logs.length > MAX_JOB_LOG_LINES) {
-        job.logs.splice(0, job.logs.length - MAX_JOB_LOG_LINES);
-      }
-      // Coalesce log persistence so dev servers do not rewrite the file per line.
-      if (Date.now() - lastPersistAt > 1_000) {
-        lastPersistAt = Date.now();
-        this.persist(job);
-      }
-      this.onUpdate?.();
+      };
+      const flushFinal = () => {
+        remainder += decoder.end();
+        if (remainder.trim()) {
+          pushLine(remainder.replace(/\r$/, ""));
+          remainder = "";
+        }
+      };
+      const onData = (chunk: Buffer) => {
+        remainder += decoder.write(chunk);
+        const parts = remainder.split(/\r?\n/);
+        remainder = parts.pop() ?? "";
+        for (const line of parts) pushLine(line);
+        if (job.logs.length > MAX_JOB_LOG_LINES) {
+          job.logs.splice(0, job.logs.length - MAX_JOB_LOG_LINES);
+        }
+        if (Date.now() - lastPersistAt > 1_000) {
+          lastPersistAt = Date.now();
+          this.persist(job);
+        }
+        this.onUpdate?.();
+      };
+      return { onData, flushFinal };
     };
 
-    child.stdout?.on("data", appendLines);
-    child.stderr?.on("data", appendLines);
+    const outStream = makeStreamHandler();
+    const errStream = makeStreamHandler();
+    child.stdout?.on("data", outStream.onData);
+    child.stderr?.on("data", errStream.onData);
 
     child.on("error", (err) => {
+      outStream.flushFinal();
+      errStream.flushFinal();
       job.status = "error";
       job.endedAt = new Date().toISOString();
       job.logs.push(`[error] ${err.message}`);
@@ -249,6 +337,8 @@ export class BackgroundJobManager {
     });
 
     child.on("close", (code) => {
+      outStream.flushFinal();
+      errStream.flushFinal();
       if (job.status === "running") {
         job.status = "exited";
       }
@@ -280,31 +370,11 @@ export class BackgroundJobManager {
     const job = this.jobs.get(id);
     const proc = this.procs.get(id);
     if (!job) return false;
+    if (!proc && job.status !== "running") return false;
     job.status = "killed";
     job.endedAt = new Date().toISOString();
     if (proc) {
-      if (process.platform === "win32" && typeof job.pid === "number") {
-        try {
-          spawnSync("taskkill", ["/PID", String(job.pid), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-          });
-        } catch {
-          /* ignore */
-        }
-      } else if (typeof job.pid === "number") {
-        try {
-          // Negative PID targets the detached process group on POSIX.
-          process.kill(-job.pid, "SIGKILL");
-        } catch {
-          /* fall back to the direct child below */
-        }
-      }
-      try {
-        proc.kill();
-      } catch {
-        /* ignore */
-      }
+      killProcessTree(proc, { sync: true });
       this.procs.delete(id);
     }
     this.persist(job);

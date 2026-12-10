@@ -5,3 +5,6 @@ dist/
 *.log
 *.tgz
 .aivokey-tmp/
+.aivokey-sandbox-tmp/
+coverage/
+*.tsbuildinfo

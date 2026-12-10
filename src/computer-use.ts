@@ -1,9 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { exec } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildChildEnv } from "./env-utils.js";
+import { ensurePrivateDir } from "./fs-util.js";
+import { isPathInside, policyRealPath } from "./path-utils.js";
+import { quotePosixShellArg, quotePowerShellLiteral } from "./shared/process-tree.js";
 import { loadImageAttachment, type ImageAttachment } from "./vision.js";
 
 export type ComputerUseAction =
@@ -54,6 +59,21 @@ export interface ComputerUseDeps {
 }
 
 let activePreviewServer: { server: Server; port: number; rootDir: string } | null = null;
+let pendingPreviewStart: Promise<string> | null = null;
+const MAX_PREVIEW_FILE_BYTES = 20 * 1024 * 1024;
+const SAFE_OPEN_FILE_EXTS = new Set([
+  ".html",
+  ".htm",
+  ".svg",
+  ".pdf",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".txt",
+  ".md",
+]);
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -71,8 +91,15 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 export async function ensureLocalPreviewServer(rootDir: string): Promise<string> {
-  if (activePreviewServer && activePreviewServer.rootDir === rootDir) {
+  const canonicalRoot = policyRealPath(rootDir);
+  if (activePreviewServer && activePreviewServer.rootDir === canonicalRoot) {
     return `http://127.0.0.1:${activePreviewServer.port}/`;
+  }
+  if (pendingPreviewStart) {
+    await pendingPreviewStart.catch(() => {});
+    if (activePreviewServer && activePreviewServer.rootDir === canonicalRoot) {
+      return `http://127.0.0.1:${activePreviewServer.port}/`;
+    }
   }
   if (activePreviewServer) {
     try {
@@ -83,7 +110,7 @@ export async function ensureLocalPreviewServer(rootDir: string): Promise<string>
     activePreviewServer = null;
   }
 
-  return new Promise<string>((resolvePromise, rejectPromise) => {
+  const startPromise = new Promise<string>((resolvePromise, rejectPromise) => {
     const server = createServer((req, res) => {
       try {
         let urlPath: string;
@@ -95,16 +122,31 @@ export async function ensureLocalPreviewServer(rootDir: string): Promise<string>
           return;
         }
         const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
-        const filePath = resolve(rootDir, rel);
-        const relCheck = relative(resolve(rootDir), filePath);
-        if (relCheck.startsWith("..") || isAbsolute(relCheck)) {
+        if (rel.split(/[\\/]/).some((seg) => seg.startsWith("."))) {
           res.writeHead(403);
           res.end("Forbidden");
           return;
         }
-        if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+        const filePath = resolve(canonicalRoot, rel);
+        if (!isPathInside(canonicalRoot, filePath)) {
+          res.writeHead(403);
+          res.end("Forbidden");
+          return;
+        }
+        if (!existsSync(filePath)) {
           res.writeHead(404);
           res.end("Not found");
+          return;
+        }
+        const st = statSync(filePath);
+        if (!st.isFile()) {
+          res.writeHead(404);
+          res.end("Not found");
+          return;
+        }
+        if (st.size > MAX_PREVIEW_FILE_BYTES) {
+          res.writeHead(413);
+          res.end("File too large");
           return;
         }
         const ext = extname(filePath).toLowerCase();
@@ -124,10 +166,17 @@ export async function ensureLocalPreviewServer(rootDir: string): Promise<string>
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : 5173;
       server.unref();
-      activePreviewServer = { server, port, rootDir };
+      activePreviewServer = { server, port, rootDir: canonicalRoot };
       resolvePromise(`http://127.0.0.1:${port}/`);
     });
   });
+
+  pendingPreviewStart = startPromise;
+  try {
+    return await startPromise;
+  } finally {
+    if (pendingPreviewStart === startPromise) pendingPreviewStart = null;
+  }
 }
 
 /**
@@ -184,41 +233,62 @@ export function normalizeSendKeysExpression(raw: string): string {
     return SPECIAL_KEYS[lower]!;
   }
 
-  // Handle modifier combos like "Control+-", "Ctrl+0", "Ctrl+Shift+I", "Alt+F4"
+  // Handle modifier combos like "Control+-", "Ctrl++", "Ctrl+0", "Ctrl+Shift+I", "Alt+F4"
   if (/^(control|ctrl|alt|shift)\+/i.test(trimmed)) {
-    const parts = trimmed.split("+").map((p) => p.trim());
+    let rest = trimmed;
     let prefix = "";
-    let keyPart = "";
-    for (let i = 0; i < parts.length; i++) {
-      const p = parts[i]!.toLowerCase();
-      if (i < parts.length - 1) {
-        if (p === "control" || p === "ctrl") prefix += "^";
-        else if (p === "alt") prefix += "%";
-        else if (p === "shift") prefix += "+";
-      } else {
-        keyPart = SPECIAL_KEYS[p] ?? parts[i]!;
-      }
+    while (/^(control|ctrl|alt|shift)\+/i.test(rest)) {
+      const m = /^(control|ctrl|alt|shift)\+/i.exec(rest)!;
+      const mod = m[1]!.toLowerCase();
+      if (mod === "control" || mod === "ctrl") prefix += "^";
+      else if (mod === "alt") prefix += "%";
+      else if (mod === "shift") prefix += "+";
+      rest = rest.slice(m[0].length);
     }
+    const rawKey = rest.trim();
+    const keyLower = rawKey.toLowerCase();
+    const keyPart =
+      SPECIAL_KEYS[keyLower] ??
+      (rawKey ? rawKey.replace(/([+^%~(){}])/g, "{$1}") : "");
     return `${prefix}${keyPart}`;
   }
 
-  // Escape literal SendKeys special characters (+ ^ % ~ ( ) { }) when typing plain text
-  if (!trimmed.startsWith("{") && !trimmed.endsWith("}")) {
-    return trimmed.replace(/([+^%~(){}])/g, "{$1}");
+  // Only treat as pre-formatted SendKeys token when balanced `{NAME}`
+  if (/^\{[A-Za-z0-9_ ]+\}$/.test(trimmed)) {
+    return trimmed;
   }
-  return trimmed;
+  return trimmed.replace(/([+^%~(){}])/g, "{$1}");
 }
 
 /**
- * Resolves `http://`, `https://`, `file://`, or a workspace-relative `.html` path into a valid target URL.
+ * Resolves `http://`, `https://`, or a safe viewable file inside `cwd` into a target URL.
+ * Refuses executable extensions (.exe, .bat, .ps1, .app, etc.) and out-of-workspace file:// URLs.
  */
 export function resolveOpenUrlTarget(rawUrlOrPath: string, cwd: string = process.cwd()): string | null {
   const trimmed = rawUrlOrPath.trim();
   if (!trimmed) return null;
-  if (/^(https?|file):\/\//i.test(trimmed)) {
-    return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const abs = fileURLToPath(trimmed);
+      if (!isPathInside(cwd, abs)) return null;
+      if (!SAFE_OPEN_FILE_EXTS.has(extname(abs).toLowerCase())) return null;
+      return pathToFileURL(abs).href;
+    } catch {
+      return null;
+    }
   }
   const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(cwd, trimmed);
+  if (!isPathInside(cwd, abs)) return null;
+  if (!SAFE_OPEN_FILE_EXTS.has(extname(abs).toLowerCase())) return null;
   if (existsSync(abs) || /\.(html?|svg|pdf)$/i.test(trimmed)) {
     return pathToFileURL(abs).href;
   }
@@ -232,6 +302,8 @@ function defaultRunCommand(cmd: string, shell?: string): Promise<string> {
       {
         timeout: 20_000,
         maxBuffer: 4 * 1024 * 1024,
+        env: buildChildEnv(),
+        windowsHide: true,
         shell: shell ?? (process.platform === "win32" ? "powershell.exe" : "/bin/sh"),
       },
       (err, stdout, stderr) => {
@@ -245,9 +317,9 @@ function defaultRunCommand(cmd: string, shell?: string): Promise<string> {
   });
 }
 
-/** Quotes one POSIX shell argument (used for xdotool/osascript on macOS/Linux). */
+/** Quotes one POSIX shell argument (used for xdotool/osascript/open/browser on macOS/Linux). */
 function posixShellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+  return quotePosixShellArg(value);
 }
 
 const XDOTOOL_KEY_NAMES: Record<string, string> = {
@@ -405,13 +477,12 @@ export async function executeComputerUse(
     switch (input.action) {
       case "screenshot": {
         const dir = join(tmpdir(), "aivokey-cli-screenshots");
-        mkdirSync(dir, { recursive: true });
-        const outPath = join(dir, `screen-${Date.now()}.png`);
+        ensurePrivateDir(dir);
+        const outPath = join(dir, `screen-${Date.now()}-${randomBytes(3).toString("hex")}.png`);
+        let nativeResolutionNote = "";
 
         if (platform === "win32") {
-          const escaped = outPath.replace(/'/g, "''");
-          // Uses SetProcessDPIAware() so Windows 125%/150% DPI scaling never crops the right/bottom of the screen,
-          // and downscales to max 1280px width so the entire full screen fits in a crisp ~120KB PNG.
+          const psOutLiteral = quotePowerShellLiteral(outPath);
           const psScript = [
             WIN32_DPI_PREAMBLE,
             "Add-Type -AssemblyName System.Windows.Forms;",
@@ -430,30 +501,35 @@ export async function executeComputerUse(
             "  $gr.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic;",
             "  $gr.DrawImage($full, 0, 0, $maxW, $newH);",
             "  $gr.Dispose(); $full.Dispose();",
-            `  $resized.Save('${escaped}', [System.Drawing.Imaging.ImageFormat]::Png);`,
+            `  $resized.Save(${psOutLiteral}, [System.Drawing.Imaging.ImageFormat]::Png);`,
             "  $resized.Dispose();",
             "} else {",
-            `  $full.Save('${escaped}', [System.Drawing.Imaging.ImageFormat]::Png);`,
+            `  $full.Save(${psOutLiteral}, [System.Drawing.Imaging.ImageFormat]::Png);`,
             "  $full.Dispose();",
             "}",
-            `Write-Output '${escaped}'`,
+            `Write-Output ("NATIVE=" + $b.Width + "x" + $b.Height)`,
           ].join(" ");
-          await runCmd(psScript, "powershell.exe");
+          const psOut = await runCmd(psScript, "powershell.exe");
+          const mNative = /NATIVE=(\d+)x(\d+)/.exec(psOut);
+          if (mNative) {
+            nativeResolutionNote = ` (native screen ${mNative[1]}x${mNative[2]}; scale click coords from image space to native screen space)`;
+          }
         } else if (platform === "darwin") {
-          await runCmd(`screencapture -x "${outPath}"`);
+          await runCmd(`screencapture -x ${posixShellQuote(outPath)}`);
         } else {
-          await runCmd(`import -window root "${outPath}" || grim "${outPath}"`);
+          const q = posixShellQuote(outPath);
+          await runCmd(`import -window root ${q} || grim ${q}`);
         }
 
         try {
           const attachment = loadImageAttachment(outPath);
           return {
-            output: `Captured full-DPI desktop screenshot (${attachment.width}x${attachment.height}) at ${outPath}`,
+            output: `Captured full-DPI desktop screenshot (${attachment.width}x${attachment.height})${nativeResolutionNote} at ${outPath}`,
             screenshotAttachment: attachment,
           };
         } catch {
           return {
-            output: `Captured desktop screenshot at ${outPath}`,
+            output: `Captured desktop screenshot${nativeResolutionNote} at ${outPath}`,
           };
         }
       }
@@ -476,17 +552,20 @@ export async function executeComputerUse(
 
         if (browserBin) {
           const dir = join(tmpdir(), "aivokey-cli-screenshots");
-          mkdirSync(dir, { recursive: true });
+          ensurePrivateDir(dir);
           const captured: ImageAttachment[] = [];
           const summaryParts: string[] = [];
 
           for (const vpName of requestedViewports) {
             const preset = VIEWPORT_PRESETS[vpName] ?? VIEWPORT_PRESETS.desktop;
-            const outPath = join(dir, `viewport-${vpName}-${Date.now()}.png`);
+            const outPath = join(
+              dir,
+              `viewport-${vpName}-${Date.now()}-${randomBytes(3).toString("hex")}.png`,
+            );
             const cmd =
               platform === "win32"
-                ? `& '${browserBin.replace(/'/g, "''")}' --headless=new --disable-gpu --hide-scrollbars --window-size=${preset.width},${preset.height} --screenshot='${outPath.replace(/'/g, "''")}' '${targetUrl.replace(/'/g, "''")}'`
-                : `"${browserBin}" --headless=new --disable-gpu --hide-scrollbars --window-size=${preset.width},${preset.height} --screenshot="${outPath}" "${targetUrl}"`;
+                ? `& ${quotePowerShellLiteral(browserBin)} --headless=new --disable-gpu --hide-scrollbars --window-size=${preset.width},${preset.height} --screenshot=${quotePowerShellLiteral(outPath)} ${quotePowerShellLiteral(targetUrl)}`
+                : `${posixShellQuote(browserBin)} --headless=new --disable-gpu --hide-scrollbars --window-size=${preset.width},${preset.height} --screenshot=${posixShellQuote(outPath)} ${posixShellQuote(targetUrl)}`;
             try {
               await runCmd(cmd, platform === "win32" ? "powershell.exe" : "/bin/sh");
               if (existsSync(outPath)) {
@@ -514,13 +593,13 @@ export async function executeComputerUse(
         // Fallback if no headless Chromium/Edge binary was found
         if (platform === "win32") {
           await runCmd(
-            `Start-Process '${targetUrl.replace(/'/g, "''")}'; Start-Sleep -Milliseconds 1500`,
+            `Start-Process ${quotePowerShellLiteral(targetUrl)}; Start-Sleep -Milliseconds 1500`,
             "powershell.exe",
           );
         } else if (platform === "darwin") {
-          await runCmd(`open "${targetUrl}" && sleep 1`);
+          await runCmd(`open ${posixShellQuote(targetUrl)} && sleep 1`);
         } else {
-          await runCmd(`xdg-open "${targetUrl}" && sleep 1`);
+          await runCmd(`xdg-open ${posixShellQuote(targetUrl)} && sleep 1`);
         }
         const shot = await executeComputerUse({ action: "screenshot", cwd }, deps);
         return {
@@ -552,15 +631,15 @@ export async function executeComputerUse(
         if (!target) {
           return {
             isError: true,
-            output: `Invalid URL or file path: ${input.url ?? ""}. Provide http(s)://, file://, or a local HTML file path.`,
+            output: `Invalid or disallowed URL/file path: ${input.url ?? ""}. Provide http(s):// or a viewable workspace file (.html, .svg, .pdf, image, text).`,
           };
         }
         if (platform === "win32") {
-          await runCmd(`Start-Process '${target.replace(/'/g, "''")}'`, "powershell.exe");
+          await runCmd(`Start-Process ${quotePowerShellLiteral(target)}`, "powershell.exe");
         } else if (platform === "darwin") {
-          await runCmd(`open "${target}"`);
+          await runCmd(`open ${posixShellQuote(target)}`);
         } else {
-          await runCmd(`xdg-open "${target}"`);
+          await runCmd(`xdg-open ${posixShellQuote(target)}`);
         }
         return { output: `Opened in default browser: ${target}` };
       }
@@ -633,10 +712,9 @@ export async function executeComputerUse(
         const sendKeysExpr =
           input.action === "key_press"
             ? normalizeSendKeysExpression(rawText)
-            : rawText.replace(/\r?\n/g, "{ENTER}").replace(/([+^%~(){}])/g, "{$1}");
+            : rawText.replace(/([+^%~(){}])/g, "{$1}").replace(/\r?\n/g, "{ENTER}");
         if (platform === "win32") {
-          const escaped = sendKeysExpr.replace(/'/g, "''");
-          const ps = `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escaped}')`;
+          const ps = `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(${quotePowerShellLiteral(sendKeysExpr)})`;
           await runCmd(ps, "powershell.exe");
           return { output: `Sent keystrokes: ${rawText} (${sendKeysExpr})` };
         }

@@ -3,7 +3,6 @@ import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
 import { BrowserSession } from "../src/browser.js";
 import { findHeadlessBrowserBinary } from "../src/computer-use.js";
 import {

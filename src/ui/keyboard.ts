@@ -10,6 +10,8 @@
  * without a terminal.
  */
 
+import { StringDecoder } from "node:string_decoder";
+
 export interface SgrMouseEvent {
   type: "down" | "drag" | "up" | "wheel_up" | "wheel_down" | "click";
   /** 1-based terminal column. */
@@ -28,10 +30,17 @@ function decodeSgrMouse(
   y: number,
   isRelease: boolean,
 ): SgrMouseEvent | null {
-  if (btn === 64) return { type: "wheel_up", x, y };
-  if (btn === 65) return { type: "wheel_down", x, y };
-  // Bit 32 marks motion; a release report never carries it.
-  if ((btn & 32) !== 0 && !isRelease) return { type: "drag", x, y };
+  // Bit 64 marks wheel events (even when Shift/Alt/Ctrl modifier bits 4/8/16 are set).
+  if ((btn & 64) !== 0) {
+    const wheelCode = btn & 3;
+    if (wheelCode === 0) return { type: "wheel_up", x, y };
+    if (wheelCode === 1) return { type: "wheel_down", x, y };
+    return null;
+  }
+  // Bit 32 marks motion; only treat left-button (low bits === 0) motion as drag.
+  if ((btn & 32) !== 0 && !isRelease) {
+    return (btn & 3) === 0 ? { type: "drag", x, y } : null;
+  }
   if ((btn & 3) === 0) return { type: isRelease ? "up" : "down", x, y };
   return null;
 }
@@ -41,7 +50,9 @@ function decodeSgrMouse(
  * `readline` understands, so Shift+Enter, Ctrl+K, Shift+Tab, ... keep working on
  * terminals that use the newer encodings.
  */
-function translateCsiKeyCode(code: number, mod: number): string {
+function translateCsiKeyCode(code: number, mod: number, eventType: number = 1): string {
+  // Ignore Kitty key-release events (`:3u`) so releasing a key never types twice.
+  if (eventType === 3) return "";
   const modBits = Math.max(0, mod - 1);
   const shift = (modBits & 1) !== 0;
   const alt = (modBits & 2) !== 0;
@@ -53,18 +64,36 @@ function translateCsiKeyCode(code: number, mod: number): string {
   if (code === 32) return " ";
   if (code === 127 || code === 8) return "\x7f";
   if (code >= 97 && code <= 122) {
-    if (ctrl) return String.fromCharCode(code - 96);
+    if (ctrl) {
+      // Do not collapse Ctrl+Shift+C (terminal copy) into Ctrl+C (SIGINT).
+      if (shift && code === 99) return "";
+      const ctrlCh = String.fromCharCode(code - 96);
+      return alt ? `\x1b${ctrlCh}` : ctrlCh;
+    }
     const ch = shift ? String.fromCharCode(code - 32) : String.fromCharCode(code);
     return alt ? `\x1b${ch}` : ch;
   }
   if (code >= 65 && code <= 90) {
-    if (ctrl) return String.fromCharCode(code - 64);
+    if (ctrl) {
+      if (shift && code === 67) return "";
+      const ctrlCh = String.fromCharCode(code - 64);
+      return alt ? `\x1b${ctrlCh}` : ctrlCh;
+    }
     const ch = String.fromCharCode(code);
     return alt ? `\x1b${ch}` : ch;
   }
   if (code >= 33 && code <= 126) {
     const ch = String.fromCharCode(code);
     return alt ? `\x1b${ch}` : ch;
+  }
+  // Support non-ASCII Unicode codepoints sent via Kitty CSI-u (outside Private Use / functional key range).
+  if (code >= 0xa0 && code <= 0x10ffff && (code < 0xe000 || code > 0xf8ff)) {
+    try {
+      const ch = String.fromCodePoint(code);
+      return alt ? `\x1b${ch}` : ch;
+    } catch {
+      return "";
+    }
   }
   return "";
 }
@@ -81,6 +110,94 @@ export function stripMouseEscapeGarbage(text: string): string {
     .replace(/(?:(?:\x1b\[<?|<)\d{1,3}|(?<!\d)(?:0|2|3[2-5]|6[45]));\d{1,4};\d{1,4}[Mm]/g, "")
     // eslint-disable-next-line no-control-regex
     .replace(/\x1b?\[?<\d+;\d+;?\d*$/g, "");
+}
+
+/**
+ * Stateful raw-stdin decoder that buffers split UTF-8 bytes and partial escape
+ * sequences across chunks, and supports bracketed paste (`\x1b[200~...\x1b[201~`).
+ */
+export function createStdinInputDecoder(): {
+  push: (chunk: Buffer | string) => { keyboardText: string; mouseEvents: SgrMouseEvent[] };
+  flush: () => { keyboardText: string; mouseEvents: SgrMouseEvent[] };
+} {
+  const utf8 = new StringDecoder("utf8");
+  let pendingEsc = "";
+  let inBracketedPaste = false;
+
+  const processString = (
+    input: string,
+    finalFlush: boolean,
+  ): { keyboardText: string; mouseEvents: SgrMouseEvent[] } => {
+    let raw = pendingEsc + input;
+    pendingEsc = "";
+
+    if (!finalFlush) {
+      // Hold back an incomplete trailing escape sequence (SGR mouse, CSI-u, modifyOtherKeys, bracketed paste).
+      const lastEsc = raw.lastIndexOf("\x1b");
+      if (lastEsc !== -1 && raw.length - lastEsc <= 32) {
+        const tail = raw.slice(lastEsc);
+        const incomplete =
+          tail === "\x1b" ||
+          tail === "\x1b[" ||
+          /^\x1b\[<[0-9;]*$/.test(tail) ||
+          /^\x1b\[[0-9;:]*$/.test(tail);
+        if (incomplete) {
+          pendingEsc = tail;
+          raw = raw.slice(0, lastEsc);
+        }
+      }
+    }
+
+    // Track bracketed paste markers cleanly so pasted `\r` becomes `\n` without losing normal text.
+    const pasteStart = "\x1b[200~";
+    const pasteEnd = "\x1b[201~";
+    if (raw.includes(pasteStart) || raw.includes(pasteEnd) || inBracketedPaste) {
+      let out = "";
+      let idx = 0;
+      const mouseEvents: SgrMouseEvent[] = [];
+      while (idx < raw.length) {
+        if (inBracketedPaste) {
+          const endIdx = raw.indexOf(pasteEnd, idx);
+          if (endIdx === -1) {
+            out += raw.slice(idx).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+            break;
+          }
+          out += raw.slice(idx, endIdx).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          inBracketedPaste = false;
+          idx = endIdx + pasteEnd.length;
+        } else {
+          const startIdx = raw.indexOf(pasteStart, idx);
+          if (startIdx === -1) {
+            const sub = splitMouseAndKeyboardBytes(raw.slice(idx));
+            out += sub.keyboardText;
+            mouseEvents.push(...sub.mouseEvents);
+            break;
+          }
+          if (startIdx > idx) {
+            const sub = splitMouseAndKeyboardBytes(raw.slice(idx, startIdx));
+            out += sub.keyboardText;
+            mouseEvents.push(...sub.mouseEvents);
+          }
+          inBracketedPaste = true;
+          idx = startIdx + pasteStart.length;
+        }
+      }
+      return { keyboardText: out, mouseEvents };
+    }
+
+    return splitMouseAndKeyboardBytes(raw);
+  };
+
+  return {
+    push(chunk: Buffer | string) {
+      const str = typeof chunk === "string" ? chunk : utf8.write(chunk);
+      return processString(str, false);
+    },
+    flush() {
+      const str = utf8.end();
+      return processString(str, true);
+    },
+  };
 }
 
 /**
@@ -111,10 +228,17 @@ export function splitMouseAndKeyboardBytes(chunk: Buffer | string): {
 
   let withoutMouse = raw
     .replace(sgrRegex, "")
-    // Kitty CSI-u (\x1b[code;modu or \x1b[codeu)
+    // Strip bracketed paste wrappers if passed directly to splitMouseAndKeyboardBytes
     // eslint-disable-next-line no-control-regex
-    .replace(/\x1b\[(\d+)(?:;(\d+)(?::\d+)?)?u/g, (_m, cStr, mStr) =>
-      translateCsiKeyCode(Number(cStr), mStr ? Number(mStr) : 1),
+    .replace(/\x1b\[20[01]~/g, "")
+    // Kitty CSI-u (\x1b[code;mod:eventTypeu or \x1b[code;modu or \x1b[codeu)
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1b\[(\d+)(?::\d+)*(?:;(\d+)(?::(\d+))?)?u/g, (_m, cStr, mStr, eStr) =>
+      translateCsiKeyCode(
+        Number(cStr),
+        mStr ? Number(mStr) : 1,
+        eStr ? Number(eStr) : 1,
+      ),
     )
     // xterm modifyOtherKeys (\x1b[27;mod;code~)
     // eslint-disable-next-line no-control-regex

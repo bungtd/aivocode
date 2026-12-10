@@ -121,7 +121,7 @@ export class CheckpointManager {
       }
     }
     turns.sort((a, b) => a.createdAt - b.createdAt);
-    this.turns = turns.slice(-this.maxTurns);
+    this.turns = turns;
     this.restoreRedoFromDisk();
     this.prune();
   }
@@ -211,10 +211,21 @@ export class CheckpointManager {
     this.persistNames.delete(turn.turnId);
   }
 
-  /** Drops the oldest turns and largest snapshots beyond the configured limits. */
+  /** Drops the oldest non-empty turns and largest snapshots beyond the configured limits. */
   private prune(): void {
-    while (this.turns.length > this.maxTurns) {
-      const removed = this.turns.shift();
+    // Drop stale empty turns (never evict the currently active turn) so read-only turns
+    // never push real undoable checkpoints out of the maxTurns window.
+    this.turns = this.turns.filter((turn) => {
+      if (turn === this.activeTurn || turn.files.size > 0) return true;
+      this.removePersisted(turn);
+      return false;
+    });
+
+    const nonEmptyCount = () => this.turns.filter((t) => t.files.size > 0).length;
+    while (nonEmptyCount() > this.maxTurns) {
+      const idx = this.turns.findIndex((t) => t.files.size > 0);
+      if (idx === -1) break;
+      const [removed] = this.turns.splice(idx, 1);
       if (removed) this.removePersisted(removed);
     }
     if (!this.dir) return;
@@ -224,15 +235,17 @@ export class CheckpointManager {
       for (const snap of turn.files.values()) size += snap.content?.byteLength ?? 0;
       total += size;
     }
-    while (total > this.maxBytes && this.turns.length > 1) {
-      const removed = this.turns.shift();
+    while (total > this.maxBytes && nonEmptyCount() > 1) {
+      const idx = this.turns.findIndex((t) => t.files.size > 0);
+      if (idx === -1) break;
+      const [removed] = this.turns.splice(idx, 1);
       if (!removed) break;
       for (const snap of removed.files.values()) total -= snap.content?.byteLength ?? 0;
       this.removePersisted(removed);
     }
   }
 
-  beginTurn(turnId: string = `turn_${Date.now()}`): void {
+  beginTurn(turnId: string = `turn_${nextSequence()}`): void {
     const turn: TurnCheckpoint = {
       turnId,
       createdAt: Date.now(),
@@ -241,6 +254,7 @@ export class CheckpointManager {
     this.turns.push(turn);
     this.redoStack.length = 0;
     this.activeTurn = turn;
+    this.persistRedo();
     this.prune();
   }
 
@@ -264,6 +278,7 @@ export class CheckpointManager {
       turn.files.set(absPath, { existed: false, content: null });
     }
     this.persist(turn);
+    this.prune();
   }
 
   private captureCurrentStateForTurn(turn: TurnCheckpoint): TurnCheckpoint {
@@ -313,7 +328,14 @@ export class CheckpointManager {
       }
 
       const redoTurn = this.captureCurrentStateForTurn(turn);
-      const restoredFiles = this.applySnapshotMap(turn.files);
+      let restoredFiles: string[];
+      try {
+        restoredFiles = this.applySnapshotMap(turn.files);
+      } catch (err) {
+        // Restore stack entry if disk restoration failed so undo history isn't lost.
+        this.turns.push(turn);
+        throw err;
+      }
       this.redoStack.push(redoTurn);
       this.removePersisted(turn);
       // Redo state lives only in redo.json; persisting it as a turn-* file would
@@ -330,7 +352,13 @@ export class CheckpointManager {
       return { turnId: null, restoredFiles: [] };
     }
     const undoAgainTurn = this.captureCurrentStateForTurn(redoTurn);
-    const restoredFiles = this.applySnapshotMap(redoTurn.files);
+    let restoredFiles: string[];
+    try {
+      restoredFiles = this.applySnapshotMap(redoTurn.files);
+    } catch (err) {
+      this.redoStack.push(redoTurn);
+      throw err;
+    }
     this.turns.push(undoAgainTurn);
     this.activeTurn = undoAgainTurn;
     this.persist(undoAgainTurn);

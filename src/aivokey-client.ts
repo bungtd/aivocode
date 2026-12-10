@@ -125,11 +125,11 @@ export function parseModelRow(raw: Record<string, unknown>): AivoModelInfo {
   const inputMicroPer1M = usdPerTokenToMicroPer1M(pricing.prompt);
   const outputMicroPer1M = usdPerTokenToMicroPer1M(pricing.completion);
   const cacheReadMicroPer1M =
-    pricing.input_cache_read !== undefined
+    pricing.input_cache_read != null
       ? usdPerTokenToMicroPer1M(pricing.input_cache_read)
       : inputMicroPer1M;
   const cacheWriteMicroPer1M =
-    pricing.input_cache_write !== undefined
+    pricing.input_cache_write != null
       ? usdPerTokenToMicroPer1M(pricing.input_cache_write)
       : null;
 
@@ -582,8 +582,10 @@ export function isModelUsableByKey(modelId: string, keyStatus: KeyInspectStatus 
       }
       return keyStatus.fallbackEnabled && keyStatus.balanceMicro > 0n;
     }
-    // global_pool plan: if models array lists allowed models or global pool has remaining
-    if (keyStatus.global) {
+    // global_pool plan: if models array lists allowed models, require membership before checking global pool
+    const allowedInGlobalPlan =
+      keyStatus.models.length === 0 || keyStatus.models.some((x) => x.model === modelId);
+    if (allowedInGlobalPlan && keyStatus.global) {
       const g = keyStatus.global;
       const w5hOk = g.w5h.limitMicro === 0n || g.w5h.usedMicro < g.w5h.limitMicro;
       const w7dOk = g.w7d.limitMicro === 0n || g.w7d.usedMicro < g.w7d.limitMicro;
@@ -687,15 +689,20 @@ export function recommendCodingModels(
   };
 }
 
+function safeNonNegTokenBigInt(val: number): bigint {
+  if (!Number.isFinite(val) || val <= 0) return 0n;
+  return BigInt(Math.trunc(val));
+}
+
 export function calculateTurnCostMicro(
   model: AivoModelInfo | undefined,
   usage: TurnUsageMetrics,
 ): { costMicro: bigint; cacheSavedMicro: bigint } {
   if (!model) return { costMicro: 0n, cacheSavedMicro: 0n };
-  const inTok = BigInt(Math.max(0, usage.inputTokens));
-  const outTok = BigInt(Math.max(0, usage.outputTokens));
-  const cacheReadTok = BigInt(Math.max(0, usage.cacheReadTokens));
-  const cacheWriteTok = BigInt(Math.max(0, usage.cacheWriteTokens));
+  const inTok = safeNonNegTokenBigInt(usage.inputTokens);
+  const outTok = safeNonNegTokenBigInt(usage.outputTokens);
+  const cacheReadTok = safeNonNegTokenBigInt(usage.cacheReadTokens);
+  const cacheWriteTok = safeNonNegTokenBigInt(usage.cacheWriteTokens);
 
   const writePrice = model.cacheWriteMicroPer1M ?? model.inputMicroPer1M;
   const totalMicroTimes1M =

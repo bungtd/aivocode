@@ -70,8 +70,9 @@ export function autoAdvanceTodos(
   todos: TodoItem[],
   toolName: string,
   args: Record<string, unknown>,
+  isError: boolean = false,
 ): boolean {
-  if (todos.length === 0) return false;
+  if (todos.length === 0 || isError) return false;
   let changed = false;
   const pathArg = typeof args.path === "string" ? args.path.toLowerCase() : "";
 
@@ -171,9 +172,14 @@ export function verifyWorkspaceArtifacts(
     // 3. HTML local asset reference check (<link href="..."> and <script src="...">)
     if (rel.endsWith(".html") || rel.endsWith(".htm")) {
       const htmlDir = dirname(absPath);
-      const assetRx = /<(?:link[^>]+href|script[^>]+src)=["']([^"']+)["']/gi;
+      // Strip HTML comments and inline script/style bodies so commented-out or string-literal tags aren't checked.
+      const strippedHtml = content
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/<script\b([^>]*)>[\s\S]*?<\/script>/gi, "<script$1></script>")
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+      const assetRx = /<(?:link\b[^>]*?\bhref|script\b[^>]*?\bsrc)\s*=\s*["']([^"']+)["']/gi;
       let match: RegExpExecArray | null;
-      while ((match = assetRx.exec(content)) !== null) {
+      while ((match = assetRx.exec(strippedHtml)) !== null) {
         const ref = (match[1] ?? "").trim();
         if (
           !ref ||
@@ -181,16 +187,26 @@ export function verifyWorkspaceArtifacts(
           ref.startsWith("https://") ||
           ref.startsWith("//") ||
           ref.startsWith("data:") ||
-          ref.startsWith("#")
+          ref.startsWith("#") ||
+          ref.includes("${") ||
+          ref.includes("{{")
         ) {
           continue;
         }
         const cleanRef = ref.split("?")[0]!.split("#")[0]!;
         if (!/\.(css|js|mjs|svg|png|jpe?g|webp|ico)$/i.test(cleanRef)) continue;
-        const targetPath = resolve(htmlDir, cleanRef);
-        if (!existsSync(targetPath)) {
+        // Resolve root-relative paths (`/assets/app.js`) against workspace/public roots rather than OS filesystem root.
+        const candidatePaths = cleanRef.startsWith("/")
+          ? [
+              resolve(cwd, cleanRef.replace(/^\/+/, "")),
+              resolve(cwd, "public", cleanRef.replace(/^\/+/, "")),
+              resolve(htmlDir, cleanRef.replace(/^\/+/, "")),
+            ]
+          : [resolve(htmlDir, cleanRef)];
+        if (!candidatePaths.some((p) => existsSync(p))) {
+          const primaryTarget = candidatePaths[0]!;
           findings.push(
-            `${rel} — Referenced local asset '${cleanRef}' does not exist at ${relative(cwd, targetPath).replace(/\\/g, "/")}`,
+            `${rel} — Referenced local asset '${cleanRef}' does not exist at ${relative(cwd, primaryTarget).replace(/\\/g, "/")}`,
           );
         }
       }
@@ -216,14 +232,22 @@ export interface ParsedReviewerVerdict {
  */
 export function parseReviewerVerdict(rawText: string): ParsedReviewerVerdict {
   const text = rawText.trim();
-  const hasNeedsFix = /VERDICT:\s*NEEDS_FIX/i.test(text);
-  const hasPass = /VERDICT:\s*PASS/i.test(text) && !hasNeedsFix;
+  const lines = text.split(/\r?\n/);
+  let lastVerdict: "PASS" | "NEEDS_FIX" | "OTHER" | null = null;
+  for (const line of lines) {
+    const m = line
+      .trim()
+      .match(/^(?:#{1,6}\s*|\*{1,2})?VERDICT:\s*([A-Z_]+)(?:\*{1,2})?\s*$/i);
+    if (m?.[1]) {
+      const v = m[1].toUpperCase();
+      lastVerdict = v === "PASS" ? "PASS" : v === "NEEDS_FIX" ? "NEEDS_FIX" : "OTHER";
+    }
+  }
 
-  if (hasPass) {
+  if (lastVerdict === "PASS") {
     return { passed: true, issues: [], rawText: text };
   }
 
-  const lines = text.split(/\r?\n/);
   const issues: string[] = [];
   for (const line of lines) {
     const trimmed = line.trim();
@@ -232,7 +256,7 @@ export function parseReviewerVerdict(rawText: string): ParsedReviewerVerdict {
     }
   }
 
-  // Fail-closed: only an explicit `VERDICT: PASS` counts as a pass. Unknown verdicts
+  // Fail-closed: only an explicit `VERDICT: PASS` line counts as a pass. Unknown verdicts
   // (e.g. `VERDICT: FAIL`, malformed output) must not silently approve the changes.
   if (issues.length === 0) {
     const fallback = text.replace(/VERDICT:\s*\w+/i, "").trim();
@@ -249,6 +273,8 @@ export function parseReviewerVerdict(rawText: string): ParsedReviewerVerdict {
 export interface IterativeReviewFixOptions {
   cwd: string;
   modifiedFiles: string[];
+  /** Optional dynamic supplier so files newly edited during fixer rounds are included on re-review. */
+  getModifiedFiles?: () => string[];
   maxRounds?: number;
   onEvent?: (message: string) => void;
   runReviewerAgent: (round: number, staticFindings: string[]) => Promise<string>;
@@ -273,10 +299,11 @@ export async function runIterativeReviewFixLoop(
 ): Promise<IterativeReviewFixResult> {
   const maxRounds = Math.max(1, opts.maxRounds ?? 3);
   let remainingIssues: string[] = [];
+  const currentFiles = () => opts.getModifiedFiles?.() ?? opts.modifiedFiles;
 
   for (let round = 1; round <= maxRounds; round++) {
     opts.onEvent?.(`Review Round ${round}/${maxRounds}: Auditing modified files (read-only)...`);
-    const staticCheck = verifyWorkspaceArtifacts(opts.cwd, opts.modifiedFiles);
+    const staticCheck = verifyWorkspaceArtifacts(opts.cwd, currentFiles());
     const reviewerOutput = await opts.runReviewerAgent(round, staticCheck.findings);
     const verdict = parseReviewerVerdict(reviewerOutput);
 
@@ -303,7 +330,7 @@ export async function runIterativeReviewFixLoop(
   }
 
   // Final verification check after last fix round
-  const finalStatic = verifyWorkspaceArtifacts(opts.cwd, opts.modifiedFiles);
+  const finalStatic = verifyWorkspaceArtifacts(opts.cwd, currentFiles());
   if (finalStatic.clean) {
     const finalReview = await opts.runReviewerAgent(maxRounds + 1, []);
     const finalVerdict = parseReviewerVerdict(finalReview);
