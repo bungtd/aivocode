@@ -393,12 +393,20 @@ export async function fetchModels(
   baseUrl: string,
   fetchFn: typeof fetch = fetch,
   timeoutMs: number = 15_000,
+  apiKey?: string,
 ): Promise<AivoModelInfo[]> {
   const timeout = createTimeoutSignal(timeoutMs);
   try {
+    const headers: Record<string, string> = {
+      ...clientHeaders(),
+      accept: "application/json",
+    };
+    if (apiKey && apiKey.trim().length > 0) {
+      headers.authorization = `Bearer ${apiKey.trim()}`;
+    }
     const res = await fetchFn(endpointUrl(baseUrl, "models"), {
       method: "GET",
-      headers: { ...clientHeaders(), accept: "application/json" },
+      headers,
       signal: timeout.signal,
     });
     if (!res.ok) {

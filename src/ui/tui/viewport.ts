@@ -62,7 +62,8 @@ export interface FullScreenModalState {
     | "strategy"
     | "budget_exceeded"
     | "worktree_conflict"
-    | "worktree_diff";
+    | "worktree_diff"
+    | "mcp_elicitation";
   title: string;
   filter: string;
   selectedIdx: number;
@@ -73,6 +74,8 @@ export interface FullScreenModalState {
   filterHint?: string;
   /** Message shown when no item matches (defaults to "No matching items."). */
   emptyText?: string;
+  /** When true, `filter` is rendered as an input field without filtering `items` (used by form modals). */
+  disableFilter?: boolean;
 }
 
 export interface FullScreenTuiState {
@@ -471,7 +474,7 @@ export function renderFullScreenViewport(state: FullScreenTuiState): string {
   // Overlay Centered Modal if `state.modal` is open
   if (state.modal) {
     const m = state.modal;
-    const filtered = filterModalItems(m.items, m.filter);
+    const filtered = m.disableFilter ? m.items : filterModalItems(m.items, m.filter);
 
     const modalW = Math.min(cols - 6, 78);
     const maxList = Math.min(10, Math.max(3, bodyHeight - 5));

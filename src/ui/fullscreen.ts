@@ -27,6 +27,12 @@ import type {
 } from "../agent.js";
 import type { BudgetExceededInfo } from "../budget.js";
 import {
+  coerceAndValidateElicitation,
+  initialElicitationValues,
+  type McpElicitationFormRequest,
+  type McpElicitationFormResult,
+} from "../mcp-elicitation.js";
+import {
   c,
   getGitBranchLabel,
   renderTodoBoard,
@@ -269,6 +275,12 @@ export async function startFullScreenTui(
   let pendingBudgetResolve: ((choice: "continue" | "unlimited" | "stop") => void) | null = null;
   let pendingConflictCtx: WorktreeConflictContext | null = null;
   let pendingConflictResolve: ((choice: WorktreeConflictResolution) => void) | null = null;
+  let pendingElicitation: {
+    req: McpElicitationFormRequest;
+    values: Record<string, string>;
+    errors: Record<string, string>;
+    resolve: (res: McpElicitationFormResult) => void;
+  } | null = null;
   let updateAvailableVersion: string | null = null;
   const promptQueue = new PromptQueue();
   let searchOpen = false;
@@ -822,6 +834,65 @@ export async function startFullScreenTui(
           pendingConflictCtx = null;
           resConflict(choice);
         };
+      });
+    },
+    onMcpElicitation: async (req: McpElicitationFormRequest) => {
+      if (cleanedUp) return { action: "cancel" };
+      stopBusy();
+      const values = initialElicitationValues(req.fields);
+      const errors: Record<string, string> = {};
+      const buildItems = (): ModalOption[] => [
+        ...req.fields.map((field) => {
+          const val = values[field.name] ?? "";
+          const err = errors[field.name];
+          const displayVal = val !== "" ? val : "(empty)";
+          const reqMark = field.required ? "*" : "";
+          const typeTag =
+            field.type === "enum" && field.enumValues?.length
+              ? `[${field.enumValues.join("|")}]`
+              : `[${field.type}]`;
+          return {
+            value: `field:${field.name}`,
+            label: `${field.title}${reqMark}: ${displayVal}`,
+            badge: typeTag,
+            detail: err ? `ERR: ${err}` : (field.description ?? ""),
+          };
+        }),
+        {
+          value: "action:submit",
+          label: "✓ Submit Form",
+          badge: "[Enter]",
+          detail: "Validate and send values to MCP server",
+        },
+        {
+          value: "action:decline",
+          label: "✗ Decline Request",
+          badge: "[Esc]",
+          detail: "Decline MCP elicitation without sending data",
+        },
+      ];
+      return new Promise<McpElicitationFormResult>((resForm) => {
+        pendingElicitation = {
+          req,
+          values,
+          errors,
+          resolve: (result) => {
+            pendingElicitation = null;
+            resForm(result);
+          },
+        };
+        const firstField = req.fields[0];
+        modal = {
+          id: "mcp_elicitation",
+          title: `MCP ${req.server}: ${req.message.slice(0, 52)}`,
+          filter: firstField ? (values[firstField.name] ?? "") : "",
+          filterLabel: firstField ? firstField.title : "Form",
+          filterHint: "↑/↓ field · Type to edit · Space toggle · Enter next/submit · Esc decline",
+          disableFilter: true,
+          selectedIdx: 0,
+          items: buildItems(),
+        };
+        render();
       });
     },
   };
@@ -2113,6 +2184,11 @@ export async function startFullScreenTui(
       pendingConflictCtx = null;
       fn("keep");
     }
+    if (pendingElicitation) {
+      const fn = pendingElicitation.resolve;
+      pendingElicitation = null;
+      fn({ action: "cancel" });
+    }
     if (spinnerTimer) clearInterval(spinnerTimer);
     if (resizeTimer) clearTimeout(resizeTimer);
     if (scheduledRenderTimer) clearTimeout(scheduledRenderTimer);
@@ -2201,6 +2277,195 @@ export async function startFullScreenTui(
             render();
           }
           return;
+        }
+        return;
+      }
+
+      if (m.id === "mcp_elicitation" && pendingElicitation) {
+        const form = pendingElicitation;
+        const syncModal = () => {
+          m.items = [
+            ...form.req.fields.map((field) => {
+              const val = form.values[field.name] ?? "";
+              const err = form.errors[field.name];
+              const displayVal = val !== "" ? val : "(empty)";
+              const reqMark = field.required ? "*" : "";
+              const typeTag =
+                field.type === "enum" && field.enumValues?.length
+                  ? `[${field.enumValues.join("|")}]`
+                  : `[${field.type}]`;
+              return {
+                value: `field:${field.name}`,
+                label: `${field.title}${reqMark}: ${displayVal}`,
+                badge: typeTag,
+                detail: err ? `ERR: ${err}` : (field.description ?? ""),
+              };
+            }),
+            {
+              value: "action:submit",
+              label: "✓ Submit Form",
+              badge: "[Enter]",
+              detail: "Validate and send values to MCP server",
+            },
+            {
+              value: "action:decline",
+              label: "✗ Decline Request",
+              badge: "[Esc]",
+              detail: "Decline MCP elicitation without sending data",
+            },
+          ];
+          const curItem = m.items[m.selectedIdx];
+          if (curItem?.value.startsWith("field:")) {
+            const fname = curItem.value.slice("field:".length);
+            const fspec = form.req.fields.find((f) => f.name === fname);
+            m.filterLabel = fspec ? fspec.title : fname;
+            m.filter = form.values[fname] ?? "";
+          } else {
+            m.filterLabel = "Action";
+            m.filter = "";
+          }
+        };
+
+        const submitForm = () => {
+          const validated = coerceAndValidateElicitation(form.req.fields, form.values);
+          if (validated.ok) {
+            modal = null;
+            render();
+            form.resolve({ action: "accept", content: validated.content });
+          } else {
+            for (const k of Object.keys(form.errors)) delete form.errors[k];
+            Object.assign(form.errors, validated.errors);
+            const firstErrField = Object.keys(validated.errors)[0];
+            const errIdx = form.req.fields.findIndex((f) => f.name === firstErrField);
+            if (errIdx >= 0) m.selectedIdx = errIdx;
+            notice = `Validation failed: ${validated.errors[firstErrField ?? ""] ?? "check highlighted fields"}`;
+            syncModal();
+            render();
+          }
+        };
+
+        if (key?.name === "escape" || (key?.ctrl && key?.name === "c")) {
+          modal = null;
+          render();
+          form.resolve({ action: "decline" });
+          return;
+        }
+        if (key?.ctrl && key?.name === "s") {
+          submitForm();
+          return;
+        }
+        if (key?.name === "up") {
+          m.selectedIdx = moveSelection(m.selectedIdx, m.items.length, -1);
+          syncModal();
+          render();
+          return;
+        }
+        if (key?.name === "down" || key?.name === "tab") {
+          m.selectedIdx = moveSelection(m.selectedIdx, m.items.length, 1);
+          syncModal();
+          render();
+          return;
+        }
+
+        const selectedItem = m.items[m.selectedIdx];
+        const fieldName = selectedItem?.value.startsWith("field:")
+          ? selectedItem.value.slice("field:".length)
+          : null;
+        const fieldSpec = fieldName
+          ? form.req.fields.find((f) => f.name === fieldName)
+          : undefined;
+
+        if (key?.name === "return" || key?.name === "enter") {
+          if (selectedItem?.value === "action:submit") {
+            submitForm();
+            return;
+          }
+          if (selectedItem?.value === "action:decline") {
+            modal = null;
+            render();
+            form.resolve({ action: "decline" });
+            return;
+          }
+          if (fieldSpec?.type === "boolean") {
+            form.values[fieldSpec.name] =
+              (form.values[fieldSpec.name] ?? "false") === "true" ? "false" : "true";
+            delete form.errors[fieldSpec.name];
+            syncModal();
+            render();
+            return;
+          }
+          if (fieldSpec?.type === "enum" && fieldSpec.enumValues?.length) {
+            const cur = form.values[fieldSpec.name] ?? "";
+            const idx = fieldSpec.enumValues.indexOf(cur);
+            form.values[fieldSpec.name] =
+              fieldSpec.enumValues[(idx + 1) % fieldSpec.enumValues.length]!;
+            delete form.errors[fieldSpec.name];
+            syncModal();
+            render();
+            return;
+          }
+          m.selectedIdx = Math.min(m.items.length - 1, m.selectedIdx + 1);
+          syncModal();
+          render();
+          return;
+        }
+
+        if (fieldSpec) {
+          if (
+            fieldSpec.type === "boolean" &&
+            (str === " " || key?.name === "space" || key?.name === "left" || key?.name === "right")
+          ) {
+            form.values[fieldSpec.name] =
+              (form.values[fieldSpec.name] ?? "false") === "true" ? "false" : "true";
+            delete form.errors[fieldSpec.name];
+            syncModal();
+            render();
+            return;
+          }
+          if (
+            fieldSpec.type === "enum" &&
+            fieldSpec.enumValues?.length &&
+            (str === " " || key?.name === "space" || key?.name === "left" || key?.name === "right")
+          ) {
+            const dir = key?.name === "left" ? -1 : 1;
+            const cur = form.values[fieldSpec.name] ?? "";
+            const idx = fieldSpec.enumValues.indexOf(cur);
+            const nextIdx =
+              idx < 0
+                ? 0
+                : (idx + dir + fieldSpec.enumValues.length) % fieldSpec.enumValues.length;
+            form.values[fieldSpec.name] = fieldSpec.enumValues[nextIdx]!;
+            delete form.errors[fieldSpec.name];
+            syncModal();
+            render();
+            return;
+          }
+          if (key?.name === "backspace" && fieldSpec.type !== "boolean" && fieldSpec.type !== "enum") {
+            form.values[fieldSpec.name] = backspaceFilter(form.values[fieldSpec.name] ?? "");
+            delete form.errors[fieldSpec.name];
+            syncModal();
+            render();
+            return;
+          }
+          if (
+            str &&
+            !key?.ctrl &&
+            !key?.meta &&
+            fieldSpec.type !== "boolean" &&
+            fieldSpec.type !== "enum"
+          ) {
+            const printable = sanitizeTerminalText(stripMouseEscapeGarbage(str)).replace(
+              /[\x00-\x1f\x7f]/g,
+              "",
+            );
+            if (printable) {
+              form.values[fieldSpec.name] = (form.values[fieldSpec.name] ?? "") + printable;
+              delete form.errors[fieldSpec.name];
+              syncModal();
+              render();
+            }
+            return;
+          }
         }
         return;
       }

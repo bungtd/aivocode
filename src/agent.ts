@@ -2,13 +2,24 @@ import { join, relative } from "node:path";
 import type { AivoConfig } from "./config.js";
 import {
   calculateTurnCostMicro,
+  formatMicroUsd,
   type AivoModelInfo,
   type TurnUsageMetrics,
 } from "./aivokey-client.js";
 import { AivoApiError } from "./errors.js";
 import { streamTurn, type ChatMessage, type ToolSpec } from "./protocol.js";
 import { CheckpointManager, defaultCheckpointDir } from "./checkpoint.js";
-import { createToolset, type TodoItem, type ToolExecutionResult } from "./tools/index.js";
+import {
+  createToolset,
+  type HostCapabilitiesBridge,
+  type TodoItem,
+  type ToolExecutionResult,
+} from "./tools/index.js";
+import {
+  parseElicitationSchema,
+  type McpElicitationFormRequest,
+  type McpElicitationFormResult,
+} from "./mcp-elicitation.js";
 import {
   buildSystemPrompt,
   compactConversation,
@@ -113,6 +124,7 @@ export interface AgentCallbacks {
   onBudgetWarning?: (warning: { reason: "cost" | "turns"; pct: number; message: string }) => void;
   onBudgetExceeded?: (info: BudgetExceededInfo) => Promise<"continue" | "unlimited" | "stop">;
   onWorktreeConflict?: (ctx: WorktreeConflictContext) => Promise<WorktreeConflictResolution>;
+  onMcpElicitation?: (request: McpElicitationFormRequest) => Promise<McpElicitationFormResult>;
   onSubagentUpdate?: (runs: readonly SubagentRunRecord[]) => void;
   confirmAction?: (description: string) => Promise<boolean>;
   confirmActionChoice?: (description: string) => Promise<"yes" | "always" | "no">;
@@ -152,6 +164,8 @@ export interface AgentOptions {
   ownsSharedResources?: boolean;
   /** Internal: prevents double-counting child token metrics already aggregated by parent. */
   isSubagent?: boolean;
+  /** Optional host-editor capability bridge (used by ACP IDE hosts). */
+  hostBridge?: HostCapabilitiesBridge;
 }
 
 /**
@@ -237,6 +251,7 @@ export class AivoAgent {
   private ephemeralSession: boolean;
   private ownsSharedResources: boolean;
   private isSubagent: boolean;
+  private hostBridge?: HostCapabilitiesBridge;
   private chunkIdleTimeoutMs?: number;
   private lastPersistAt = 0;
   private sandboxNoticeShown = false;
@@ -273,6 +288,7 @@ export class AivoAgent {
     this.ephemeralSession = opts.ephemeralSession ?? false;
     this.ownsSharedResources = opts.ownsSharedResources ?? true;
     this.isSubagent = opts.isSubagent ?? false;
+    this.hostBridge = opts.hostBridge;
     const workspaceTrusted = Boolean(this.config.workspaceTrusted);
     this.memory = opts.memory ?? new SelfLearningMemory();
     this.skills =
@@ -332,6 +348,7 @@ export class AivoAgent {
       new PluginRuntime({
         cwd: this.config.cwd,
         allowWorkspacePlugins: workspaceTrusted,
+        pluginPolicy: this.config.plugins,
         onNotice: (message) => this.callbacks.onNotice?.(message),
       });
     this.hookRunner =
@@ -526,17 +543,6 @@ export class AivoAgent {
     systemPrompt?: string;
     maxTokens?: number;
   }): Promise<unknown> {
-    if (
-      this.config.mode === "safe" &&
-      (this.callbacks.confirmActionChoice || this.callbacks.confirmAction)
-    ) {
-      const decision = await this.confirmChoiceSerialized(
-        `Allow MCP server '${request.server}' to invoke model '${this.config.model}' via sampling (${request.messages.length} message(s))?`,
-      );
-      if (decision === "no") {
-        throw new Error(`MCP sampling request from '${request.server}' was denied by user.`);
-      }
-    }
     const modelInfo = this.getActiveModelInfo();
     const messages: ChatMessage[] = request.messages
       .filter((message) => message.role !== "system")
@@ -547,6 +553,50 @@ export class AivoAgent {
             ? message.content
             : JSON.stringify(message.content ?? ""),
       }));
+    const effectiveMaxTokens = Math.min(request.maxTokens ?? 1024, modelInfo?.maxOutputTokens ?? 4096);
+    const estInputTokens = Math.max(
+      1,
+      Math.ceil((JSON.stringify(messages).length + (request.systemPrompt?.length ?? 0)) / 4),
+    );
+    const estMaxCostMicro = calculateTurnCostMicro(modelInfo, {
+      inputTokens: estInputTokens,
+      outputTokens: effectiveMaxTokens,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    }).costMicro;
+
+    // Enforce session cost guardrail before running server-initiated LLM sampling.
+    const spentBefore = BigInt(this.session.totalCostMicro || "0");
+    if (this.budget.limitCostMicro !== null) {
+      const check = this.budget.check(spentBefore + estMaxCostMicro, 0);
+      if (check.status === "exceeded") {
+        if (this.callbacks.onBudgetExceeded) {
+          const decision = await this.callbacks.onBudgetExceeded(check.info);
+          if (decision === "continue") {
+            this.budget.extend("cost", spentBefore + estMaxCostMicro, 0);
+          } else if (decision === "unlimited") {
+            this.budget.clearLimits();
+          } else {
+            throw new BudgetExceededError(check.info);
+          }
+        } else {
+          throw new BudgetExceededError(check.info);
+        }
+      }
+    }
+
+    if (
+      this.config.mode === "safe" &&
+      (this.callbacks.confirmActionChoice || this.callbacks.confirmAction)
+    ) {
+      const decision = await this.confirmChoiceSerialized(
+        `Allow MCP server '${request.server}' to invoke model '${this.config.model}' via sampling (${request.messages.length} message(s), max ${effectiveMaxTokens} out tokens, est. max ${formatMicroUsd(estMaxCostMicro)})?`,
+      );
+      if (decision === "no") {
+        throw new Error(`MCP sampling request from '${request.server}' was denied by user.`);
+      }
+    }
+
     const result = await streamTurn({
       baseUrl: this.config.baseUrl,
       apiKey: this.config.apiKey,
@@ -559,13 +609,16 @@ export class AivoAgent {
       messages,
       tools: [],
       reasoningEffort: "off",
-      maxTokens: Math.min(request.maxTokens ?? 1024, modelInfo?.maxOutputTokens ?? 4096),
+      maxTokens: effectiveMaxTokens,
       chunkIdleTimeoutMs: this.chunkIdleTimeoutMs,
       fetchFn: this.fetchFn,
     });
     const samplingCost = calculateTurnCostMicro(modelInfo, result.usage);
     this.addSessionUsage(result.usage, samplingCost.costMicro);
     this.persistSession();
+    this.callbacks.onNotice?.(
+      `[MCP:${request.server}] Sampling completed (${result.usage.inputTokens} in / ${result.usage.outputTokens} out · ${formatMicroUsd(samplingCost.costMicro)}).`,
+    );
     return {
       role: "assistant",
       content: { type: "text", text: result.text },
@@ -580,22 +633,45 @@ export class AivoAgent {
     message: string;
     requestedSchema?: unknown;
   }): Promise<unknown> {
-    const schemaObj =
-      typeof request.requestedSchema === "object" && request.requestedSchema !== null
-        ? (request.requestedSchema as { properties?: Record<string, unknown>; required?: unknown })
-        : null;
-    const properties = schemaObj?.properties ? Object.keys(schemaObj.properties) : [];
-    const requiredFields = Array.isArray(schemaObj?.required)
-      ? schemaObj!.required.filter((r): r is string => typeof r === "string")
-      : [];
-    // Interactive yes/no confirmation cannot supply required structured field values;
-    // decline honestly instead of sending an invalid `{ action: "accept", content: {} }`.
-    if (requiredFields.length > 0) {
+    const parsed = parseElicitationSchema(request.requestedSchema);
+    if (parsed.unsupportedReason) {
       this.callbacks.onNotice?.(
-        `[MCP:${request.server}] Declined elicitation requiring fields (${requiredFields.join(", ")}) — interactive form entry is not supported yet.`,
+        `[MCP:${request.server}] Declined elicitation: ${parsed.unsupportedReason}`,
       );
       return { action: "decline" };
     }
+
+    if (parsed.fields.length > 0 && this.callbacks.onMcpElicitation) {
+      const prev = this.confirmQueue;
+      let release!: () => void;
+      this.confirmQueue = new Promise<void>((r) => {
+        release = r;
+      });
+      await prev;
+      try {
+        const res = await this.callbacks.onMcpElicitation({
+          server: request.server,
+          message: request.message,
+          fields: parsed.fields,
+        });
+        if (res.action === "accept") {
+          return { action: "accept", content: res.content ?? {} };
+        }
+        return { action: res.action };
+      } finally {
+        release();
+      }
+    }
+
+    const requiredFields = parsed.fields.filter((f) => f.required).map((f) => f.name);
+    if (requiredFields.length > 0) {
+      this.callbacks.onNotice?.(
+        `[MCP:${request.server}] Declined elicitation requiring fields (${requiredFields.join(", ")}) — interactive form UI is unavailable in this mode.`,
+      );
+      return { action: "decline" };
+    }
+
+    const properties = parsed.fields.map((f) => f.name);
     const prompt = `[MCP:${request.server}] ${request.message}${properties.length > 0 ? `\nOptional fields: ${properties.join(", ")}` : ""}\nAllow this request?`;
     const confirmed = await this.confirmChoiceSerialized(prompt);
     if (confirmed === "no") return { action: "decline" };
@@ -671,6 +747,7 @@ export class AivoAgent {
     this.backgroundJobs.dispose();
     this.mcpManager.dispose();
     this.lspManager.dispose();
+    this.plugins.dispose();
   }
 
   describePermissions(): string {
@@ -1386,6 +1463,7 @@ export class AivoAgent {
       onHookContext: (toolName, context) => {
         this.callbacks.onNotice?.(`[hook:${toolName}] ${context}`);
       },
+      hostBridge: this.hostBridge,
       signal,
       onSubagent: this.allowSubagents
         ? async ({ agent, description, prompt }) => {

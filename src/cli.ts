@@ -1,5 +1,13 @@
 import { stdin, stdout } from "node:process";
 import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+import { writeFileAtomic } from "./fs-util.js";
+import {
+  defaultSessionExportPath,
+  exportSessionToHtml,
+  exportSessionToMarkdown,
+  type SessionExportFormat,
+} from "./session-export.js";
 import {
   DEFAULT_FAST_MODEL,
   DEFAULT_MODEL,
@@ -10,6 +18,7 @@ import {
   normalizeModelId,
   resolveConfig,
   saveConfigForWorkspace,
+  setPluginEnabledState,
   trustWorkspace,
   untrustWorkspace,
   VALID_EFFORTS,
@@ -40,6 +49,7 @@ import { ShellSandbox, type NetworkAccess, type SandboxMode } from "./sandbox.js
 import { formatDetailedStatus, formatModelsTable, startInteractiveRepl } from "./repl.js";
 import { startFullScreenTui } from "./ui/fullscreen.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
+import { BrowserAuthError, runBrowserDeviceLogin } from "./browser-auth.js";
 import { EVENT_STREAM_VERSION, createJsonlEventSink, todoEvent, toolEndEvent } from "./events.js";
 import {
   Tracer,
@@ -116,6 +126,16 @@ export interface ParsedCliArgs {
   allowUnverified?: boolean;
   /** `--trust-workspace`: explicitly trust workspace config/hooks/plugins/MCP/LSP for this invocation. */
   trustWorkspace?: boolean;
+  /** `aivo login --browser`: authenticate via RFC 8628 browser device flow. */
+  browserLogin?: boolean;
+  /** `aivo login --browser --no-open`: do not auto-open the system browser (print URL/code only). */
+  noOpenBrowser?: boolean;
+  /** `aivo login --browser --auth-url <url>`: override Developer Console origin for device flow. */
+  authUrl?: string;
+  /** `aivo sessions export --format <md|html>`: output format for session export. */
+  exportFormat?: SessionExportFormat;
+  /** `aivo sessions export --out <path>`: destination file path (or `-` for stdout). */
+  exportOutPath?: string;
   /** Populated when a CLI flag has a missing or invalid value (fail-closed). */
   parseError?: string;
   cliConfig: Partial<UserConfigFile>;
@@ -139,6 +159,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let dryRun = false;
   let allowUnverified = false;
   let trustWorkspaceFlag = false;
+  let browserLogin = false;
+  let noOpenBrowser = false;
+  let authUrl: string | undefined;
+  let exportFormat: SessionExportFormat | undefined;
+  let exportOutPath: string | undefined;
   let parseError: string | undefined;
   let explicitPrompt: string | undefined;
   let filterFlag = "";
@@ -229,6 +254,29 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       cliConfig.worktreeIsolation = true;
     } else if (arg === "--trust-workspace") {
       trustWorkspaceFlag = true;
+    } else if (arg === "--browser") {
+      browserLogin = true;
+    } else if (arg === "--no-open") {
+      noOpenBrowser = true;
+    } else if (arg === "--auth-url") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) authUrl = taken.value.trim();
+    } else if (arg === "--format") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const fmt = taken.value.trim().toLowerCase();
+      if (fmt === "md" || fmt === "markdown") {
+        exportFormat = "md";
+      } else if (fmt === "html" || fmt === "htm") {
+        exportFormat = "html";
+      } else if (!parseError) {
+        parseError = `Invalid --format '${taken.value}'. Valid: md, html.`;
+      }
+    } else if (arg === "--out" || arg === "-o") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) exportOutPath = taken.value.trim();
     } else if (arg === "--network") {
       const taken = takeValue(arg, i);
       i = taken.nextIdx;
@@ -345,6 +393,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     dryRun,
     allowUnverified,
     trustWorkspace: trustWorkspaceFlag,
+    browserLogin,
+    noOpenBrowser,
+    ...(authUrl ? { authUrl } : {}),
+    ...(exportFormat ? { exportFormat } : {}),
+    ...(exportOutPath ? { exportOutPath } : {}),
     ...(parseError ? { parseError } : {}),
     cliConfig,
   };
@@ -397,7 +450,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     return { command: "hooks", prompt: "", filter: "", ...shared };
   }
   if (first === "plugins") {
-    return { command: "plugins", prompt: "", filter: "", ...shared };
+    return { command: "plugins", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "acp") {
     return { command: "acp", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
@@ -409,7 +462,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     return { command: "login", prompt: positionals[1] ?? "", filter: "", ...shared };
   }
   if (first === "sessions") {
-    return { command: "sessions", prompt: "", filter: "", ...shared };
+    return { command: "sessions", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "help") {
     return { command: "help", prompt: "", filter: "", ...shared };
@@ -432,6 +485,10 @@ export interface RunCliOptions {
   writeOut?: (text: string) => void;
   /** Diagnostics channel; the update notice goes here so stdout stays parseable. */
   writeErr?: (text: string) => void;
+  /** Optional browser launcher override for `aivo login --browser` (primarily for tests). */
+  openUrlFn?: (url: string) => Promise<boolean>;
+  /** Optional polling interval override (ms) for `aivo login --browser` tests. */
+  pollIntervalOverrideMs?: number;
 }
 
 /**
@@ -623,13 +680,13 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  aivo models [--tools|--free]  List live AivoKey models, prices & capabilities",
         "  aivo status                   Inspect live AivoKey balance, free tokens & plan quota",
         "  aivo doctor                   Verify AivoKey gateway connectivity, key & model setup",
-        "  aivo login <sk-aivo_...>      Save your AivoKey API key to ~/.aivokey/config.json",
-        "  aivo sessions                 List recent saved sessions",
+        "  aivo login [--browser|<key>]  Sign in via browser device flow or save an API key",
+        "  aivo sessions [search <q>|export <id> --format md|html]  List, search or export saved sessions",
         "  aivo mcp [--json|restart [srv]]  Inspect or restart configured MCP servers/tools",
         "  aivo mcp auth [srv]           Authorize remote MCP servers with OAuth (PKCE + DCR)",
         "  aivo lsp [--json|restart [srv]]  Inspect or restart LSP servers for code intelligence",
         "  aivo hooks [--json]           Show lifecycle hooks and custom slash commands",
-        "  aivo plugins [--json]         Show loaded plugins, plugin tools and plugin hooks",
+        "  aivo plugins [list|enable|disable|inspect <name>] [--json]  Manage manifest & sandboxed plugins",
         "  aivo acp                      Run the Agent Client Protocol server (editor integration)",
         "  aivo metrics [--json]         Print Prometheus or JSON metrics for the current process",
         "  aivo trace <trace.jsonl>      Summarize or export a recorded trace (--json)",
@@ -655,6 +712,9 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  --mini                        Use inline terminal mode instead of TUI Studio",
         "  --base-url <url>              AivoKey gateway URL (default: https://api.aivokey.dev)",
         "  --api-key <key>               AivoKey API key (or set AIVOKEY_API_KEY)",
+        "  --browser                     Use browser device-flow login with `aivo login`",
+        "  --no-open                     Print login URL/code without opening a browser",
+        "  --auth-url <url>              Override Developer Console URL for `aivo login --browser`",
         "  -c, --continue                Resume most recent session",
         "  -s, --session <id>            Resume specific session ID",
         "  --json                        Machine-readable final result for one-shot runs",
@@ -836,37 +896,146 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   }
 
   if (parsed.command === "plugins") {
+    const tokens = parsed.prompt.trim().split(/\s+/).filter(Boolean);
+    const sub = (tokens[0] ?? "list").toLowerCase();
+    const targetName = tokens[1]?.trim() ?? "";
+
+    if (sub === "enable" || sub === "disable") {
+      if (!targetName) {
+        writeOut(`Usage: aivo plugins ${sub} <plugin-name>`);
+        return 1;
+      }
+      const nextPolicy = setPluginEnabledState(
+        targetName,
+        sub === "enable",
+        config.globalConfigPath,
+      );
+      if (parsed.json) {
+        writeOut(JSON.stringify({ plugin: targetName, enabled: sub === "enable", policy: nextPolicy }, null, 2));
+      } else {
+        writeOut(
+          `${sub === "enable" ? c.emerald("✓") : c.amber("✓")} Plugin '${sanitizeTerminalText(targetName)}' ${sub === "enable" ? "enabled" : "disabled"} in ${config.globalConfigPath}.`,
+        );
+      }
+      return 0;
+    }
+
     const runtime = new PluginRuntime({
       cwd: config.cwd,
       allowWorkspacePlugins: Boolean(config.workspaceTrusted),
+      pluginPolicy: config.plugins,
       onNotice: (message) => (parsed.json ? writeErr(message) : writeOut(message)),
     });
-    await runtime.ensureLoaded();
-    if (parsed.json) {
-      writeOut(
-        JSON.stringify(
-          {
-            loaded: runtime.loaded,
-            tools: [...runtime.tools.keys()],
-            hooks: runtime.hooks.map((hook) => ({
-              event: hook.event,
-              matcher: hook.matcher,
-            })),
-            skippedWorkspacePlugins: runtime.skippedWorkspacePlugins,
-            errors: runtime.errors,
-          },
-          null,
-          2,
-        ),
-      );
-    } else {
-      writeOut(runtime.formatStatus());
+    try {
+      await runtime.ensureLoaded();
+      if (sub === "inspect") {
+        if (!targetName) {
+          writeOut("Usage: aivo plugins inspect <plugin-name>");
+          return 1;
+        }
+        const rec = runtime.inspectPlugin(targetName);
+        if (!rec) {
+          writeOut(`Plugin '${sanitizeTerminalText(targetName)}' not found.`);
+          return 1;
+        }
+        if (parsed.json) {
+          writeOut(JSON.stringify(rec, null, 2));
+        } else {
+          writeOut(runtime.formatInspect(targetName));
+        }
+        return 0;
+      }
+      if (parsed.json) {
+        writeOut(
+          JSON.stringify(
+            {
+              loaded: runtime.loaded,
+              discovered: runtime.listDiscovered(),
+              tools: [...runtime.tools.keys()],
+              hooks: runtime.hooks.map((hook) => ({
+                event: hook.event,
+                matcher: hook.matcher,
+              })),
+              skippedWorkspacePlugins: runtime.skippedWorkspacePlugins,
+              errors: runtime.errors,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        writeOut(runtime.formatStatus());
+      }
+      return 0;
+    } finally {
+      runtime.dispose();
     }
-    return 0;
   }
 
   if (parsed.command === "sessions") {
     const sessionStore = new SessionStore();
+    const tokens = parsed.prompt.trim().split(/\s+/).filter(Boolean);
+    const sub = (tokens[0] ?? "").toLowerCase();
+
+    if (sub === "search") {
+      const query = tokens.slice(1).join(" ").trim();
+      if (!query) {
+        writeOut('Usage: aivo sessions search "<query>" [--json]');
+        return 1;
+      }
+      const hits = sessionStore.searchSessions(query, { limit: 20 });
+      if (parsed.json) {
+        writeOut(JSON.stringify({ query, hits }, null, 2));
+      } else if (hits.length === 0) {
+        writeOut(`No saved sessions matched '${sanitizeTerminalText(query)}'.`);
+      } else {
+        for (const h of hits) {
+          writeOut(
+            `${c.cyan(sanitizeTerminalText(h.id))}  [${c.emerald(sanitizeTerminalText(h.model))}]  matches=${h.matchCount}  ${c.slate(sanitizeTerminalText(h.snippet))}`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    if (sub === "export") {
+      const targetId = tokens[1]?.trim() || parsed.sessionId || sessionStore.listSessions(1)[0]?.id;
+      if (!targetId) {
+        writeOut("No saved sessions found to export.");
+        return 1;
+      }
+      const session = sessionStore.loadSession(targetId);
+      if (!session) {
+        writeOut(`Session '${sanitizeTerminalText(targetId)}' not found.`);
+        return 1;
+      }
+      let format: SessionExportFormat = parsed.exportFormat ?? "md";
+      if (!parsed.exportFormat && parsed.exportOutPath) {
+        const lowerOut = parsed.exportOutPath.toLowerCase();
+        if (lowerOut.endsWith(".html") || lowerOut.endsWith(".htm")) format = "html";
+      }
+      const rendered =
+        format === "html"
+          ? exportSessionToHtml(session)
+          : exportSessionToMarkdown(session);
+      if (parsed.exportOutPath === "-") {
+        writeOut(rendered);
+        return 0;
+      }
+      const outFile = parsed.exportOutPath
+        ? resolve(config.cwd, parsed.exportOutPath)
+        : defaultSessionExportPath(session.id, format, config.cwd);
+      writeFileAtomic(outFile, rendered, 0o644, { privateDir: false });
+      if (parsed.json) {
+        writeOut(JSON.stringify({ sessionId: session.id, format, path: outFile }, null, 2));
+      } else {
+        writeOut(
+          `${c.emerald("✓")} Exported session ${c.cyan(session.id)} as ${format.toUpperCase()} to ${sanitizeTerminalText(outFile)}.`,
+        );
+      }
+      return 0;
+    }
+
     const list = sessionStore.listSessions(15);
     if (list.length === 0) {
       writeOut("No saved sessions found.");
@@ -879,7 +1048,11 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         );
       }
       writeOut("");
-      writeOut(c.slate("Resume: aivo -c (most recent)  ·  aivo -s <id> (specific)  ·  inside the TUI: Ctrl+R or /sessions"));
+      writeOut(
+        c.slate(
+          "Resume: aivo -c · aivo -s <id> · Search: aivo sessions search <query> · Export: aivo sessions export <id> --format md|html",
+        ),
+      );
     }
     return 0;
   }
@@ -929,9 +1102,101 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   }
 
   if (parsed.command === "login") {
-    const keyToSave = parsed.prompt || config.apiKey;
+    let useBrowser = Boolean(parsed.browserLogin);
+    let keyToSave = parsed.prompt || parsed.cliConfig.apiKey || "";
+
+    if (!useBrowser && !keyToSave && stdin.isTTY && stdout.isTTY && !opts.writeOut) {
+      const method = await interactiveSelect<"browser" | "manual">({
+        title: "Sign in to AivoKey",
+        initialValue: "browser",
+        items: [
+          {
+            value: "browser",
+            label: "Login via Browser",
+            badge: "[Recommended]",
+            detail: "Authorize safely in AivoKey Developer Console (RFC 8628 device flow)",
+          },
+          {
+            value: "manual",
+            label: "Enter API Key manually",
+            detail: "Paste an existing AivoKey API key (avk-... / sk-...)",
+          },
+        ],
+      });
+      if (!method) {
+        writeOut(c.slate("Login cancelled."));
+        return 0;
+      }
+      if (method === "browser") {
+        useBrowser = true;
+      } else {
+        const { createInterface } = await import("node:readline/promises");
+        const rl = createInterface({ input: stdin, output: stdout });
+        try {
+          keyToSave = (await rl.question("Paste your AivoKey API key: ")).trim();
+        } finally {
+          rl.close();
+        }
+      }
+    }
+
+    if (useBrowser) {
+      const ac = new AbortController();
+      const onSigInt = () => ac.abort();
+      process.once("SIGINT", onSigInt);
+      try {
+        const result = await runBrowserDeviceLogin({
+          baseUrl: config.baseUrl,
+          authOrigin: parsed.authUrl,
+          fetchFn,
+          openBrowser: !parsed.noOpenBrowser,
+          openUrlFn: opts.openUrlFn,
+          pollIntervalOverrideMs: opts.pollIntervalOverrideMs,
+          signal: ac.signal,
+          onPrompt: (info) => {
+            writeOut(
+              [
+                "",
+                `${c.cyan("╭─")} ${c.bold("AivoKey Browser Login")} ${c.cyan("─".repeat(49))}`,
+                `${c.cyan("│")} ${info.openedBrowser ? c.emerald("Opened browser automatically.") : c.amber("Open this URL in your browser:")}`,
+                `${c.cyan("│")}   ${c.cyan(sanitizeTerminalText(info.verificationUriComplete))}`,
+                `${c.cyan("│")}`,
+                `${c.cyan("│")} Verification code : ${c.bold(c.emerald(sanitizeTerminalText(info.userCode)))}`,
+                `${c.cyan("│")} Expires in        : ${Math.ceil(info.expiresIn / 60)} minute(s)`,
+                `${c.cyan("│")} ${c.slate("Waiting for browser approval (press Ctrl+C to cancel)...")}`,
+                `${c.cyan("╰" + "─".repeat(72))}`,
+              ].join("\n"),
+            );
+          },
+        });
+        keyToSave = result.apiKey;
+        if (!parsed.cliConfig.baseUrl && result.gatewayOrigin) {
+          config.baseUrl = result.gatewayOrigin;
+        }
+        writeOut(
+          `${c.emerald("✓")} Browser authorization approved${result.scopes.length > 0 ? ` (scopes: ${result.scopes.join(", ")})` : ""}.`,
+        );
+      } catch (err) {
+        const msg =
+          err instanceof BrowserAuthError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        writeOut(`${c.rose("✗")} ${sanitizeTerminalText(msg)}`);
+        return 1;
+      } finally {
+        process.removeListener("SIGINT", onSigInt);
+      }
+    }
+
     if (!keyToSave) {
-      writeOut("Usage: aivo login <sk-aivo_...> [--base-url https://api.aivokey.dev]");
+      keyToSave = config.apiKey;
+    }
+    if (!keyToSave) {
+      writeOut(
+        "Usage: aivo login --browser [--no-open] | aivo login <api-key> [--base-url https://api.aivokey.dev]",
+      );
       return 1;
     }
     if (!looksLikeApiKey(keyToSave)) {
@@ -944,7 +1209,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     let loginKeyStatus = null as KeyInspectStatus | null;
     let loginKeyErr: string | null = null;
     await Promise.all([
-      fetchModels(config.baseUrl, fetchFn)
+      fetchModels(config.baseUrl, fetchFn, undefined, keyToSave)
         .then((m) => {
           if (m.length > 0) loginCatalog = m;
         })
@@ -1077,7 +1342,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     }
 
     await Promise.all([
-      fetchModels(config.baseUrl, fetchFn)
+      fetchModels(config.baseUrl, fetchFn, undefined, config.apiKey)
         .then((m) => {
           if (m.length > 0) catalog = m;
         })

@@ -3,6 +3,18 @@
 All notable changes to AivoCode (`aivocode` / `aivo`) are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] — 2026-12-13
+
+Browser Device-Flow Login, Full ACP IDE Parity, MCP Interactive Elicitation & Sampling Guardrails, Plugin Manifest & Capability Sandbox, BM25 Smart Memory, Session Search/Export, and Git Workflows.
+
+### Added
+- **Browser Device-Flow Login (`aivo login --browser` & `/login --browser`):** Added RFC 8628-style device authorization client (`src/browser-auth.ts`) pairing with AivoKey Developer Console (`/console/cli-auth`), safe shell-less OS browser launch (`--no-open` and `--auth-url` supported), interactive `aivo login` Browser vs Manual chooser, `avk-...` key format validation & redaction, and strict global-only credential persistence.
+- **Full ACP IDE Parity (`HostCapabilitiesBridge`):** `AcpServer` now bridges client-advertised `fs/read_text_file`, `fs/write_text_file`, and `terminal/create|wait_for_exit|output|kill|release` capabilities into `read_file`, `write_file`, `edit_file`, `apply_patch`, and foreground `run_shell` (preserving permission checks, checkpoints, env scrubbing, and automatic fallback on `-32601`).
+- **MCP Interactive Elicitation Forms & Sampling Cost Guardrails:** Added zero-dependency JSON Schema form parser/validator (`src/mcp-elicitation.ts`), interactive `"mcp_elicitation"` form modal in full-screen TUI Studio (`src/ui/fullscreen.ts`), field-by-field readline form prompt in mini REPL (`src/repl.ts`), and pre-flight `BudgetTracker` cost enforcement + actual cost notices for MCP `sampling/createMessage`.
+- **Plugin Manifest (`plugin.json`) & Subprocess Capability Sandbox:** Added manifest plugin discovery (`<dir>/<name>/plugin.json`), explicit capabilities (`tools`, `hooks`, `env`, `network`), automatic tool namespacing (`plugin_<name>_<tool>`), isolated Node.js subprocess worker (`src/plugin-worker.ts`) with scrubbed env, network `fetch` blocking, and 30s timeout, global-only opt-in policy (`plugins.enabled`/`disabled` in `~/.aivokey/config.json`), and `aivo plugins [list|enable|disable|inspect]` / `/plugins`.
+- **Smart Memory (BM25 + Locking), Session Search/Export & Git Workflows:** Upgraded `SelfLearningMemory` (`src/memory.ts`) to Okapi BM25 (`k1=1.2`, `b=0.75`) over weighted fields with recency decay, strict zero-match filtering, cross-process `.lock` synchronization, `edit()`, `prune()`, and `/memory edit|prune`. Added `SessionStore.searchSessions()` (`aivo sessions search` / `/sessions search`), Markdown & XSS-safe standalone HTML session exporter (`src/session-export.ts`, `aivo sessions export` / `/export`), and Git workflow helpers (`src/git-workflow.ts`, `/commit`, `/pr`).
+- **Tests:** Added `test/browser-auth.test.ts`, `test/acp-ide-and-mcp-forms.test.ts`, `test/plugin-sandbox.test.ts`, and `test/memory-session-git-v14.test.ts`.
+
 ## [1.3.0] — 2026-12-11
 
 SHA-256 verified auto-updates, cost & turn budget guardrails, live OTLP/HTTP trace export, and TUI Ergonomics v2.

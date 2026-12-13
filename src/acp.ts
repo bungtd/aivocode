@@ -17,7 +17,11 @@ import { AivoAgent } from "./agent.js";
 import type { AivoConfig, McpServerConfig, PermissionMode } from "./config.js";
 import type { AivoModelInfo } from "./aivokey-client.js";
 import type { SessionStore } from "./session.js";
-import type { ToolExecutionResult } from "./tools/index.js";
+import type {
+  HostCapabilitiesBridge,
+  HostTerminalResult,
+  ToolExecutionResult,
+} from "./tools/index.js";
 import { detectImageMagic, type ImageAttachment } from "./vision.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 
@@ -512,14 +516,150 @@ export class AcpServer {
     };
   }
 
+  private createHostBridge(getSessionId: () => string): HostCapabilitiesBridge | undefined {
+    const caps = this.clientCapabilities;
+    let canRead = Boolean(caps.fs?.readTextFile);
+    let canWrite = Boolean(caps.fs?.writeTextFile);
+    let canTerminal = Boolean(caps.terminal);
+    if (!canRead && !canWrite && !canTerminal) return undefined;
+
+    const isUnsupported = (err: unknown): boolean =>
+      err instanceof AcpMethodError && err.code === ERROR_CODES.methodNotFound;
+
+    const bridge: HostCapabilitiesBridge = {};
+
+    if (canRead) {
+      bridge.readTextFile = async ({ absPath, line, limit }) => {
+        if (!canRead) return null;
+        try {
+          const res = (await this.request("fs/read_text_file", {
+            sessionId: getSessionId(),
+            path: absPath,
+            ...(line !== undefined ? { line } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })) as { content?: unknown } | null;
+          return typeof res?.content === "string" ? res.content : null;
+        } catch (err) {
+          if (isUnsupported(err)) canRead = false;
+          return null;
+        }
+      };
+    }
+
+    if (canWrite) {
+      bridge.writeTextFile = async ({ absPath, content }) => {
+        if (!canWrite) return false;
+        try {
+          await this.request("fs/write_text_file", {
+            sessionId: getSessionId(),
+            path: absPath,
+            content,
+          });
+          return true;
+        } catch (err) {
+          if (isUnsupported(err)) canWrite = false;
+          return false;
+        }
+      };
+    }
+
+    if (canTerminal) {
+      bridge.runTerminal = async ({ command, args, cwd, env, timeoutMs, signal }) => {
+        if (!canTerminal) return null;
+        const sessionId = getSessionId();
+        let terminalId = "";
+        try {
+          const created = (await this.request("terminal/create", {
+            sessionId,
+            command,
+            args: args ?? [],
+            cwd,
+            env: Object.entries(env).map(([name, value]) => ({ name, value })),
+          })) as { terminalId?: unknown } | null;
+          if (typeof created?.terminalId !== "string" || !created.terminalId) {
+            return null;
+          }
+          terminalId = created.terminalId;
+        } catch (err) {
+          if (isUnsupported(err)) canTerminal = false;
+          return null;
+        }
+
+        let timedOut = false;
+        let aborted = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const killTerminal = () => {
+          void this.request("terminal/kill", { sessionId, terminalId }).catch(() => {});
+        };
+        const onAbort = () => {
+          aborted = true;
+          killTerminal();
+        };
+
+        try {
+          if (signal?.aborted) {
+            onAbort();
+          } else if (signal) {
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+
+          const waitPromise = this.request("terminal/wait_for_exit", {
+            sessionId,
+            terminalId,
+          }) as Promise<{ exitCode?: unknown; signal?: unknown } | null>;
+
+          const timeoutPromise = new Promise<{ exitCode?: number; timedOut?: boolean }>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              killTerminal();
+              resolve({ exitCode: 124, timedOut: true });
+            }, timeoutMs);
+          });
+
+          const waitResult = await Promise.race([waitPromise.catch(() => null), timeoutPromise]);
+          const outRes = (await this.request("terminal/output", {
+            sessionId,
+            terminalId,
+          }).catch(() => null)) as {
+            output?: unknown;
+            exitStatus?: { exitCode?: unknown };
+          } | null;
+
+          const rawExit =
+            outRes?.exitStatus?.exitCode ?? waitResult?.exitCode ?? (aborted ? 130 : timedOut ? 124 : 0);
+          const exitCode = typeof rawExit === "number" ? rawExit : 0;
+          const result: HostTerminalResult = {
+            stdout: typeof outRes?.output === "string" ? outRes.output : "",
+            stderr: "",
+            exitCode,
+            ...(timedOut ? { timedOut: true } : {}),
+            ...(aborted ? { aborted: true } : {}),
+          };
+          return result;
+        } finally {
+          if (timer) clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          await this.request("terminal/release", { sessionId, terminalId }).catch(() => {});
+        }
+      };
+    }
+
+    return bridge;
+  }
+
   private createSessionAgent(cwd: string, row: AcpSessionNewParams): AivoAgent {
-    return new AivoAgent({
+    let resolvedSessionId = "";
+    const hostBridge = this.createHostBridge(() => resolvedSessionId);
+    const agent = new AivoAgent({
       config: this.buildSessionConfig(cwd, row),
       catalog: this.options.catalog,
       sessionStore: this.options.sessionStore,
       fetchFn: this.options.fetchFn,
+      hostBridge,
       callbacks: {},
     });
+    resolvedSessionId = agent.session.id;
+    return agent;
   }
 
   private newSession(params: unknown): unknown {
@@ -562,12 +702,14 @@ export class AcpServer {
       existing.abort?.abort();
       existing.agent.dispose();
     }
+    const hostBridge = this.createHostBridge(() => stored.id);
     const agent = new AivoAgent({
       config: this.buildSessionConfig(cwd, row),
       catalog: this.options.catalog,
       sessionStore: this.options.sessionStore,
       session: stored,
       fetchFn: this.options.fetchFn,
+      hostBridge,
       callbacks: {},
     });
     const state: AcpSessionState = {

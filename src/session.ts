@@ -92,6 +92,17 @@ function readSessionSummaryFromFile(filePath: string): { firstLine: string; mess
   }
 }
 
+export interface SessionSearchHit {
+  id: string;
+  model: string;
+  cwd: string;
+  updatedAt: string;
+  messageCount: number;
+  totalCostMicro: string;
+  matchCount: number;
+  snippet: string;
+}
+
 export class SessionStore {
   readonly dir: string;
 
@@ -265,5 +276,83 @@ export class SessionStore {
     return items
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, limit);
+  }
+
+  /**
+   * Full-text search across saved session transcripts (user/assistant/tool messages,
+   * reasoning blocks, tool call names, session ID, and model ID).
+   */
+  searchSessions(
+    query: string,
+    options: { limit?: number; cwd?: string } = {},
+  ): SessionSearchHit[] {
+    const clean = query.trim().toLowerCase();
+    if (!clean || !existsSync(this.dir)) return [];
+    const limit = Math.max(1, options.limit ?? 15);
+    const terms = clean.split(/\s+/).filter(Boolean);
+    const filterCwd = options.cwd ? options.cwd.toLowerCase() : null;
+    const files = readdirSync(this.dir).filter((f) => f.endsWith(".jsonl"));
+    const hits: SessionSearchHit[] = [];
+
+    for (const f of files) {
+      const id = f.replace(/\.jsonl$/, "");
+      const session = this.loadSession(id);
+      if (!session) continue;
+      if (filterCwd && session.cwd.toLowerCase() !== filterCwd) continue;
+
+      let matchCount = 0;
+      let snippet = "";
+
+      const scanText = (raw: string) => {
+        if (!raw) return;
+        const lower = raw.toLowerCase();
+        for (const term of terms) {
+          let pos = lower.indexOf(term);
+          while (pos !== -1) {
+            matchCount++;
+            if (!snippet) {
+              const start = Math.max(0, pos - 40);
+              const end = Math.min(raw.length, pos + term.length + 80);
+              snippet =
+                (start > 0 ? "…" : "") +
+                raw.slice(start, end).replace(/\s+/g, " ").trim() +
+                (end < raw.length ? "…" : "");
+            }
+            pos = lower.indexOf(term, pos + term.length);
+          }
+        }
+      };
+
+      scanText(session.id);
+      scanText(session.model);
+      for (const msg of session.messages) {
+        if (typeof msg.content === "string") scanText(msg.content);
+        if (typeof msg.reasoning === "string") scanText(msg.reasoning);
+        if (msg.toolCalls) {
+          for (const call of msg.toolCalls) {
+            scanText(call.name);
+            scanText(call.rawArguments || JSON.stringify(call.arguments ?? {}));
+          }
+        }
+      }
+
+      if (matchCount > 0) {
+        hits.push({
+          id: session.id,
+          model: session.model,
+          cwd: session.cwd,
+          updatedAt: session.updatedAt,
+          messageCount: session.messages.length,
+          totalCostMicro: session.totalCostMicro,
+          matchCount,
+          snippet: snippet || `${session.model} (${session.messages.length} msgs)`,
+        });
+      }
+    }
+
+    hits.sort(
+      (a, b) => b.matchCount - a.matchCount || b.updatedAt.localeCompare(a.updatedAt),
+    );
+    return hits.slice(0, limit);
   }
 }

@@ -4,6 +4,13 @@ import { emitKeypressEvents } from "node:readline";
 import { stdin, stdout } from "node:process";
 import { execShellCapture } from "./shell-util.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
+import { BrowserAuthError, runBrowserDeviceLogin } from "./browser-auth.js";
+import {
+  coerceAndValidateElicitation,
+  initialElicitationValues,
+  type McpElicitationFormRequest,
+  type McpElicitationFormResult,
+} from "./mcp-elicitation.js";
 import { checkForUpdate, formatUpdateNotice } from "./update.js";
 import {
   isWorkspaceTrusted,
@@ -12,6 +19,7 @@ import {
   matchCatalogModelId,
   normalizeGatewayOrigin,
   saveConfigForWorkspace,
+  setPluginEnabledState,
   trustWorkspace,
   untrustWorkspace,
   VALID_EFFORTS,
@@ -29,7 +37,20 @@ import { auditCodeForSlop } from "./anti-slop.js";
 import { executeComputerUse, findHeadlessBrowserBinary } from "./computer-use.js";
 import { defaultCheckpointDir } from "./checkpoint.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { relative } from "node:path";
+import { relative, resolve } from "node:path";
+import { writeFileAtomic } from "./fs-util.js";
+import {
+  defaultSessionExportPath,
+  exportSessionToHtml,
+  exportSessionToMarkdown,
+  type SessionExportFormat,
+} from "./session-export.js";
+import {
+  buildCommitPrompt,
+  buildPrPrompt,
+  collectCommitContext,
+  collectPrContext,
+} from "./git-workflow.js";
 import {
   DEFAULT_AIVOKEY_CATALOG,
   fetchModels,
@@ -803,14 +824,47 @@ export async function handleSlashCommand(
     case "/login": {
       if (!arg) {
         return {
-          output: `Usage: ${c.cyan("/login sk-aivo_YOUR_KEY")} — verifies your key, detects models available on your plan/account, and configures default models.`,
+          output: `Usage: ${c.cyan("/login --browser")} (recommended) or ${c.cyan("/login <api-key>")} — authorizes via browser or verifies your API key and configures default models.`,
         };
       }
-      const cleanKey = arg.trim();
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      const isBrowser =
+        tokens[0]?.toLowerCase() === "--browser" || tokens[0]?.toLowerCase() === "browser";
+      let cleanKey = arg.trim();
+      if (isBrowser) {
+        const noOpen = tokens.includes("--no-open");
+        const authIdx = tokens.indexOf("--auth-url");
+        const authOrigin = authIdx >= 0 ? tokens[authIdx + 1] : undefined;
+        try {
+          const result = await runBrowserDeviceLogin({
+            baseUrl: agent.config.baseUrl,
+            authOrigin,
+            fetchFn,
+            openBrowser: !noOpen,
+            onPrompt: (info) => {
+              agent.callbacks.onNotice?.(
+                `Open ${info.verificationUriComplete} and confirm code ${info.userCode} (waiting for approval...)`,
+              );
+            },
+          });
+          cleanKey = result.apiKey;
+          if (result.gatewayOrigin) {
+            agent.config.baseUrl = result.gatewayOrigin;
+          }
+        } catch (err) {
+          const msg =
+            err instanceof BrowserAuthError
+              ? err.message
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          return { output: `${c.rose("✗")} ${sanitizeTerminalText(msg)}` };
+        }
+      }
       agent.config.apiKey = cleanKey;
       try {
         const [models, verified] = await Promise.all([
-          fetchModels(agent.config.baseUrl, fetchFn).catch(() => agent.catalog),
+          fetchModels(agent.config.baseUrl, fetchFn, undefined, cleanKey).catch(() => agent.catalog),
           inspectKey(agent.config.baseUrl, cleanKey, fetchFn),
         ]);
         if (models.length > 0) agent.catalog = models;
@@ -828,6 +882,7 @@ export async function handleSlashCommand(
         agent.config.fastModel = defaultModelId;
         saveConfigForWorkspace(agent.config, {
           apiKey: cleanKey,
+          baseUrl: agent.config.baseUrl,
           model: agent.config.model,
           fastModel: agent.config.fastModel,
           setupCompleted: true,
@@ -1006,7 +1061,30 @@ export async function handleSlashCommand(
     }
 
     case "/plugins": {
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      const sub = (tokens[0] ?? "list").toLowerCase();
+      const targetName = tokens[1]?.trim() ?? "";
+      if (sub === "enable" || sub === "disable") {
+        if (!targetName) {
+          return { output: `Usage: ${c.cyan(`/plugins ${sub} <plugin-name>`)}` };
+        }
+        const nextPolicy = setPluginEnabledState(
+          targetName,
+          sub === "enable",
+          agent.config.globalConfigPath,
+        );
+        agent.config.plugins = nextPolicy;
+        return {
+          output: `${sub === "enable" ? c.emerald("✓") : c.amber("✓")} Plugin '${sanitizeTerminalText(targetName)}' ${sub === "enable" ? "enabled" : "disabled"} in ${agent.config.globalConfigPath}. Restart AivoCode to reload plugin workers.`,
+        };
+      }
       await agent.plugins.ensureLoaded();
+      if (sub === "inspect") {
+        if (!targetName) {
+          return { output: `Usage: ${c.cyan("/plugins inspect <plugin-name>")}` };
+        }
+        return { output: sanitizeTerminalText(agent.plugins.formatInspect(targetName)) };
+      }
       return { output: agent.plugins.formatStatus() };
     }
 
@@ -1212,11 +1290,61 @@ export async function handleSlashCommand(
             : c.amber(`Memory '${sanitizeTerminalText(delMatch[1]!)}' not found.`),
         };
       }
-      const entries = arg
-        ? agent.memory.recall(arg, agent.config.cwd, 10)
-        : agent.memory.listAll().slice(-10);
+      const editMatch = arg.match(/^edit\s+(\S+)\s+([\s\S]+)$/i);
+      if (editMatch) {
+        const updated = agent.memory.edit(editMatch[1]!, { content: editMatch[2]!.trim() });
+        return {
+          output: updated
+            ? `${c.emerald("✓")} Updated memory '${sanitizeTerminalText(updated.id)}' (${sanitizeTerminalText(updated.title)}).`
+            : c.amber(`Memory '${sanitizeTerminalText(editMatch[1]!)}' not found.`),
+        };
+      }
+      const pruneMatch = arg.match(/^prune(?:\s+(.*))?$/i);
+      if (pruneMatch) {
+        const tokens = (pruneMatch[1] ?? "").trim().split(/\s+/).filter(Boolean);
+        let maxAgeDays: number | undefined;
+        let maxEntries: number | undefined;
+        let dryRun = false;
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i]!;
+          if (tok === "--dry-run") {
+            dryRun = true;
+          } else if ((tok === "--days" || tok === "--max-age") && tokens[i + 1]) {
+            const n = Number(tokens[++i]);
+            if (Number.isFinite(n) && n >= 0) maxAgeDays = n;
+          } else if ((tok === "--max" || tok === "--keep") && tokens[i + 1]) {
+            const n = Number.parseInt(tokens[++i]!, 10);
+            if (Number.isInteger(n) && n >= 0) maxEntries = n;
+          }
+        }
+        if (maxAgeDays === undefined && maxEntries === undefined) {
+          maxAgeDays = 90;
+        }
+        const res = agent.memory.prune({ maxAgeDays, maxEntries, dryRun });
+        if (res.removed.length === 0) {
+          return {
+            output: c.slate(
+              `No memories matched prune criteria (${res.remaining} remaining).`,
+            ),
+          };
+        }
+        return {
+          output: `${dryRun ? c.amber("◆ [dry-run]") : c.emerald("✓")} ${dryRun ? "Would prune" : "Pruned"} ${res.removed.length} memory entry(ies); ${res.remaining} remaining.`,
+        };
+      }
+      const isListAll = arg.trim().toLowerCase() === "list";
+      const entries =
+        arg && !isListAll
+          ? agent.memory.recall(arg, agent.config.cwd, 10)
+          : agent.memory.listAll().slice(-10);
       if (entries.length === 0) {
-        return { output: c.slate("No self-learning memories recorded yet.") };
+        return {
+          output: c.slate(
+            arg && !isListAll
+              ? `No memories matched '${sanitizeTerminalText(arg)}'.`
+              : "No self-learning memories recorded yet.",
+          ),
+        };
       }
       return {
         output: [
@@ -1226,7 +1354,9 @@ export async function handleSlashCommand(
               `  • ${c.slate(m.id)} [${c.violet(m.category)}] ${c.bold(c.white(sanitizeTerminalText(m.title)))}: ${c.slate(sanitizeTerminalText(m.content))}`,
           ),
           "",
-          c.slate("Delete an entry: /memory delete <id>"),
+          c.slate(
+            "Commands: /memory <query> · /memory edit <id> <text> · /memory delete <id> · /memory prune [--days 90] [--max 50] [--dry-run]",
+          ),
         ].join("\n"),
       };
     }
@@ -1362,6 +1492,23 @@ export async function handleSlashCommand(
     }
 
     case "/sessions": {
+      const searchMatch = arg.match(/^search\s+([\s\S]+)$/i);
+      if (searchMatch) {
+        const query = searchMatch[1]!.trim();
+        const hits = agent.sessionStore.searchSessions(query, { limit: 15 });
+        if (hits.length === 0) {
+          return { output: c.slate(`No saved sessions matched '${sanitizeTerminalText(query)}'.`) };
+        }
+        return {
+          output: [
+            `${c.cyan("◆")} ${c.bold(`Session Search: "${sanitizeTerminalText(query)}" (${hits.length} hit(s))`)}`,
+            ...hits.map(
+              (h) =>
+                `  • ${c.cyan(sanitizeTerminalText(h.id))} [${c.emerald(sanitizeTerminalText(h.model))}] ${h.matchCount} match(es) — ${c.slate(sanitizeTerminalText(h.snippet))}`,
+            ),
+          ].join("\n"),
+        };
+      }
       const list = agent.sessionStore.listSessions(15);
       if (list.length === 0) return { output: c.slate("No saved sessions found.") };
       if (interactive) {
@@ -1391,6 +1538,70 @@ export async function handleSlashCommand(
               `${c.cyan(sanitizeTerminalText(s.id))}  [${c.emerald(sanitizeTerminalText(s.model))}]  msgs=${s.messageCount}  cost=${formatMicroUsd(BigInt(s.totalCostMicro || "0"))}  ${c.slate(s.updatedAt)}`,
           )
           .join("\n"),
+      };
+    }
+
+    case "/export": {
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      let format: SessionExportFormat = "md";
+      let outPathArg: string | undefined;
+      for (const tok of tokens) {
+        const lower = tok.toLowerCase();
+        if (lower === "md" || lower === "markdown") {
+          format = "md";
+        } else if (lower === "html" || lower === "htm") {
+          format = "html";
+        } else if (!outPathArg) {
+          outPathArg = tok;
+          if (lower.endsWith(".html") || lower.endsWith(".htm")) format = "html";
+          else if (lower.endsWith(".md")) format = "md";
+        }
+      }
+      const targetPath = outPathArg
+        ? resolve(agent.config.cwd, outPathArg)
+        : defaultSessionExportPath(agent.session.id, format, agent.config.cwd);
+      const rendered =
+        format === "html"
+          ? exportSessionToHtml(agent.session)
+          : exportSessionToMarkdown(agent.session);
+      writeFileAtomic(targetPath, rendered, 0o644, { privateDir: false });
+      return {
+        output: `${c.emerald("✓")} Exported session ${c.cyan(agent.session.id)} as ${format.toUpperCase()} to ${c.white(sanitizeTerminalText(targetPath))} (${agent.session.messages.length} messages).`,
+      };
+    }
+
+    case "/commit": {
+      const ctx = collectCommitContext(agent.config.cwd);
+      if (!ctx.isGitRepo) {
+        return { output: c.amber(ctx.error ?? "Current workspace is not a git repository.") };
+      }
+      if (!ctx.hasAnyChanges) {
+        return { output: c.slate("Working tree is clean — nothing to commit.") };
+      }
+      return {
+        output: "",
+        prompt: buildCommitPrompt(ctx, arg),
+      };
+    }
+
+    case "/pr": {
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      let baseBranch: string | undefined;
+      const hintTokens: string[] = [];
+      for (let i = 0; i < tokens.length; i++) {
+        if ((tokens[i] === "--base" || tokens[i] === "-b") && tokens[i + 1]) {
+          baseBranch = tokens[++i];
+        } else {
+          hintTokens.push(tokens[i]!);
+        }
+      }
+      const ctx = collectPrContext(agent.config.cwd, baseBranch);
+      if (!ctx.isGitRepo) {
+        return { output: c.amber(ctx.error ?? "Current workspace is not a git repository.") };
+      }
+      return {
+        output: "",
+        prompt: buildPrPrompt(ctx, hintTokens.join(" ")),
       };
     }
 
@@ -1606,7 +1817,7 @@ export async function startInteractiveRepl(
         spinner.start("Verifying API key & syncing AivoKey catalog...");
         try {
           const [models, ks] = await Promise.all([
-            fetchModels(agent.config.baseUrl, fetchFn).catch(() => agent.catalog),
+            fetchModels(agent.config.baseUrl, fetchFn, undefined, enteredKey).catch(() => agent.catalog),
             inspectKey(agent.config.baseUrl, enteredKey, fetchFn),
           ]);
           spinner.stop();
@@ -1801,6 +2012,7 @@ export async function startInteractiveRepl(
     const origConfirmAction = agent.callbacks.confirmAction;
     const origConfirmChoice = agent.callbacks.confirmActionChoice;
     const origChooseStrategy = agent.callbacks.chooseStrategy;
+    const origMcpElicitation = agent.callbacks.onMcpElicitation;
     const pauseStreamKeyDuring = async <T>(fn: () => Promise<T>): Promise<T> => {
       stdin.off("keypress", onStreamKey);
       try {
@@ -1820,6 +2032,62 @@ export async function startInteractiveRepl(
     }
     if (origChooseStrategy) {
       agent.callbacks.chooseStrategy = (dec) => pauseStreamKeyDuring(() => origChooseStrategy(dec));
+    }
+    if (!origMcpElicitation && stdin.isTTY) {
+      agent.callbacks.onMcpElicitation = (req: McpElicitationFormRequest) =>
+        pauseStreamKeyDuring(async (): Promise<McpElicitationFormResult> => {
+          onStopTurnSpinner?.();
+          const prevRaw = stdin.isRaw;
+          if (stdin.isTTY) stdin.setRawMode(false);
+          const { createInterface } = await import("node:readline/promises");
+          const rl = createInterface({ input: stdin, output: stdout });
+          try {
+            stdout.write(
+              `\n${c.cyan("╭─")} ${c.bold(`MCP Form (${sanitizeTerminalText(req.server)})`)} — ${sanitizeTerminalText(req.message)}\n` +
+                `${c.cyan("│")} ${c.slate("Type '/cancel' to decline. Press Enter to accept default.")}\n`,
+            );
+            const rawValues = initialElicitationValues(req.fields);
+            for (let attempt = 0; attempt < 3; attempt++) {
+              for (const field of req.fields) {
+                const current = rawValues[field.name] ?? "";
+                const typeHint =
+                  field.type === "enum" && field.enumValues?.length
+                    ? field.enumValues.join("|")
+                    : field.type;
+                const reqMark = field.required ? "*" : "";
+                const defHint = current !== "" ? ` [${current}]` : "";
+                const answer = (
+                  await rl.question(
+                    `${c.cyan("│")} ${field.title}${reqMark} (${typeHint})${defHint}: `,
+                  )
+                ).trim();
+                if (answer.toLowerCase() === "/cancel") {
+                  return { action: "decline" };
+                }
+                if (answer !== "") {
+                  rawValues[field.name] = answer;
+                }
+              }
+              const validated = coerceAndValidateElicitation(req.fields, rawValues);
+              if (validated.ok) {
+                stdout.write(`${c.cyan("╰─")} ${c.emerald("Form submitted.")}\n`);
+                return { action: "accept", content: validated.content };
+              }
+              for (const [fieldName, errMsg] of Object.entries(validated.errors)) {
+                stdout.write(`${c.cyan("│")} ${c.rose(`✗ ${fieldName}: ${errMsg}`)}\n`);
+              }
+            }
+            return { action: "decline" };
+          } catch {
+            return { action: "decline" };
+          } finally {
+            rl.close();
+            if (stdin.isTTY) stdin.setRawMode(Boolean(prevRaw));
+          }
+        });
+    } else if (origMcpElicitation) {
+      agent.callbacks.onMcpElicitation = (req) =>
+        pauseStreamKeyDuring(() => origMcpElicitation(req));
     }
 
     onStartTurnSpinner?.(`Waiting for ${agent.config.model} (Esc to interrupt)...`);
@@ -1861,6 +2129,7 @@ export async function startInteractiveRepl(
       agent.callbacks.confirmAction = origConfirmAction;
       agent.callbacks.confirmActionChoice = origConfirmChoice;
       agent.callbacks.chooseStrategy = origChooseStrategy;
+      agent.callbacks.onMcpElicitation = origMcpElicitation;
       stdin.off("keypress", onStreamKey);
       if (stdin.isTTY) stdin.setRawMode(Boolean(wasRaw));
     }

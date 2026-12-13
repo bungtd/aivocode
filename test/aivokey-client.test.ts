@@ -109,6 +109,18 @@ describe("aivokey-client (/v1/models & /v1/key)", () => {
     expect(chatOnly.supportsTools).toBe(false);
   });
 
+  it("sends Authorization Bearer header on /v1/models when apiKey is provided", async () => {
+    let seenAuth: string | null = null;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      seenAuth = new Headers(init?.headers).get("authorization");
+      return new Response(JSON.stringify(SAMPLE_MODELS_PAYLOAD), { status: 200 });
+    };
+
+    const models = await fetchModels("https://api.aivokey.dev", mockFetch, 15_000, "sk-aivo_models_key");
+    expect(models).toHaveLength(3);
+    expect(seenAuth).toBe("Bearer sk-aivo_models_key");
+  });
+
   it("inspects /v1/key for plan and payg accounts including free_tokens and purchased_tokens", async () => {
     const keyPayload = {
       mode: "plan",

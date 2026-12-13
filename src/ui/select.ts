@@ -21,7 +21,8 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/strategy", description: "Execution strategy (auto · subagent-driven · native · ask)" },
 
   // Sessions
-  { cmd: "/sessions", description: "Browse, switch and resume saved sessions (Ctrl+R)" },
+  { cmd: "/sessions", description: "Browse, search, switch and resume saved sessions (/sessions [search <q>])" },
+  { cmd: "/export", description: "Export current session transcript to Markdown or HTML (/export [md|html] [path])" },
   { cmd: "/new", description: "Start a fresh session (same as /clear)" },
   { cmd: "/clear", description: "Start a fresh session" },
   { cmd: "/fork", description: "Fork the current conversation into a new session" },
@@ -30,6 +31,8 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/redo", description: "Restore file edits reverted by /undo" },
   { cmd: "/checkpoints", description: "Show persisted undo/redo checkpoint history for this session" },
   { cmd: "/diff", description: "Show git diff & files modified in this session" },
+  { cmd: "/commit", description: "Analyze staged/unstaged git diff and create a clean commit (/commit [hint])" },
+  { cmd: "/pr", description: "Draft or open a Pull Request from branch commits (/pr [base] [hint])" },
 
   // Agents & orchestration
   { cmd: "/subagents", description: "Inspect subagent runs, logs & outputs (Alt+U)" },
@@ -61,7 +64,7 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/browser", description: "Browser automation status and browser_* tools" },
   { cmd: "/web", description: "Web search & fetch configuration and provider status" },
   { cmd: "/hooks", description: "Configured lifecycle hooks (SessionStart, PreToolUse, PostToolUse, Stop, …)" },
-  { cmd: "/plugins", description: "Loaded plugin modules, plugin tools and plugin hooks" },
+  { cmd: "/plugins", description: "Manage plugins, manifests, capabilities & sandbox (/plugins [enable|disable|inspect])" },
   { cmd: "/commands", description: "Custom slash commands from .aivokey/commands and plugins" },
   { cmd: "/skills", description: "List or load discovered skills (.aivokey, .opencode, .dsh, .claude)" },
   { cmd: "/acp", description: "Run AivoCode as an Agent Client Protocol server (aivo acp)" },
@@ -71,9 +74,9 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/usage", description: "Session token usage and cost breakdown" },
   { cmd: "/budget", description: "Inspect or set session cost/turn guardrails (/budget [usd|turns <n>|off])" },
   { cmd: "/key", description: "Inspect the current API key and plan limits" },
-  { cmd: "/login", description: "Configure AivoKey API key & gateway URL" },
+  { cmd: "/login", description: "Sign in via browser device flow (/login --browser) or API key (/login <key>)" },
   { cmd: "/audit", description: "Anti-AI-Slop quality audit on modified files" },
-  { cmd: "/memory", description: "View or search self-learning persistent memories" },
+  { cmd: "/memory", description: "Search, edit, delete or prune BM25 persistent memories (/memory [edit|prune|delete])" },
   { cmd: "/telemetry", description: "Span counts, duration by kind, and metric series for this session" },
   { cmd: "/update", description: "Check for newer AivoCode releases and show verified upgrade command" },
   { cmd: "/screenshot", description: "Capture a desktop screenshot and attach it to Vision" },

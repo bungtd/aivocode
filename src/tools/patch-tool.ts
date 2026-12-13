@@ -23,6 +23,9 @@ export interface ApplyPatchParams {
   checkpoints: CheckpointManager;
   authorizeWrite: (relPath: string, absPath: string) => Promise<ToolExecutionResult | null>;
   collectDiagnostics: (absPath: string) => Promise<string>;
+  /** Optional host-editor read/write hooks (used by ACP IDE bridge). */
+  readTextFile?: (absPath: string) => Promise<string | null>;
+  writeTextFile?: (absPath: string, content: string) => Promise<boolean>;
 }
 
 /**
@@ -33,7 +36,8 @@ export async function applyPatchToWorkspace(
   params: ApplyPatchParams,
 ): Promise<ToolExecutionResult> {
   const startedAt = Date.now();
-  const { cwd, patchText, checkpoints, authorizeWrite, collectDiagnostics } = params;
+  const { cwd, patchText, checkpoints, authorizeWrite, collectDiagnostics, readTextFile, writeTextFile } =
+    params;
   if (!patchText.trim()) {
     return { isError: true, output: "patchText is required" };
   }
@@ -148,7 +152,13 @@ export async function applyPatchToWorkspace(
   for (const op of ops) {
     const absPath = resolveWorkspacePath(cwd, op.relPath);
     const existing = staged.get(absPath);
-    const diskBefore = existsSync(absPath) ? readFileSync(absPath, "utf8") : null;
+    const hostBefore = readTextFile ? await readTextFile(absPath).catch(() => null) : null;
+    const diskBefore =
+      hostBefore !== null
+        ? hostBefore
+        : existsSync(absPath)
+          ? readFileSync(absPath, "utf8")
+          : null;
     const currentState = existing ? existing.after : diskBefore;
     const original = currentState ?? "";
 
@@ -251,8 +261,13 @@ export async function applyPatchToWorkspace(
     if (write.after === null) {
       rmSync(write.absPath, { force: true });
     } else {
-      mkdirSync(dirname(write.absPath), { recursive: true });
-      writeFileSync(write.absPath, write.after, "utf8");
+      const wroteViaHost = writeTextFile
+        ? await writeTextFile(write.absPath, write.after).catch(() => false)
+        : false;
+      if (!wroteViaHost) {
+        mkdirSync(dirname(write.absPath), { recursive: true });
+        writeFileSync(write.absPath, write.after, "utf8");
+      }
     }
     lastDiff = {
       filePath: write.relPath,

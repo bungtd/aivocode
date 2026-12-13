@@ -86,6 +86,7 @@ export function expandSafeEnvVars(
 export function redactSecretsInText(text: string): string {
   return text
     .replace(/\bsk-aivo_[A-Za-z0-9_-]{4,}\b/g, "sk-aivo_[REDACTED]")
+    .replace(/\bavk-[A-Za-z0-9_-]{8,}\b/g, "avk-[REDACTED]")
     .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
     .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3")

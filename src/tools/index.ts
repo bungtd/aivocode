@@ -65,6 +65,8 @@ import { applyPatchToWorkspace, stripLineNumberPrefixes } from "./patch-tool.js"
 import {
   buildBuiltinToolSpecs,
   formatTodoList,
+  type HostCapabilitiesBridge,
+  type HostTerminalResult,
   type TodoItem,
   type ToolExecutionDiff,
   type ToolExecutionResult,
@@ -79,7 +81,14 @@ export {
   stripLineNumberPrefixes,
   walkWorkspaceFiles,
 };
-export type { TodoItem, ToolExecutionDiff, ToolExecutionResult, ToolsetOptions };
+export type {
+  HostCapabilitiesBridge,
+  HostTerminalResult,
+  TodoItem,
+  ToolExecutionDiff,
+  ToolExecutionResult,
+  ToolsetOptions,
+};
 
 const MAX_INLINE_OUTPUT_CHARS = 32_000;
 const MAX_SHELL_CAPTURE_CHARS = 1_000_000;
@@ -457,11 +466,11 @@ export function createToolset(opts: ToolsetOptions) {
             label: `read_file(${rawPath})`,
           });
           if (readDenied) return readDenied;
-          if (!existsSync(absPath)) {
-            return { isError: true, output: `File not found: ${rawPath}` };
-          }
-          const st = statSync(absPath);
-          if (st.isDirectory()) {
+
+          let content: string | null = null;
+          const diskExists = existsSync(absPath);
+          const diskStat = diskExists ? statSync(absPath) : null;
+          if (diskStat?.isDirectory()) {
             const entries = readdirSync(absPath, { withFileTypes: true }).map((e) =>
               e.isDirectory() ? `${e.name}/` : e.name,
             );
@@ -472,7 +481,7 @@ export function createToolset(opts: ToolsetOptions) {
             };
           }
 
-          if (isImageFilePath(absPath)) {
+          if (diskExists && isImageFilePath(absPath)) {
             const img = loadImageAttachment(absPath);
             return {
               output: `Loaded image ${rawPath} (${img.mimeType}, ${img.width}x${img.height}, ${Math.round(img.byteSize / 1024)} KB) for visual analysis.`,
@@ -482,20 +491,46 @@ export function createToolset(opts: ToolsetOptions) {
             };
           }
 
-          if (st.size > 10 * 1024 * 1024) {
-            return {
-              isError: true,
-              output: `read_file error: '${rawPath}' is ${(st.size / (1024 * 1024)).toFixed(1)} MB; read it in smaller ranges or use grep_search.`,
-            };
+          if (opts.hostBridge?.readTextFile && !isImageFilePath(absPath)) {
+            const hostContent = await opts.hostBridge
+              .readTextFile({ absPath })
+              .catch(() => null);
+            if (hostContent !== null) {
+              if (hostContent.length > 10 * 1024 * 1024) {
+                return {
+                  isError: true,
+                  output: `read_file error: '${rawPath}' exceeds 10 MB; read it in smaller ranges or use grep_search.`,
+                };
+              }
+              if (hostContent.includes("\0")) {
+                return {
+                  isError: true,
+                  output: `read_file error: '${rawPath}' is a binary file. Use vision_analyze for images or run_shell for binary tooling.`,
+                };
+              }
+              content = hostContent;
+            }
           }
-          const rawBuffer = readFileSync(absPath);
-          if (rawBuffer.includes(0)) {
-            return {
-              isError: true,
-              output: `read_file error: '${rawPath}' is a binary file. Use vision_analyze for images or run_shell for binary tooling.`,
-            };
+
+          if (content === null) {
+            if (!diskExists || !diskStat) {
+              return { isError: true, output: `File not found: ${rawPath}` };
+            }
+            if (diskStat.size > 10 * 1024 * 1024) {
+              return {
+                isError: true,
+                output: `read_file error: '${rawPath}' is ${(diskStat.size / (1024 * 1024)).toFixed(1)} MB; read it in smaller ranges or use grep_search.`,
+              };
+            }
+            const rawBuffer = readFileSync(absPath);
+            if (rawBuffer.includes(0)) {
+              return {
+                isError: true,
+                output: `read_file error: '${rawPath}' is a binary file. Use vision_analyze for images or run_shell for binary tooling.`,
+              };
+            }
+            content = rawBuffer.toString("utf8");
           }
-          const content = rawBuffer.toString("utf8");
           const lines = content.split(/\r?\n/);
           const offset = Math.max(1, typeof args.offset === "number" ? Math.floor(args.offset) : 1);
           const limit = Math.max(
@@ -567,10 +602,23 @@ export function createToolset(opts: ToolsetOptions) {
               output: `write_file error: '${rawPath}' is a directory, not a file.`,
             };
           }
-          const before = existsSync(absPath) ? readFileSync(absPath, "utf8") : "";
+          const hostBefore = opts.hostBridge?.readTextFile
+            ? await opts.hostBridge.readTextFile({ absPath }).catch(() => null)
+            : null;
+          const before =
+            hostBefore !== null
+              ? hostBefore
+              : existsSync(absPath)
+                ? readFileSync(absPath, "utf8")
+                : "";
           opts.checkpoints.snapshotBeforeWrite(absPath);
-          mkdirSync(dirname(absPath), { recursive: true });
-          writeFileSync(absPath, content, "utf8");
+          const wroteViaHost = opts.hostBridge?.writeTextFile
+            ? await opts.hostBridge.writeTextFile({ absPath, content }).catch(() => false)
+            : false;
+          if (!wroteViaHost) {
+            mkdirSync(dirname(absPath), { recursive: true });
+            writeFileSync(absPath, content, "utf8");
+          }
           const lineCount = content.split(/\r?\n/).length;
           const lspSummary = await collectDiagnosticsSummary(opts.lspManager, absPath, opts.cwd);
           return {
@@ -823,17 +871,19 @@ export function createToolset(opts: ToolsetOptions) {
             label: `edit_file(${rawPath})`,
           });
           if (guard) return guard;
-          if (!existsSync(absPath)) {
-            return { isError: true, output: `File not found: ${rawPath}` };
-          }
-          if (statSync(absPath).isDirectory()) {
+          if (existsSync(absPath) && statSync(absPath).isDirectory()) {
             return {
               isError: true,
               output: `edit_file error: '${rawPath}' is a directory, not a file. Specify a file path.`,
             };
           }
-
-          const original = readFileSync(absPath, "utf8");
+          const hostOriginal = opts.hostBridge?.readTextFile
+            ? await opts.hostBridge.readTextFile({ absPath }).catch(() => null)
+            : null;
+          if (hostOriginal === null && !existsSync(absPath)) {
+            return { isError: true, output: `File not found: ${rawPath}` };
+          }
+          const original = hostOriginal !== null ? hostOriginal : readFileSync(absPath, "utf8");
           const usesCrlf = original.includes("\r\n");
           const normOriginal = original.replace(/\r\n/g, "\n");
 
@@ -905,7 +955,14 @@ export function createToolset(opts: ToolsetOptions) {
 
           const finalContent = usesCrlf ? updatedLf.replace(/\n/g, "\r\n") : updatedLf;
           opts.checkpoints.snapshotBeforeWrite(absPath);
-          writeFileSync(absPath, finalContent, "utf8");
+          const wroteViaHost = opts.hostBridge?.writeTextFile
+            ? await opts.hostBridge
+                .writeTextFile({ absPath, content: finalContent })
+                .catch(() => false)
+            : false;
+          if (!wroteViaHost) {
+            writeFileSync(absPath, finalContent, "utf8");
+          }
           const lspSummary = await collectDiagnosticsSummary(opts.lspManager, absPath, opts.cwd);
           return {
             output: `Edited ${rawPath} (${replacedCount} replacement${replacedCount > 1 ? "s" : ""})${lspSummary}`,
@@ -916,6 +973,7 @@ export function createToolset(opts: ToolsetOptions) {
         }
 
         case "apply_patch": {
+          const bridge = opts.hostBridge;
           return applyPatchToWorkspace({
             cwd: opts.cwd,
             patchText: String(args.patchText ?? ""),
@@ -927,6 +985,15 @@ export function createToolset(opts: ToolsetOptions) {
               }),
             collectDiagnostics: (absPath) =>
               collectDiagnosticsSummary(opts.lspManager, absPath, opts.cwd),
+            ...(bridge?.readTextFile
+              ? { readTextFile: (absPath: string) => bridge.readTextFile!({ absPath }) }
+              : {}),
+            ...(bridge?.writeTextFile
+              ? {
+                  writeTextFile: (absPath: string, content: string) =>
+                    bridge.writeTextFile!({ absPath, content }),
+                }
+              : {}),
           });
         }
 
@@ -1256,7 +1323,43 @@ export function createToolset(opts: ToolsetOptions) {
               ? Math.min(args.timeoutMs, 300_000)
               : 60_000;
 
-          const output = await new Promise<{ text: string; code: number }>((resPromise) => {
+          let hostTermResult: HostTerminalResult | null = null;
+          if (opts.hostBridge?.runTerminal) {
+            const cleanHostEnv: Record<string, string> = {};
+            for (const [k, v] of Object.entries(childEnv)) {
+              if (typeof v === "string") cleanHostEnv[k] = v;
+            }
+            hostTermResult = await opts.hostBridge
+              .runTerminal({
+                command: sandboxed.bin,
+                args: sandboxed.args,
+                cwd: workdir,
+                env: cleanHostEnv,
+                timeoutMs,
+                signal: opts.signal,
+              })
+              .catch(() => null);
+          }
+
+          const output =
+            hostTermResult !== null
+              ? {
+                  text:
+                    [hostTermResult.stdout, hostTermResult.stderr]
+                      .filter(Boolean)
+                      .join("\n")
+                      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+                      .trim() ||
+                    (hostTermResult.exitCode === 0
+                      ? "(no output)"
+                      : hostTermResult.aborted
+                        ? "Command cancelled by user"
+                        : hostTermResult.timedOut
+                          ? "Command timed out"
+                          : "Command failed"),
+                  code: hostTermResult.exitCode,
+                }
+              : await new Promise<{ text: string; code: number }>((resPromise) => {
             const child = spawn(sandboxed.bin, sandboxed.args, {
               cwd: workdir,
               stdio: ["ignore", "pipe", "pipe"],

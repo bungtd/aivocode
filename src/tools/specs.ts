@@ -38,6 +38,36 @@ export interface ToolExecutionResult {
   imageAttachments?: ImageAttachment[];
 }
 
+export interface HostTerminalResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut?: boolean;
+  aborted?: boolean;
+}
+
+/**
+ * Optional host-editor capability bridge (used by ACP IDE hosts such as Zed/Neovim/VS Code
+ * to delegate file reads/writes to open editor buffers and foreground shell commands to IDE terminals).
+ * Returning `null` (or `false` for `writeTextFile`) transparently falls back to local disk/process execution.
+ */
+export interface HostCapabilitiesBridge {
+  readTextFile?: (params: {
+    absPath: string;
+    line?: number;
+    limit?: number;
+  }) => Promise<string | null>;
+  writeTextFile?: (params: { absPath: string; content: string }) => Promise<boolean>;
+  runTerminal?: (params: {
+    command: string;
+    args?: string[];
+    cwd: string;
+    env: Record<string, string>;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }) => Promise<HostTerminalResult | null>;
+}
+
 export interface ToolsetOptions {
   cwd: string;
   mode: PermissionMode;
@@ -83,6 +113,8 @@ export interface ToolsetOptions {
   envAllow?: string[];
   /** Session network policy, enforced by browser navigation. */
   network?: "allow" | "deny";
+  /** Optional host-editor bridge for ACP fs/* and terminal/* delegation. */
+  hostBridge?: HostCapabilitiesBridge;
 }
 
 export function formatTodoList(todos: TodoItem[]): string {

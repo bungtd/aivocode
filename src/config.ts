@@ -96,6 +96,13 @@ export interface McpServerConfig {
   approval?: "auto" | "ask" | "deny";
 }
 
+export interface PluginPolicyConfig {
+  /** Plugin names explicitly enabled by the user (required for workspace manifest plugins). */
+  enabled?: string[];
+  /** Plugin names explicitly disabled by the user. */
+  disabled?: string[];
+}
+
 export interface UserConfigFile {
   apiKey?: string;
   baseUrl?: string;
@@ -126,6 +133,8 @@ export interface UserConfigFile {
   telemetry?: TelemetryConfig;
   /** Workspace directories explicitly trusted by the user to run repo hooks/MCP/LSP/plugins/baseUrl. */
   trustedWorkspaces?: string[];
+  /** Global plugin enable/disable policy (never loaded from workspace `.aivokey.json`). */
+  plugins?: PluginPolicyConfig;
 }
 
 export interface AivoConfig {
@@ -162,6 +171,8 @@ export interface AivoConfig {
   workspaceTrusted?: boolean;
   /** Security-sensitive workspace settings skipped because the workspace is not yet trusted. */
   untrustedWorkspaceItems?: string[];
+  /** Global plugin enable/disable policy (strictly from `~/.aivokey/config.json`). */
+  plugins?: PluginPolicyConfig;
   cwd: string;
   globalConfigPath: string;
 }
@@ -264,7 +275,7 @@ export function matchCatalogModelId(
 
 export function looksLikeApiKey(value: string): boolean {
   const v = value.trim();
-  return /^sk-[a-zA-Z0-9_-]{12,}$/.test(v);
+  return /^(?:sk-|avk-)[a-zA-Z0-9_-]{12,}$/.test(v);
 }
 
 export function maskApiKey(key: string): string {
@@ -478,6 +489,21 @@ export function loadUserConfig(path: string = defaultGlobalConfigPath()): UserCo
       ];
       if (normalized.length > 0) cfg.trustedWorkspaces = normalized;
     }
+    if (typeof raw.plugins === "object" && raw.plugins !== null && !Array.isArray(raw.plugins)) {
+      const pRaw = raw.plugins as Record<string, unknown>;
+      const enabled = Array.isArray(pRaw.enabled)
+        ? [...new Set(pRaw.enabled.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim()))]
+        : undefined;
+      const disabled = Array.isArray(pRaw.disabled)
+        ? [...new Set(pRaw.disabled.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim()))]
+        : undefined;
+      if ((enabled && enabled.length > 0) || (disabled && disabled.length > 0)) {
+        cfg.plugins = {
+          ...(enabled && enabled.length > 0 ? { enabled } : {}),
+          ...(disabled && disabled.length > 0 ? { disabled } : {}),
+        };
+      }
+    }
     return cfg;
   } catch {
     return {};
@@ -490,7 +516,33 @@ const GLOBAL_ONLY_CONFIG_KEYS = new Set<keyof UserConfigFile>([
   "setupCompleted",
   "trustedWorkspaces",
   "telemetry",
+  "plugins",
 ]);
+
+/** Persists a global enable/disable toggle for a named plugin in `~/.aivokey/config.json`. */
+export function setPluginEnabledState(
+  name: string,
+  enabled: boolean,
+  globalConfigPath: string = defaultGlobalConfigPath(),
+): PluginPolicyConfig {
+  const cleanName = name.trim();
+  const existing = loadUserConfig(globalConfigPath);
+  const enabledSet = new Set(existing.plugins?.enabled ?? []);
+  const disabledSet = new Set(existing.plugins?.disabled ?? []);
+  if (enabled) {
+    enabledSet.add(cleanName);
+    disabledSet.delete(cleanName);
+  } else {
+    disabledSet.add(cleanName);
+    enabledSet.delete(cleanName);
+  }
+  const nextPolicy: PluginPolicyConfig = {
+    ...(enabledSet.size > 0 ? { enabled: [...enabledSet] } : {}),
+    ...(disabledSet.size > 0 ? { disabled: [...disabledSet] } : {}),
+  };
+  saveUserConfig({ plugins: nextPolicy }, globalConfigPath);
+  return nextPolicy;
+}
 
 export function normalizeTrustedWorkspacePath(dir: string): string {
   const real = policyRealPath(dir);
@@ -998,6 +1050,7 @@ export function resolveConfig(opts: ResolveConfigOptions = {}): AivoConfig {
     ...(telemetry ? { telemetry } : {}),
     workspaceTrusted,
     ...(untrustedWorkspaceItems.length > 0 ? { untrustedWorkspaceItems } : {}),
+    ...(globalCfg.plugins ? { plugins: globalCfg.plugins } : {}),
     cwd,
     globalConfigPath,
   };
