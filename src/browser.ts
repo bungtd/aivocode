@@ -14,7 +14,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadImageAttachment, type ImageAttachment } from "./vision.js";
 import { findHeadlessBrowserBinary } from "./computer-use.js";
@@ -24,6 +24,19 @@ import { killProcessTree } from "./shared/process-tree.js";
 const DEFAULT_ACTION_TIMEOUT_MS = 20_000;
 const MAX_TEXT_CHARS = 24_000;
 const MAX_CONSOLE_ENTRIES = 100;
+
+/**
+ * Normalizes a browser navigation target into a valid URL.
+ * Distinguishes real URL schemes (`http:`, `https:`, `file:`, `data:`, `about:`) from
+ * single-letter Windows drive paths (`C:\...` / `C:/...`), and resolves absolute or
+ * relative filesystem paths cleanly on both POSIX and Windows.
+ */
+export function resolveBrowserUrl(raw: string, cwd: string): string {
+  const trimmed = raw.trim();
+  if (/^[a-z][a-z0-9+.-]{1,}:/i.test(trimmed)) return trimmed;
+  const abs = isAbsolute(trimmed) ? resolve(trimmed) : resolve(cwd, trimmed);
+  return pathToFileURL(abs).href;
+}
 
 export interface BrowserActionOptions {
   cwd: string;
@@ -538,11 +551,7 @@ export class BrowserSession {
   }
 
   private resolveUrl(raw: string): string {
-    const trimmed = raw.trim();
-    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
-    // Bare path: resolve relative to the workspace and load from disk.
-    const abs = join(this.options.cwd, trimmed.replace(/^\.?\//, ""));
-    return pathToFileURL(abs).href;
+    return resolveBrowserUrl(raw, this.options.cwd);
   }
 
   async open(rawUrl: string): Promise<BrowserResult> {

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { CheckpointManager } from "../src/checkpoint.js";
 import { createToolset, type TodoItem } from "../src/tools/index.js";
 import {
@@ -79,17 +80,15 @@ describe("Regression tests for real session bugs (ses_mvpuvolp_d1ccd69ad3)", () 
     expect(normalizeSendKeysExpression("Ctrl+0")).toBe("^0");
     expect(normalizeSendKeysExpression("PageDown")).toBe("{PGDN}");
 
-    const resolvedFileUrl = resolveOpenUrlTarget(
-      "file:///C:/Dev/Projects/test_aivo_cli/index.html",
-      "C:/Dev/Projects/test_aivo_cli",
-    );
-    expect(resolvedFileUrl).toBe("file:///C:/Dev/Projects/test_aivo_cli/index.html");
+    const sampleDir = resolve(tmpdir(), "test_aivo_cli");
+    const sampleHtml = join(sampleDir, "index.html");
+    const expectedFileUrl = pathToFileURL(sampleHtml).href;
 
-    const resolvedRelHtml = resolveOpenUrlTarget(
-      "index.html",
-      "C:/Dev/Projects/test_aivo_cli",
-    );
-    expect(resolvedRelHtml).toMatch(/^file:\/\/\//);
+    const resolvedFileUrl = resolveOpenUrlTarget(expectedFileUrl, sampleDir);
+    expect(resolvedFileUrl).toBe(expectedFileUrl);
+
+    const resolvedRelHtml = resolveOpenUrlTarget("index.html", sampleDir);
+    expect(resolvedRelHtml).toBe(expectedFileUrl);
   });
 
   it("4. classifies execution strategy (subagent-driven vs native), auto-advances live todos, and runs review-fix verification", () => {

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { BrowserSession } from "../src/browser.js";
+import { pathToFileURL } from "node:url";
+import { BrowserSession, resolveBrowserUrl } from "../src/browser.js";
 import { findHeadlessBrowserBinary } from "../src/computer-use.js";
 import {
   NotebookError,
@@ -132,6 +133,24 @@ describe("Notebook editing", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
+  });
+});
+
+describe("resolveBrowserUrl (cross-platform path & scheme handling)", () => {
+  it("preserves real URL schemes and resolves both relative and absolute filesystem paths cleanly", () => {
+    const baseDir = resolve(tmpdir(), "aivo-browser-url-test");
+    const absPage = join(baseDir, "index.html");
+    const expected = pathToFileURL(absPage).href;
+
+    expect(resolveBrowserUrl("https://aivokey.dev/docs", baseDir)).toBe("https://aivokey.dev/docs");
+    expect(resolveBrowserUrl("http://127.0.0.1:4000/", baseDir)).toBe("http://127.0.0.1:4000/");
+    expect(resolveBrowserUrl("about:blank", baseDir)).toBe("about:blank");
+    expect(resolveBrowserUrl(expected, baseDir)).toBe(expected);
+    // Absolute path must NOT be concatenated onto cwd (regression for Linux/macOS doubled paths and Windows drive letters)
+    expect(resolveBrowserUrl(absPage, baseDir)).toBe(expected);
+    // Relative paths resolve against cwd
+    expect(resolveBrowserUrl("index.html", baseDir)).toBe(expected);
+    expect(resolveBrowserUrl("./index.html", baseDir)).toBe(expected);
   });
 });
 
