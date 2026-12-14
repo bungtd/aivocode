@@ -1,13 +1,6 @@
 import { stdin, stdout } from "node:process";
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
-import { writeFileAtomic } from "./fs-util.js";
-import {
-  defaultSessionExportPath,
-  exportSessionToHtml,
-  exportSessionToMarkdown,
-  type SessionExportFormat,
-} from "./session-export.js";
+import type { SessionExportFormat } from "./session-export.js";
 import {
   DEFAULT_FAST_MODEL,
   DEFAULT_MODEL,
@@ -67,11 +60,8 @@ import { HookRunner, loadCustomCommands } from "./hooks.js";
 import { PluginRuntime, VALID_PLUGIN_CAPABILITIES, type PluginCapability } from "./plugins.js";
 import { runWorkspaceInit } from "./init.js";
 import {
-  buildStructuredReviewPrompt,
-  collectReviewDiff,
-  evaluateFailThreshold,
-  parseReviewFindings,
   VALID_REVIEW_SEVERITIES,
+  type ReviewOutputFormat,
   type ReviewSeverity,
 } from "./review.js";
 import {
@@ -81,6 +71,21 @@ import {
   scaffoldManifestPlugin,
   upsertMcpServerConfig,
 } from "./scaffolding.js";
+import {
+  inspectIdeIntegrations,
+  normalizeSupportedIde,
+  setupIdeIntegration,
+  SUPPORTED_IDES,
+} from "./ide-setup.js";
+import {
+  buildSchemaCorrectionPrompt,
+  buildStructuredOutputInstruction,
+  extractJsonCandidate,
+  loadOutputSchema,
+  validateAgainstJsonSchema,
+} from "./schema-validate.js";
+import { runReviewSubcommand } from "./cli/review-cmd.js";
+import { runSessionsSubcommand } from "./cli/sessions-cmd.js";
 import {
   c,
   createTerminalSanitizer,
@@ -99,6 +104,7 @@ export type CliCommand =
   | "workflow"
   | "init"
   | "review"
+  | "ide"
   | "teams"
   | "config"
   | "trust"
@@ -164,7 +170,19 @@ export interface ParsedCliArgs {
   baseBranch?: string;
   /** `aivo review --fail-on <severity>`: exit with code 2 when findings meet severity. */
   failOn?: ReviewSeverity;
-  /** `aivo plugins init --workspace`: scaffold inside `.aivokey/plugins/` instead of global. */
+  /** `aivo review --format <text|json|sarif>`: output format for code review. */
+  reviewFormat?: ReviewOutputFormat;
+  /** `aivo review --comment`: post or update a GitHub Pull Request review comment. */
+  reviewComment?: boolean;
+  /** `aivo review --pr <number>`: explicit GitHub Pull Request number for `--comment`. */
+  reviewPrNumber?: string;
+  /** `aivo sessions fork --at <turn>`: fork session up through 1-based user turn N. */
+  forkAtTurn?: number;
+  /** `aivo -p ... --output-schema <path|json>`: enforce JSON Schema on final output. */
+  outputSchema?: string;
+  /** `aivo -p ... --schema-retries <n>`: corrective retry turns on schema violation (default 1). */
+  schemaRetries?: number;
+  /** `aivo plugins init --workspace` / `aivo ide setup --workspace`: project-local scope. */
   workspaceScope?: boolean;
   /** `aivo plugins init --capabilities tools,hooks`: capability list for generated plugin.json. */
   capabilities?: PluginCapability[];
@@ -213,6 +231,12 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let staged = false;
   let baseBranch: string | undefined;
   let failOn: ReviewSeverity | undefined;
+  let reviewFormat: ReviewOutputFormat | undefined;
+  let reviewComment = false;
+  let reviewPrNumber: string | undefined;
+  let forkAtTurn: number | undefined;
+  let outputSchema: string | undefined;
+  let schemaRetries: number | undefined;
   let workspaceScope = false;
   let capabilities: PluginCapability[] | undefined;
   let mcpUrl: string | undefined;
@@ -327,8 +351,43 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
         exportFormat = "md";
       } else if (fmt === "html" || fmt === "htm") {
         exportFormat = "html";
+      } else if (fmt === "text" || fmt === "json" || fmt === "sarif") {
+        reviewFormat = fmt;
       } else if (!parseError) {
-        parseError = `Invalid --format '${taken.value}'. Valid: md, html.`;
+        parseError = `Invalid --format '${taken.value}'. Valid: md, html, text, json, sarif.`;
+      }
+    } else if (arg === "--comment") {
+      reviewComment = true;
+    } else if (arg === "--pr") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const cleaned = taken.value.replace(/^#/, "").trim();
+      if (/^\d+$/.test(cleaned)) {
+        reviewPrNumber = cleaned;
+      } else if (!parseError) {
+        parseError = `Invalid --pr '${taken.value}'. Expected a positive Pull Request number.`;
+      }
+    } else if (arg === "--at") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const parsedTurn = Number.parseInt(taken.value, 10);
+      if (/^\d+$/.test(taken.value.trim()) && parsedTurn >= 1) {
+        forkAtTurn = parsedTurn;
+      } else if (!parseError) {
+        parseError = `Invalid --at '${taken.value}'. Expected a positive integer user turn.`;
+      }
+    } else if (arg === "--output-schema") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) outputSchema = taken.value.trim();
+    } else if (arg === "--schema-retries") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const retries = Number.parseInt(taken.value, 10);
+      if (/^\d+$/.test(taken.value.trim()) && retries >= 0 && retries <= 5) {
+        schemaRetries = retries;
+      } else if (!parseError) {
+        parseError = `Invalid --schema-retries '${taken.value}'. Expected an integer between 0 and 5.`;
       }
     } else if (arg === "--out" || arg === "-o") {
       const taken = takeValue(arg, i);
@@ -535,6 +594,12 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     staged,
     ...(baseBranch ? { baseBranch } : {}),
     ...(failOn ? { failOn } : {}),
+    ...(reviewFormat ? { reviewFormat } : {}),
+    reviewComment,
+    ...(reviewPrNumber ? { reviewPrNumber } : {}),
+    ...(forkAtTurn !== undefined ? { forkAtTurn } : {}),
+    ...(outputSchema ? { outputSchema } : {}),
+    ...(schemaRetries !== undefined ? { schemaRetries } : {}),
     workspaceScope,
     ...(capabilities ? { capabilities } : {}),
     ...(mcpUrl ? { mcpUrl } : {}),
@@ -563,6 +628,9 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   }
   if (first === "review") {
     return { command: "review", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
+  }
+  if (first === "ide") {
+    return { command: "ide", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "teams") {
     return { command: "teams", prompt: "", filter: filterFlag, mini, ...shared };
@@ -640,6 +708,10 @@ export interface RunCliOptions {
   openUrlFn?: (url: string) => Promise<boolean>;
   /** Optional polling interval override (ms) for `aivo login --browser` tests. */
   pollIntervalOverrideMs?: number;
+  /** Optional sessions storage directory override (primarily for tests). */
+  sessionsDir?: string;
+  /** Optional home directory override for `aivo ide` config resolution (primarily for tests). */
+  homeDir?: string;
 }
 
 /**
@@ -826,7 +898,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  aivo -p \"<prompt>\"            Alias for `aivo run`",
         "  aivo workflow \"<goal>\"        Execute a multi-stage Specialist Agent Team workflow",
         "  aivo init [--dry-run|--force|--with-config]  Detect stack and scaffold AGENTS.md",
-        "  aivo review [--staged|--base main] [--fail-on high] [--json]  Structured AI code review",
+        "  aivo review [--staged|--base main] [--format text|json|sarif] [--out <f>] [--fail-on high] [--comment]",
+        "  aivo ide [status|setup <zed|vscode|cursor|jetbrains>] [--workspace] [--dry-run]  Configure IDE ACP integration",
         "  aivo teams                    List all 7 specialist Agent Teams (Full-Stack, Backend, Frontend, Android, Blender 3D, GameDev, Autopilot)",
         "  aivo config [key value]       Inspect or update persistent AivoCode configuration",
         "  aivo trust [list|revoke]      Manage Workspace Trust for project hooks, plugins, MCP & LSP",
@@ -834,7 +907,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  aivo status                   Inspect live AivoKey balance, free tokens & plan quota",
         "  aivo doctor                   Verify AivoKey gateway connectivity, key & model setup",
         "  aivo login [--browser|<key>]  Sign in via browser device flow or save an API key",
-        "  aivo sessions [search <q>|export <id> --format md|html]  List, search or export saved sessions",
+        "  aivo sessions [search <q>|fork <id> --at <n>|export <id> --format md|html]  Manage saved sessions",
         "  aivo mcp [presets|add|remove|auth|restart]  Manage & authorize MCP servers/tools",
         "  aivo lsp [--json|restart [srv]]  Inspect or restart LSP servers for code intelligence",
         "  aivo hooks [--json]           Show lifecycle hooks and custom slash commands",
@@ -870,6 +943,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  -c, --continue                Resume most recent session",
         "  -s, --session <id>            Resume specific session ID",
         "  --json                        Machine-readable final result for one-shot runs",
+        "  --output-schema <file|json>   Validate one-shot JSON output against JSON Schema (exit 2 on failure)",
+        "  --schema-retries <0..5>       Corrective retries when --output-schema fails (default: 1)",
         "  --events-json                 Newline-delimited JSON event stream (headless/CI)",
         "  --full-output                 Include full tool output in --events-json",
         "  --trace <path>                Write JSONL execution trace to file",
@@ -1298,89 +1373,100 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     }
   }
 
-  if (parsed.command === "sessions") {
-    const sessionStore = new SessionStore();
+  if (parsed.command === "ide") {
     const tokens = parsed.prompt.trim().split(/\s+/).filter(Boolean);
-    const sub = (tokens[0] ?? "").toLowerCase();
+    const sub = (tokens[0] ?? "status").toLowerCase();
+    const ideOpts = {
+      cwd: config.cwd,
+      workspace: parsed.workspaceScope,
+      dryRun: parsed.dryRun,
+      command: parsed.mcpCommand,
+      homeDir: opts.homeDir,
+      env: envRef,
+    };
 
-    if (sub === "search") {
-      const query = tokens.slice(1).join(" ").trim();
-      if (!query) {
-        writeOut('Usage: aivo sessions search "<query>" [--json]');
-        return 1;
-      }
-      const hits = sessionStore.searchSessions(query, { limit: 20 });
+    if (sub === "status" || sub === "list") {
+      const entries = inspectIdeIntegrations(ideOpts);
       if (parsed.json) {
-        writeOut(JSON.stringify({ query, hits }, null, 2));
-      } else if (hits.length === 0) {
-        writeOut(`No saved sessions matched '${sanitizeTerminalText(query)}'.`);
+        writeOut(JSON.stringify({ ides: entries }, null, 2));
       } else {
-        for (const h of hits) {
+        writeOut(`${c.cyan("◆")} ${c.bold("AivoCode IDE ACP Integration Status")}`);
+        for (const entry of entries) {
+          const badge = entry.configured
+            ? c.emerald("[configured]")
+            : entry.configExists
+              ? c.amber("[not configured]")
+              : c.slate("[no config file]");
           writeOut(
-            `${c.cyan(sanitizeTerminalText(h.id))}  [${c.emerald(sanitizeTerminalText(h.model))}]  matches=${h.matchCount}  ${c.slate(sanitizeTerminalText(h.snippet))}`,
+            `  • ${c.white(entry.ide.padEnd(10))} ${badge}  ${c.slate(sanitizeTerminalText(entry.path))}`,
           );
         }
+        writeOut("");
+        writeOut(
+          c.slate(
+            "Configure: aivo ide setup <zed|vscode|cursor|jetbrains> [--workspace] [--dry-run]",
+          ),
+        );
       }
       return 0;
     }
 
-    if (sub === "export") {
-      const targetId = tokens[1]?.trim() || parsed.sessionId || sessionStore.listSessions(1)[0]?.id;
-      if (!targetId) {
-        writeOut("No saved sessions found to export.");
+    if (sub === "setup") {
+      const targetRaw = tokens[1] ?? "";
+      const ide = normalizeSupportedIde(targetRaw);
+      if (!ide) {
+        writeOut(
+          `Usage: aivo ide setup <${SUPPORTED_IDES.join("|")}> [--workspace] [--dry-run] [--json]`,
+        );
         return 1;
       }
-      const session = sessionStore.loadSession(targetId);
-      if (!session) {
-        writeOut(`Session '${sanitizeTerminalText(targetId)}' not found.`);
-        return 1;
-      }
-      let format: SessionExportFormat = parsed.exportFormat ?? "md";
-      if (!parsed.exportFormat && parsed.exportOutPath) {
-        const lowerOut = parsed.exportOutPath.toLowerCase();
-        if (lowerOut.endsWith(".html") || lowerOut.endsWith(".htm")) format = "html";
-      }
-      const rendered =
-        format === "html"
-          ? exportSessionToHtml(session)
-          : exportSessionToMarkdown(session);
-      if (parsed.exportOutPath === "-") {
-        writeOut(rendered);
+      try {
+        const res = setupIdeIntegration(ide, ideOpts);
+        if (parsed.json) {
+          writeOut(JSON.stringify(res, null, 2));
+        } else {
+          writeOut(
+            `${c.emerald("✓")} ${c.bold(res.label)} (${res.scope}) — ${res.status}`,
+          );
+          writeOut(`  Path   : ${c.white(sanitizeTerminalText(res.path))}`);
+          if (res.backupPath) {
+            writeOut(`  Backup : ${c.slate(sanitizeTerminalText(res.backupPath))}`);
+          }
+          if (parsed.dryRun) {
+            writeOut("");
+            writeOut(res.content.trimEnd());
+          }
+          for (const note of res.notes) {
+            writeOut(`  ${c.slate(note)}`);
+          }
+        }
         return 0;
-      }
-      const outFile = parsed.exportOutPath
-        ? resolve(config.cwd, parsed.exportOutPath)
-        : defaultSessionExportPath(session.id, format, config.cwd);
-      writeFileAtomic(outFile, rendered, 0o644, { privateDir: false });
-      if (parsed.json) {
-        writeOut(JSON.stringify({ sessionId: session.id, format, path: outFile }, null, 2));
-      } else {
-        writeOut(
-          `${c.emerald("✓")} Exported session ${c.cyan(session.id)} as ${format.toUpperCase()} to ${sanitizeTerminalText(outFile)}.`,
+      } catch (err) {
+        writeErr(
+          `Error: ${err instanceof Error ? err.message : String(err)}`,
         );
+        return 1;
       }
-      return 0;
     }
 
-    const list = sessionStore.listSessions(15);
-    if (list.length === 0) {
-      writeOut("No saved sessions found.");
-    } else if (parsed.json) {
-      writeOut(JSON.stringify({ sessions: list, current: parsed.sessionId ?? null }, null, 2));
-    } else {
-      for (const s of list) {
-        writeOut(
-          `${c.cyan(sanitizeTerminalText(s.id))}  [${c.emerald(sanitizeTerminalText(s.model))}]  msgs=${s.messageCount}  cost=${formatMicroUsd(BigInt(s.totalCostMicro || "0"))}  ${c.slate(s.updatedAt)}`,
-        );
-      }
-      writeOut("");
-      writeOut(
-        c.slate(
-          "Resume: aivo -c · aivo -s <id> · Search: aivo sessions search <query> · Export: aivo sessions export <id> --format md|html",
-        ),
-      );
-    }
-    return 0;
+    writeOut(
+      `Usage: aivo ide [status|setup <${SUPPORTED_IDES.join("|")}>] [--workspace] [--dry-run] [--json]`,
+    );
+    return 1;
+  }
+
+  if (parsed.command === "sessions") {
+    return runSessionsSubcommand({
+      cwd: config.cwd,
+      prompt: parsed.prompt,
+      sessionId: parsed.sessionId,
+      json: Boolean(parsed.json),
+      exportFormat: parsed.exportFormat,
+      exportOutPath: parsed.exportOutPath,
+      forkAtTurn: parsed.forkAtTurn,
+      sessionsDir: opts.sessionsDir,
+      writeOut,
+    });
   }
 
   if (parsed.command === "acp") {
@@ -1787,10 +1873,16 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     );
     inThinkingBlock = false;
   };
+  const suppressStdoutStream = Boolean(
+    parsed.json ||
+      parsed.outputSchema ||
+      (parsed.command === "review" &&
+        (parsed.reviewFormat === "sarif" || parsed.reviewFormat === "json")),
+  );
   const flushTextStream = () => {
     closeThinkingBlock();
     const tail = textSanitizer.flush();
-    if (tail && !parsed.json && !emitEvent) {
+    if (tail && !suppressStdoutStream && !emitEvent) {
       streamedAnyText = true;
       process.stdout.write(tail);
     }
@@ -1846,7 +1938,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           emitEvent({ type: "reasoning", text: d });
           return;
         }
-        if (parsed.json) return;
+        if (suppressStdoutStream) return;
         turnSpinner.stop();
         const safe = reasoningSanitizer.push(d);
         if (!safe) return;
@@ -1865,7 +1957,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           emitEvent({ type: "text", text: d });
           return;
         }
-        if (parsed.json) return;
+        if (suppressStdoutStream) return;
         turnSpinner.stop();
         closeThinkingBlock();
         const safe = textSanitizer.push(d);
@@ -1879,7 +1971,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           emitEvent({ type: "tool_start", name, args });
           return;
         }
-        if (parsed.json) return;
+        if (suppressStdoutStream) return;
         turnSpinner.stop();
         closeThinkingBlock();
         turnSpinner.start(`Running ${name}...`);
@@ -1910,7 +2002,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           emitEvent(event);
           return;
         }
-        if (parsed.json) return;
+        if (suppressStdoutStream) return;
         turnSpinner.stop();
         const card = renderToolCallCard({
           name,
@@ -2015,73 +2107,27 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   }
 
   if (parsed.command === "review") {
-    const diffCtx = collectReviewDiff(config.cwd, {
+    return runReviewSubcommand(agent, {
+      cwd: config.cwd,
+      prompt: parsed.prompt,
       staged: parsed.staged,
       baseBranch: parsed.baseBranch,
+      failOn: parsed.failOn,
+      json: Boolean(parsed.json),
+      format: parsed.reviewFormat,
+      outPath: parsed.exportOutPath,
+      comment: parsed.reviewComment,
+      prNumber: parsed.reviewPrNumber,
+      env: envRef,
+      fetchFn,
+      hasCustomWriteOut: Boolean(opts.writeOut),
+      streamedAnyText: () => streamedAnyText,
+      flushTextStream,
+      stopSpinner: () => turnSpinner.stop(),
+      closeThinkingBlock,
+      writeOut,
+      writeErr,
     });
-    if (!diffCtx.isGitRepo) {
-      writeErr(`Error: ${diffCtx.error ?? "Current workspace is not a git repository."}`);
-      agent.dispose();
-      return 1;
-    }
-    if (diffCtx.files.length === 0) {
-      if (parsed.json) {
-        writeOut(JSON.stringify({ branch: diffCtx.branch, mode: diffCtx.mode, files: [], summary: "No changes to review.", findings: [] }, null, 2));
-      } else {
-        writeOut("No changes found to review.");
-      }
-      agent.dispose();
-      return 0;
-    }
-    const reviewPrompt = buildStructuredReviewPrompt(diffCtx, parsed.prompt);
-    try {
-      const res = await agent.runUserPrompt(reviewPrompt);
-      flushTextStream();
-      const report = parseReviewFindings(res.finalText);
-      const failedThreshold = evaluateFailThreshold(report.findings, parsed.failOn);
-      if (parsed.json) {
-        writeOut(
-          JSON.stringify(
-            {
-              branch: diffCtx.branch,
-              mode: diffCtx.mode,
-              ...(diffCtx.baseBranch ? { baseBranch: diffCtx.baseBranch } : {}),
-              files: diffCtx.files.map((f) => ({ path: f.path, added: f.added, removed: f.removed })),
-              summary: report.summary,
-              findings: report.findings,
-              failedThreshold,
-              failOn: parsed.failOn ?? null,
-            },
-            null,
-            2,
-          ),
-        );
-      } else if (opts.writeOut || !streamedAnyText) {
-        const lines = [
-          `${c.cyan("◆")} ${c.bold(`AivoCode Review (${diffCtx.files.length} file(s), ${report.findings.length} finding(s))`)}`,
-          `  ${sanitizeTerminalText(report.summary)}`,
-          ...report.findings.map((f) => {
-            const loc = f.line ? `${f.file}:${f.line}` : f.file;
-            const sevTag =
-              f.severity === "critical" || f.severity === "high"
-                ? c.rose(`[${f.severity.toUpperCase()}]`)
-                : f.severity === "medium"
-                  ? c.amber(`[${f.severity.toUpperCase()}]`)
-                  : c.cyan(`[${f.severity.toUpperCase()}]`);
-            return `  • ${sevTag} ${c.white(sanitizeTerminalText(loc))} — ${c.bold(sanitizeTerminalText(f.title))}\n    ${c.slate(sanitizeTerminalText(f.detail))}${f.suggestion ? `\n    Fix: ${sanitizeTerminalText(f.suggestion)}` : ""}`;
-          }),
-        ];
-        writeOut(lines.join("\n"));
-      }
-      return failedThreshold ? 2 : 0;
-    } finally {
-      turnSpinner.stop();
-      closeThinkingBlock();
-      await agent.tracer.flush();
-      persistMetricsSnapshot(agent.metrics);
-      agent.backgroundJobs.stopAll();
-      agent.dispose();
-    }
   }
 
   if (parsed.command === "workflow") {
@@ -2131,6 +2177,16 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       agent.dispose();
       return 1;
     }
+    let loadedSchema: { schema: Record<string, unknown>; source: string } | null = null;
+    if (parsed.outputSchema) {
+      try {
+        loadedSchema = loadOutputSchema(parsed.outputSchema, config.cwd);
+      } catch (err) {
+        writeErr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+        agent.dispose();
+        return 1;
+      }
+    }
     const agentT0 = Date.now();
     emitEvent?.({
       type: "start",
@@ -2140,9 +2196,12 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       cwd: agent.config.cwd,
     });
     try {
+      const effectivePrompt = loadedSchema
+        ? `${parsed.prompt}${buildStructuredOutputInstruction(loadedSchema.schema)}`
+        : parsed.prompt;
       let res;
       try {
-        res = await agent.runUserPrompt(parsed.prompt);
+        res = await agent.runUserPrompt(effectivePrompt);
       } catch (err) {
         if (err instanceof BudgetExceededError) {
           flushTextStream();
@@ -2178,6 +2237,67 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         });
         throw err;
       }
+
+      let validatedStructuredOutput: unknown = undefined;
+      if (loadedSchema) {
+        const maxRetries = parsed.schemaRetries ?? 1;
+        let attempt = 0;
+        let lastErrors: string[] = [];
+        let passed = false;
+
+        while (true) {
+          const extracted = extractJsonCandidate(res.finalText);
+          if (extracted.ok) {
+            const check = validateAgainstJsonSchema(extracted.value, loadedSchema.schema);
+            if (check.ok) {
+              validatedStructuredOutput = extracted.value;
+              passed = true;
+              break;
+            }
+            lastErrors = check.errors;
+          } else {
+            lastErrors = [extracted.error];
+          }
+
+          if (attempt >= maxRetries) break;
+          attempt++;
+          res = await agent.runUserPrompt(
+            buildSchemaCorrectionPrompt(loadedSchema.schema, lastErrors),
+          );
+        }
+
+        if (!passed) {
+          flushTextStream();
+          emitEvent?.({
+            type: "error",
+            code: "schema_validation_failed",
+            message: `Output did not match schema (${loadedSchema.source}).`,
+            errors: lastErrors,
+          });
+          if (parsed.json && !parsed.eventsJson) {
+            writeOut(
+              JSON.stringify(
+                {
+                  error: `Output did not match schema (${loadedSchema.source}).`,
+                  code: "schema_validation_failed",
+                  errors: lastErrors,
+                  text: res.finalText,
+                },
+                null,
+                2,
+              ),
+            );
+          } else if (!parsed.eventsJson) {
+            writeErr(
+              c.rose(
+                `Schema validation failed (${loadedSchema.source}):\n${lastErrors.map((e) => `  • ${e}`).join("\n")}`,
+              ),
+            );
+          }
+          return 2;
+        }
+      }
+
       flushTextStream();
       const agentTimeMs = Math.max(1, Date.now() - agentT0);
       emitEvent?.({
@@ -2193,6 +2313,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         costMicro: res.turnCostMicro.toString(),
         cacheSavedMicro: res.turnCacheSavedMicro.toString(),
         elapsedMs: Date.now() - streamStartMs,
+        ...(loadedSchema ? { structuredOutput: validatedStructuredOutput } : {}),
       });
       if (parsed.json && !parsed.eventsJson) {
         writeOut(
@@ -2200,6 +2321,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
             sessionId: agent.session.id,
             model: agent.config.model,
             text: res.finalText,
+            ...(loadedSchema ? { structuredOutput: validatedStructuredOutput } : {}),
             steps: res.steps,
             agentTimeMs,
             usage: res.turnUsage,
@@ -2207,6 +2329,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
             cacheSavedMicro: res.turnCacheSavedMicro.toString(),
           }),
         );
+      } else if (loadedSchema && !parsed.eventsJson) {
+        writeOut(JSON.stringify(validatedStructuredOutput, null, 2));
       } else if (!parsed.eventsJson) {
         writeOut("");
       }

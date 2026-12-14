@@ -103,6 +103,68 @@ export interface SessionSearchHit {
   snippet: string;
 }
 
+/** Counts user turns in a session transcript. */
+export function countUserTurns(messages: readonly ChatMessage[]): number {
+  let count = 0;
+  for (const m of messages) {
+    if (m.role === "user") count++;
+  }
+  return count;
+}
+
+function cloneChatMessage(m: ChatMessage): ChatMessage {
+  try {
+    return structuredClone(m);
+  } catch {
+    return { ...m };
+  }
+}
+
+/**
+ * Slices a transcript up through the `upToUserTurn`-th user turn (1-based),
+ * preserving the assistant & tool messages that belong to that turn.
+ */
+export function sliceMessagesToUserTurn(
+  messages: readonly ChatMessage[],
+  upToUserTurn: number,
+): ChatMessage[] {
+  const target = Math.trunc(upToUserTurn);
+  if (!Number.isFinite(target) || target <= 0) return [];
+  let seenUserTurns = 0;
+  let cutIndex = messages.length;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]!.role === "user") {
+      seenUserTurns++;
+      if (seenUserTurns > target) {
+        cutIndex = i;
+        break;
+      }
+    }
+  }
+  return messages.slice(0, cutIndex).map(cloneChatMessage);
+}
+
+/**
+ * Drops the last `dropUserTurns` user turns (along with their assistant/tool responses).
+ */
+export function truncateMessagesByUserTurns(
+  messages: readonly ChatMessage[],
+  dropUserTurns: number,
+): { kept: ChatMessage[]; droppedCount: number; droppedTurns: number } {
+  const totalTurns = countUserTurns(messages);
+  const drop = Math.max(0, Math.min(Math.trunc(dropUserTurns), totalTurns));
+  if (drop === 0) {
+    return { kept: messages.map(cloneChatMessage), droppedCount: 0, droppedTurns: 0 };
+  }
+  const keepTurns = totalTurns - drop;
+  const kept = keepTurns <= 0 ? [] : sliceMessagesToUserTurn(messages, keepTurns);
+  return {
+    kept,
+    droppedCount: Math.max(0, messages.length - kept.length),
+    droppedTurns: drop,
+  };
+}
+
 export class SessionStore {
   readonly dir: string;
 
@@ -205,7 +267,10 @@ export class SessionStore {
     }
   }
 
-  forkSession(sourceId: string): AivoSession | null {
+  forkSession(
+    sourceId: string,
+    options: { upToUserTurn?: number } = {},
+  ): AivoSession | null {
     const source = this.loadSession(sourceId);
     if (!source) return null;
     const forked = this.createSession({
@@ -214,7 +279,11 @@ export class SessionStore {
       cwd: source.cwd,
       parentSessionId: source.id,
     });
-    forked.messages = source.messages.map((m) => ({ ...m }));
+    if (typeof options.upToUserTurn === "number" && Number.isFinite(options.upToUserTurn)) {
+      forked.messages = sliceMessagesToUserTurn(source.messages, options.upToUserTurn);
+    } else {
+      forked.messages = source.messages.map(cloneChatMessage);
+    }
     this.saveSession(forked);
     return forked;
   }

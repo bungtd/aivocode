@@ -36,6 +36,7 @@ import { AGENT_TEAMS, getAgentTeam, type TeamId } from "./teams.js";
 import { auditCodeForSlop } from "./anti-slop.js";
 import { executeComputerUse, findHeadlessBrowserBinary } from "./computer-use.js";
 import { defaultCheckpointDir } from "./checkpoint.js";
+import { countUserTurns, truncateMessagesByUserTurns } from "./session.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { writeFileAtomic } from "./fs-util.js";
@@ -1231,15 +1232,128 @@ export async function handleSlashCommand(
       };
     }
 
+    case "/rewind": {
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      let filesOnly = false;
+      let messagesOnly = false;
+      let targetToken = "";
+      for (const tok of tokens) {
+        const lower = tok.toLowerCase();
+        if (lower === "--files-only") filesOnly = true;
+        else if (lower === "--messages-only") messagesOnly = true;
+        else if (!targetToken) targetToken = tok;
+      }
+
+      if (filesOnly && messagesOnly) {
+        return { output: c.rose("Cannot combine --files-only and --messages-only.") };
+      }
+
+      const turns = agent.checkpoints.listTurns();
+      const userTurnCount = countUserTurns(agent.session.messages);
+
+      if (!targetToken) {
+        const recent = turns.slice(-8).reverse();
+        return {
+          output: [
+            `${c.cyan("◆")} ${c.bold("Session Time-Travel (/rewind)")}`,
+            `  User turns in session : ${c.white(String(userTurnCount))}`,
+            `  Undoable checkpoints  : ${c.white(String(turns.length))}`,
+            ...(recent.length > 0
+              ? [
+                  "",
+                  "  Recent checkpoints (newest first):",
+                  ...recent.map(
+                    (t, i) =>
+                      `    ${i + 1}. ${c.cyan(t.turnId)} (${t.fileCount} file(s), ${new Date(t.createdAt).toLocaleTimeString()})`,
+                  ),
+                ]
+              : []),
+            "",
+            c.slate("Usage: /rewind <n|turnId> [--files-only|--messages-only]"),
+          ].join("\n"),
+        };
+      }
+
+      const isStepCount = /^\d+$/.test(targetToken);
+      const parsedSteps = isStepCount ? Number.parseInt(targetToken, 10) : 0;
+      if (isStepCount && parsedSteps < 1) {
+        return { output: c.rose("Usage: /rewind <n|turnId> (N must be >= 1).") };
+      }
+
+      let rewoundFiles: string[] = [];
+      let rewoundFileTurns = 0;
+      let rewoundTurnIds: string[] = [];
+      if (!messagesOnly) {
+        const cpRes = agent.checkpoints.rewindTurns(isStepCount ? parsedSteps : targetToken);
+        rewoundFiles = cpRes.restoredFiles;
+        rewoundFileTurns = cpRes.turnsRewound;
+        rewoundTurnIds = cpRes.turnIds;
+        if (!isStepCount && rewoundFileTurns === 0) {
+          return {
+            output: c.rose(
+              `Checkpoint '${sanitizeTerminalText(targetToken)}' not found. Run /checkpoints to see available turn IDs.`,
+            ),
+          };
+        }
+      }
+
+      let droppedTurns = 0;
+      let droppedMessages = 0;
+      let backupSessionId: string | null = null;
+      if (!filesOnly) {
+        const dropSteps = isStepCount ? parsedSteps : Math.max(0, rewoundFileTurns);
+        if (dropSteps > 0 && userTurnCount > 0) {
+          agent.sessionStore.saveSession(agent.session);
+          const backup = agent.sessionStore.forkSession(agent.session.id);
+          backupSessionId = backup?.id ?? null;
+          const trunc = truncateMessagesByUserTurns(agent.session.messages, dropSteps);
+          agent.session.messages = trunc.kept;
+          droppedTurns = trunc.droppedTurns;
+          droppedMessages = trunc.droppedCount;
+          agent.sessionStore.saveSession(agent.session);
+        }
+      }
+
+      if (rewoundFileTurns === 0 && droppedTurns === 0) {
+        return { output: c.slate("Nothing to rewind.") };
+      }
+
+      const lines = [
+        `${c.emerald("✓")} Rewound session${rewoundFileTurns > 0 ? ` (${rewoundFileTurns} file checkpoint(s), ${rewoundFiles.length} file(s))` : ""}${droppedTurns > 0 ? ` (${droppedTurns} conversation turn(s), ${droppedMessages} message(s))` : ""}.`,
+      ];
+      if (rewoundTurnIds.length > 0) {
+        lines.push(`  Checkpoints : ${c.slate(rewoundTurnIds.join(", "))} (reversible via /redo)`);
+      }
+      if (rewoundFiles.length > 0) {
+        lines.push(...rewoundFiles.map((f) => `  • ${c.white(f)}`));
+      }
+      if (backupSessionId) {
+        lines.push(`  Safety fork : ${c.cyan(backupSessionId)} (resume anytime with aivo -s ${backupSessionId})`);
+      }
+      return { output: lines.join("\n") };
+    }
+
     case "/checkpoints": {
+      const turns = agent.checkpoints.listTurns();
+      const recent = turns.slice(-10).reverse();
       return {
         output: [
           `${c.cyan("◆")} ${c.bold("Checkpoint history")}`,
           `  Undoable turns : ${c.white(String(agent.checkpoints.undoCount()))}`,
           `  Redoable turns : ${c.white(String(agent.checkpoints.redoCount()))}`,
           `  Session dir    : ${c.slate(defaultCheckpointDir(agent.session.id))}`,
+          ...(recent.length > 0
+            ? [
+                "",
+                "  Recent turns (newest first):",
+                ...recent.map(
+                  (t, i) =>
+                    `    ${i + 1}. ${c.cyan(t.turnId)} — ${t.fileCount} file(s) (${new Date(t.createdAt).toLocaleTimeString()})`,
+                ),
+              ]
+            : []),
           "",
-          c.slate("History survives a restart. /undo and /redo operate on persisted snapshots."),
+          c.slate("History survives a restart. Use /undo, /redo, or /rewind <n|turnId>."),
         ].join("\n"),
       };
     }
@@ -1516,14 +1630,24 @@ export async function handleSlashCommand(
       return { output: renderTodoBoard(agent.todos) };
 
     case "/fork": {
+      let upToUserTurn: number | undefined;
+      if (arg.trim()) {
+        const parsedTurn = Number.parseInt(arg.trim(), 10);
+        if (!/^\d+$/.test(arg.trim()) || parsedTurn < 1) {
+          return { output: c.rose("Usage: /fork [turn] (positive integer user turn, e.g. /fork 2)") };
+        }
+        upToUserTurn = parsedTurn;
+      }
       agent.sessionStore.saveSession(agent.session);
-      const forked = agent.sessionStore.forkSession(agent.session.id);
+      const forked = agent.sessionStore.forkSession(agent.session.id, {
+        ...(upToUserTurn !== undefined ? { upToUserTurn } : {}),
+      });
       if (!forked) {
         return { output: c.rose("Failed to fork session.") };
       }
       agent.switchSession(forked);
       return {
-        output: `${c.emerald("✓")} Forked conversation into new sticky session: ${c.bold(c.cyan(forked.id))}`,
+        output: `${c.emerald("✓")} Forked conversation into new sticky session: ${c.bold(c.cyan(forked.id))}${upToUserTurn !== undefined ? ` (up to user turn ${upToUserTurn}, ${forked.messages.length} messages)` : ""}`,
       };
     }
 

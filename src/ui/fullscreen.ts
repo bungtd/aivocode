@@ -1,6 +1,6 @@
 import { emitKeypressEvents } from "node:readline";
 import { PassThrough } from "node:stream";
-import { stdin, stdout } from "node:process";
+import { stdin as defaultStdin, stdout as defaultStdout } from "node:process";
 import { execShellCapture } from "../shell-util.js";
 import type { AivoWire, ExecutionStrategy, PermissionMode, ReasoningEffort } from "../config.js";
 import { saveConfigForWorkspace } from "../config.js";
@@ -10,7 +10,7 @@ import type {
   PermissionsConfig,
 } from "../permissions.js";
 import { AIVO_CLIENT_VERSION } from "../client-identity.js";
-import { AGENT_TEAMS, getAgentTeam, type TeamId } from "../teams.js";
+import { getAgentTeam, type TeamId } from "../teams.js";
 import { SLASH_COMMANDS } from "./select.js";
 import {
   DEFAULT_AIVOKEY_CATALOG,
@@ -101,6 +101,16 @@ import {
   buildReviewFileOptions,
   type ReviewModalState,
 } from "./tui/review-modal.js";
+import {
+  buildConfigModalState,
+  buildEffortModalState,
+  buildModeModalState,
+  buildPermissionActionPickerState,
+  buildPermissionDraftModalState,
+  buildPermissionEditorModalState,
+  buildTeamModalState,
+  buildWireModalState,
+} from "./tui/modal-dispatch.js";
 import {
   buildStructuredReviewPrompt,
   collectReviewDiff,
@@ -195,9 +205,27 @@ export const MAX_TRANSCRIPT_LINES = 5_000;
  * The shell keeps only the parts that genuinely need the live terminal: the
  * render loop, the agent callbacks, and the command execution path.
  */
+export interface TuiInputStream extends NodeJS.ReadableStream {
+  isTTY?: boolean;
+  setRawMode?: (mode: boolean) => void;
+  resume(): this;
+}
+
+export interface TuiOutputStream extends NodeJS.WritableStream {
+  isTTY?: boolean;
+  columns?: number;
+  rows?: number;
+}
+
 export interface FullScreenTuiOptions {
   /** Resolves asynchronously with a newer version string (e.g. "1.3.1") when available. */
   checkUpdatePromise?: Promise<string | null>;
+  /** Optional injectable streams for headless mock-TTY integration tests. */
+  io?: {
+    stdin?: TuiInputStream;
+    stdout?: TuiOutputStream;
+    registerSignals?: boolean;
+  };
 }
 
 export async function startFullScreenTui(
@@ -208,6 +236,10 @@ export async function startFullScreenTui(
   updateNotice?: string | null,
   options?: FullScreenTuiOptions,
 ): Promise<void> {
+  const stdin: TuiInputStream = options?.io?.stdin ?? defaultStdin;
+  const stdout: TuiOutputStream = options?.io?.stdout ?? defaultStdout;
+  const registerSignals = options?.io?.registerSignals ?? true;
+
   if (!stdin.isTTY || !stdout.isTTY) {
     return;
   }
@@ -1037,130 +1069,14 @@ export async function startFullScreenTui(
   };
 
   const openConfigModal = () => {
-    const cfg = agent.config;
-    const permissionRuleCount = (["read", "write", "shell", "webfetch"] as const).reduce(
-      (total, kind) => total + (cfg.permissions?.[kind]?.length ?? 0),
-      0,
-    );
-    modal = {
-      id: "config",
-      title: "AivoCode Settings & Configuration Center (/config · Ctrl+O)",
-      filter: "",
-      selectedIdx: 0,
-      items: [
-        {
-          value: "model",
-          label: "Primary Agent Model",
-          badge: `[${cfg.model}]`,
-          detail: "Main model for conversation & coding",
-        },
-        {
-          value: "subagent_explore",
-          label: "Explore Subagent Model",
-          badge: `[${cfg.fastModel ?? `${cfg.model} (inherit)`}]`,
-          detail: "Fast model for read-only explore subagents",
-        },
-        {
-          value: "subagent_architect",
-          label: "Architect Role Model",
-          badge: `[${cfg.architectModel ?? `${cfg.model} (inherit)`}]`,
-          detail: "Model for Stage 1 Architecture & Design",
-        },
-        {
-          value: "subagent_builder",
-          label: "Builder Role Model",
-          badge: `[${cfg.builderModel ?? `${cfg.model} (inherit)`}]`,
-          detail: "Model for Stage 2 Code Implementation",
-        },
-        {
-          value: "subagent_reviewer",
-          label: "QA Reviewer Role Model",
-          badge: `[${cfg.reviewerModel ?? `${cfg.model} (inherit)`}]`,
-          detail: "Model for Stage 3/4 QA, Security & Anti-Slop Review",
-        },
-        {
-          value: "subagent_all",
-          label: "Sync All Subagent Models",
-          badge: "[all roles]",
-          detail: "Set one model for Explore, Architect, Builder & Reviewer",
-        },
-        {
-          value: "strategy",
-          label: "Execution Strategy",
-          badge: `[${cfg.strategy ?? "auto"}]`,
-          detail: "auto · subagent-driven · native · ask",
-        },
-        {
-          value: "team",
-          label: "Specialist Agent Team",
-          badge: `[${cfg.team ?? "fullstack"}]`,
-          detail: "fullstack · backend · frontend · android · blender3d · gamedev · autopilot",
-        },
-        {
-          value: "mode",
-          label: "Permission Mode",
-          badge: `[${cfg.mode.toUpperCase()}]`,
-          detail: "auto (Build) · plan (Read-only) · safe (Confirm)",
-        },
-        {
-          value: "sandbox",
-          label: "Sandbox Policy",
-          badge: `[${cfg.sandbox ?? "workspace"}]`,
-          detail: "workspace · read-only · danger-full-access",
-        },
-        {
-          value: "permissions",
-          label: "Permission Rules",
-          badge: `[${permissionRuleCount} rules]`,
-          detail: "Full-screen allow/ask/deny editor for read, write, shell & webfetch",
-        },
-        {
-          value: "effort",
-          label: "Primary Reasoning Effort",
-          badge: `[${cfg.reasoningEffort}]`,
-          detail: "off · minimal · low · medium · high · xhigh · max",
-        },
-        {
-          value: "subagent_effort",
-          label: "Subagent Reasoning Effort",
-          badge: `[${cfg.subagentEffort ?? "low"}]`,
-          detail: "off · minimal · low · medium · high · xhigh · max",
-        },
-        {
-          value: "wire",
-          label: "Protocol Wire",
-          badge: `[${cfg.wire}]`,
-          detail: "chat (/v1/chat/completions) · messages (/v1/messages) · responses (/v1/responses)",
-        },
-        {
-          value: "autoReviewFix",
-          label: "Automated Review & Fix Gate",
-          badge: `[${cfg.autoReviewFix !== false ? "ON" : "OFF"}]`,
-          detail: "Toggle automatic post-edit verification & review-fix pass",
-        },
-        {
-          value: "worktreeIsolation",
-          label: "Subagent Worktree Isolation",
-          badge: `[${cfg.worktreeIsolation !== false ? "ON" : "OFF"}]`,
-          detail: "Git worktree per mutating subagent prevents parallel edit races",
-        },
-      ],
-    };
+    modal = buildConfigModalState(agent.config);
     render();
   };
-
-  const permissionKinds: readonly PermissionKind[] = ["read", "write", "shell", "webfetch"];
 
   const permissionSettings = (): PermissionsConfig => agent.config.permissions ?? {};
 
   const persistPermissionSettings = () => {
     saveConfigForWorkspace(agent.config, { permissions: agent.config.permissions ?? {} });
-  };
-
-  const permissionPatternHint = (kind: PermissionKind): string => {
-    if (kind === "read" || kind === "write") return "**/*.env · src/** · secrets/**";
-    if (kind === "shell") return "npm * · git * · node *";
-    return "https://example.com/* · https://*.github.com/*";
   };
 
   const addPermissionRule = (
@@ -1204,59 +1120,14 @@ export async function startFullScreenTui(
     permissionDraft = { kind, action };
     pendingPermissionKind = null;
     permissionRuleTarget = null;
-    modal = {
-      id: "permissions",
-      title: `New ${kind} rule · action ${action}`,
-      filter: "",
-      selectedIdx: 0,
-      items: [],
-      filterLabel: "Pattern",
-      filterHint: "Enter save · Esc cancel",
-      emptyText: `Type a glob pattern, e.g. ${permissionPatternHint(kind)}`,
-    };
+    modal = buildPermissionDraftModalState(kind, action);
     render();
   };
 
   const openPermissionActionPicker = (kind: PermissionKind, targetIndex?: number) => {
     pendingPermissionKind = targetIndex === undefined ? kind : null;
     permissionRuleTarget = targetIndex === undefined ? null : { kind, index: targetIndex };
-    const rule =
-      targetIndex === undefined ? undefined : (permissionSettings()[kind] ?? [])[targetIndex];
-    const items: ModalOption[] = [
-      {
-        value: "action:allow",
-        label: "Allow",
-        badge: "[allow]",
-        detail: "Run automatically without prompting",
-      },
-      {
-        value: "action:ask",
-        label: "Ask",
-        badge: "[ask]",
-        detail: "Prompt before each matching operation",
-      },
-      {
-        value: "action:deny",
-        label: "Deny",
-        badge: "[deny]",
-        detail: "Block matching operations",
-      },
-    ];
-    if (rule) {
-      items.push({
-        value: "delete",
-        label: "Delete this rule",
-        badge: "[remove]",
-        detail: rule.pattern,
-      });
-    }
-    modal = {
-      id: "permissions_action",
-      title: rule ? `Edit ${kind} rule: ${rule.pattern}` : `Add ${kind} rule — choose action`,
-      filter: "",
-      selectedIdx: rule ? Math.max(0, ["allow", "ask", "deny"].indexOf(rule.action)) : 1,
-      items,
-    };
+    modal = buildPermissionActionPickerState(kind, permissionSettings(), targetIndex);
     render();
   };
 
@@ -1264,132 +1135,27 @@ export async function startFullScreenTui(
     permissionDraft = null;
     pendingPermissionKind = null;
     permissionRuleTarget = null;
-    const perms = permissionSettings();
-    const items: ModalOption[] = [];
-    for (const kind of permissionKinds) {
-      for (const [index, rule] of (perms[kind] ?? []).entries()) {
-        items.push({
-          value: `rule:${kind}:${index}`,
-          label: `${kind} · ${rule.pattern}`,
-          badge: `[${rule.action}]`,
-          detail: "Enter: edit action · Del: remove",
-        });
-      }
-    }
-    for (const kind of permissionKinds) {
-      items.push({
-        value: `add:${kind}`,
-        label: `Add ${kind} rule…`,
-        badge: "[new]",
-        detail: `Allow/ask/deny by glob pattern · e.g. ${permissionPatternHint(kind)}`,
-      });
-    }
-    const network = perms.network ?? "allow";
-    const outside = perms.allowOutsideWorkspace === true;
-    items.push(
-      {
-        value: "toggle:network",
-        label: "Network access",
-        badge: `[${network}]`,
-        detail: "Used by the shell sandbox and webfetch permission checks",
-      },
-      {
-        value: "toggle:outside",
-        label: "Allow operations outside workspace",
-        badge: `[${outside ? "ON" : "OFF"}]`,
-        detail: "Off by default; outside paths require an explicit rule or this toggle",
-      },
-      {
-        value: "clear",
-        label: "Clear all permission rules",
-        badge: "[reset]",
-        detail: "Keep network and outside-workspace settings",
-      },
-      {
-        value: "done",
-        label: "Save & close",
-        badge: "[Esc]",
-        detail: "Changes are persisted immediately",
-      },
-    );
-    modal = {
-      id: "permissions",
-      title: "Permission Rules · read / write / shell / webfetch",
-      filter: "",
-      selectedIdx: 0,
-      items,
-      filterLabel: "Filter rules",
-      emptyText: "No permission rules yet. Choose an Add … action below.",
-    };
+    modal = buildPermissionEditorModalState(permissionSettings());
     render();
   };
 
   const openEffortModal = () => {
-    const efforts: Array<{ value: ReasoningEffort; detail: string }> = [
-      { value: "off", detail: "Fastest direct streaming (no thinking delay)" },
-      { value: "minimal", detail: "Very brief thinking before answer" },
-      { value: "low", detail: "Light reasoning for quick code edits" },
-      { value: "medium", detail: "Balanced reasoning for multi-file tasks" },
-      { value: "high", detail: "Deep architectural reasoning" },
-      { value: "xhigh", detail: "Extended reasoning for hard bugs" },
-      { value: "max", detail: "Maximum thinking budget" },
-    ];
-    modal = {
-      id: "effort",
-      title: "Select Reasoning Effort Level",
-      filter: "",
-      selectedIdx: Math.max(0, efforts.findIndex((e) => e.value === agent.config.reasoningEffort)),
-      items: efforts.map((e) => ({ value: e.value, label: e.value, detail: e.detail })),
-    };
+    modal = buildEffortModalState(agent.config.reasoningEffort);
     render();
   };
 
   const openModeModal = () => {
-    const modes: Array<{ value: PermissionMode; detail: string }> = [
-      { value: "auto", detail: "Full autonomous coding agent (read, edit, write, shell)" },
-      { value: "plan", detail: "Read-only Architect Mode (explores & plans only)" },
-      { value: "safe", detail: "Confirm before every file edit or shell command" },
-    ];
-    modal = {
-      id: "mode",
-      title: "Select Agent Permission Mode",
-      filter: "",
-      selectedIdx: Math.max(0, modes.findIndex((m) => m.value === agent.config.mode)),
-      items: modes.map((m) => ({ value: m.value, label: m.value.toUpperCase(), detail: m.detail })),
-    };
+    modal = buildModeModalState(agent.config.mode);
     render();
   };
 
   const openWireModal = () => {
-    const wires: Array<{ value: AivoWire; detail: string }> = [
-      { value: "chat", detail: "POST /v1/chat/completions (OpenAI Chat Completions)" },
-      { value: "messages", detail: "POST /v1/messages (Anthropic Messages + ephemeral cache)" },
-      { value: "responses", detail: "POST /v1/responses (OpenAI Responses wire)" },
-    ];
-    modal = {
-      id: "wire",
-      title: "Select AivoKey Protocol Wire",
-      filter: "",
-      selectedIdx: Math.max(0, wires.findIndex((w) => w.value === agent.config.wire)),
-      items: wires.map((w) => ({ value: w.value, label: w.value, detail: w.detail })),
-    };
+    modal = buildWireModalState(agent.config.wire);
     render();
   };
 
   const openTeamModal = () => {
-    const curTeam = agent.config.team ?? "fullstack";
-    modal = {
-      id: "team",
-      title: "Select Specialist Agent Team & Workflow (Ctrl+A)",
-      filter: "",
-      selectedIdx: Math.max(0, AGENT_TEAMS.findIndex((t) => t.id === curTeam)),
-      items: AGENT_TEAMS.map((t) => ({
-        value: t.id,
-        label: t.id,
-        badge: `[${t.roles.map((r) => r.badge).join("→")}]`,
-        detail: `${t.name} — ${t.description.slice(0, 46)}`,
-      })),
-    };
+    modal = buildTeamModalState(agent.config.team ?? "fullstack");
     render();
   };
 
@@ -1690,17 +1456,33 @@ export async function startFullScreenTui(
         return;
       }
       if (cmdOnly === "/fork") {
+        const turnArg = line.slice(cmdOnly.length).trim();
+        let upToUserTurn: number | undefined;
+        if (turnArg) {
+          const parsedTurn = Number.parseInt(turnArg, 10);
+          if (!Number.isInteger(parsedTurn) || parsedTurn < 1) {
+            notice = "Usage: /fork [turn] (positive integer user turn)";
+            render();
+            return;
+          }
+          upToUserTurn = parsedTurn;
+        }
         agent.sessionStore.saveSession(agent.session);
-        const forked = agent.sessionStore.forkSession(agent.session.id);
+        const forked = agent.sessionStore.forkSession(agent.session.id, {
+          ...(upToUserTurn !== undefined ? { upToUserTurn } : {}),
+        });
         if (!forked) {
           notice = "Failed to fork the current session.";
           render();
           return;
         }
         agent.switchSession(forked);
-        // A fork keeps the same transcript; only the session id changes.
+        if (upToUserTurn !== undefined) {
+          transcriptLines.length = 0;
+          replaySessionMessages(forked.messages);
+        }
         transcriptLines.push(
-          `${c.emerald("✓")} Forked into new session ${c.bold(forked.id)} (parent ${agent.session.parentSessionId ?? "?"})`,
+          `${c.emerald("✓")} Forked into new session ${c.bold(forked.id)} (parent ${agent.session.parentSessionId ?? "?"}${upToUserTurn !== undefined ? `, up to turn ${upToUserTurn}` : ""})`,
           "",
         );
         scrollOffset = 0;
@@ -1812,9 +1594,15 @@ export async function startFullScreenTui(
         }
         return;
       }
+      const msgCountBeforeSlash = agent.session.messages.length;
       const res = await handleSlashCommand(line, agent, keyStatus, fetchFn, false);
       if (res.updatedKeyStatus !== undefined) {
         keyStatus = res.updatedKeyStatus;
+      }
+      if (cmdOnly === "/rewind" && agent.session.messages.length !== msgCountBeforeSlash) {
+        transcriptLines.length = 0;
+        replaySessionMessages(agent.session.messages);
+        transcriptLines.push("");
       }
       if (res.prompt !== undefined) {
         runPromptSafely(res.prompt);
@@ -2143,13 +1931,33 @@ export async function startFullScreenTui(
     }
   };
 
+  let escFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
   const onRawStdinData = (chunk: Buffer) => {
+    if (escFlushTimer) {
+      clearTimeout(escFlushTimer);
+      escFlushTimer = null;
+    }
     const { keyboardText, mouseEvents } = stdinDecoder.push(chunk);
     for (const ev of mouseEvents) {
       handleMouseEvent(ev);
     }
     if (keyboardText.length > 0) {
       keyboardStream.write(keyboardText);
+    }
+    if (stdinDecoder.hasPendingEscape() && !cleanedUp) {
+      escFlushTimer = setTimeout(() => {
+        escFlushTimer = null;
+        if (cleanedUp) return;
+        const flushed = stdinDecoder.flushPendingEscape();
+        for (const ev of flushed.mouseEvents) {
+          handleMouseEvent(ev);
+        }
+        if (flushed.keyboardText.length > 0) {
+          keyboardStream.write(flushed.keyboardText);
+        }
+      }, 35);
+      (escFlushTimer as unknown as { unref?: () => void }).unref?.();
     }
   };
 
@@ -2197,17 +2005,20 @@ export async function startFullScreenTui(
     if (spinnerTimer) clearInterval(spinnerTimer);
     if (resizeTimer) clearTimeout(resizeTimer);
     if (scheduledRenderTimer) clearTimeout(scheduledRenderTimer);
+    if (escFlushTimer) clearTimeout(escFlushTimer);
     agent.backgroundJobs.stopAll();
     agent.dispose();
     stdout.off("resize", onResize);
     stdin.off("data", onRawStdinData);
     stdin.off("end", onStdinEnd);
     stdin.off("close", onStdinEnd);
-    process.off("SIGINT", onTermSignal);
-    process.off("SIGTERM", onTermSignal);
-    process.off("SIGHUP", onTermSignal);
+    if (registerSignals) {
+      process.off("SIGINT", onTermSignal);
+      process.off("SIGTERM", onTermSignal);
+      process.off("SIGHUP", onTermSignal);
+    }
     keyboardStream.off("keypress", onKeypress);
-    if (stdin.isTTY) stdin.setRawMode(false);
+    if (stdin.isTTY) stdin.setRawMode?.(false);
     // Explicitly disable bracketed paste, mouse tracking, and modifyOtherKeys, restore auto-wrap, cursor, and normal screen buffer.
     stdout.write("\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1007l\x1b[>4;0m\x1b[<u\x1b[?7h\x1b[?25h\x1b[?1049l");
     // Print the session summary card on the normal terminal screen!
@@ -3629,7 +3440,7 @@ export async function startFullScreenTui(
 
   // Enter Alternate Screen Buffer + Enable Bracketed Paste (\x1b[?2004h) + Button-Drag SGR Mouse Mode
   // + xterm modifyOtherKeys (\x1b[>4;1m) & Kitty keyboard disambiguation (\x1b[>1u)
-  if (stdin.isTTY) stdin.setRawMode(true);
+  if (stdin.isTTY) stdin.setRawMode?.(true);
   stdin.resume();
   stdout.write(
     "\x1b[?1049h\x1b[?2004h\x1b[?1003l\x1b[?1002h\x1b[?1006h\x1b[>4;1m\x1b[>1u\x1b[?7l\x1b[?25l\x1b[2J\x1b[H",
@@ -3639,9 +3450,11 @@ export async function startFullScreenTui(
   stdin.on("data", onRawStdinData);
   stdin.on("end", onStdinEnd);
   stdin.on("close", onStdinEnd);
-  process.on("SIGINT", onTermSignal);
-  process.on("SIGTERM", onTermSignal);
-  process.on("SIGHUP", onTermSignal);
+  if (registerSignals) {
+    process.on("SIGINT", onTermSignal);
+    process.on("SIGTERM", onTermSignal);
+    process.on("SIGHUP", onTermSignal);
+  }
   keyboardStream.on("keypress", onKeypress);
   render(true);
 

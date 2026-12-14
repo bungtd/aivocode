@@ -119,6 +119,8 @@ export function stripMouseEscapeGarbage(text: string): string {
 export function createStdinInputDecoder(): {
   push: (chunk: Buffer | string) => { keyboardText: string; mouseEvents: SgrMouseEvent[] };
   flush: () => { keyboardText: string; mouseEvents: SgrMouseEvent[] };
+  hasPendingEscape: () => boolean;
+  flushPendingEscape: () => { keyboardText: string; mouseEvents: SgrMouseEvent[] };
 } {
   const utf8 = new StringDecoder("utf8");
   let pendingEsc = "";
@@ -196,6 +198,13 @@ export function createStdinInputDecoder(): {
     flush() {
       const str = utf8.end();
       return processString(str, true);
+    },
+    hasPendingEscape() {
+      return pendingEsc.length > 0;
+    },
+    flushPendingEscape() {
+      if (!pendingEsc) return { keyboardText: "", mouseEvents: [] };
+      return processString("", true);
     },
   };
 }

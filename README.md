@@ -1,4 +1,4 @@
-# AivoCode (`aivocode` / `aivo`) v1.5.0
+# AivoCode (`aivocode` / `aivo`) v1.6.0
 
 **AivoCode (`aivo`)** adalah Full-Screen AI Coding Studio & Agent Harness di terminal yang dirancang khusus untuk ekosistem **AivoKey** (`https://api.aivokey.dev`).
 
@@ -20,7 +20,7 @@ aivo doctor
 Atau dari tarball rilis:
 
 ```bash
-npm install -g --force https://aivokey.dev/cli/download/aivocode-1.5.0.tgz
+npm install -g --force https://aivokey.dev/cli/download/aivocode-1.6.0.tgz
 ```
 
 Konfigurasi disimpan di `~/.aivokey/config.json` (permission `0600`). Key juga dapat diberikan lewat `AIVOKEY_API_KEY`.
@@ -28,7 +28,9 @@ Project dapat menimpa sebagian setting melalui `.aivokey.json` di root workspace
 
 ---
 
-## Fitur Utama AivoCode v1.5
+## Fitur Utama AivoCode v1.6
+- **Baru di v1.6.0:** `aivo review --format sarif --out aivo-review.sarif --comment` (GitHub Code Scanning SARIF 2.1.0 + PR commenter idempoten + contoh [docs/github-action-review.yml](docs/github-action-review.yml)), `/rewind <n|turnId>` & `aivo sessions fork <id> --at <n>` (time-travel percakapan + checkpoint file), `aivo -p ... --output-schema <schema.json>` (validasi JSON Schema zero-dep + exit code `2`), serta `aivo ide setup <zed|vscode|cursor|jetbrains>` (konfigurator ACP otomatis dengan backup `.bak`).
+
 ### 1. Full-Screen Alt-Buffer TUI Studio (100% Viewport Terminal)
 - Menggunakan **Alternate Screen Buffer (`\x1b[?1049h`)** yang mengisi **100% lebar × tinggi (`columns × rows`)** terminal Anda dan otomatis menyesuaikan ukuran saat window di-resize.
 - **Split-Pane Studio Layout:**

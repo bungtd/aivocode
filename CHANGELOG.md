@@ -3,6 +3,21 @@
 All notable changes to AivoCode (`aivocode` / `aivo`) are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] — 2026-12-15
+
+CI/PR Code Review Integration (SARIF 2.1.0 & Idempotent PR Commenter), Session Time-Travel (`/rewind` & `/fork [turn]`), Headless Structured Output (`--output-schema`), IDE Auto-Configurator (`aivo ide setup`), Stage-3 Modularization, and Headless Mock-TTY TUI Integration Tests.
+
+### Added
+- **CI/PR Code Review (`aivo review --format sarif --comment`):** Added **SARIF 2.1.0** renderer (`renderReviewSarif`), `--format text|json|sarif`, `--out <path>`, idempotent GitHub Pull Request comment publisher (`--comment`, `--pr <num>`) with embedded HTML marker (`<!-- aivocode-review-comment -->`) supporting GitHub REST API (`GITHUB_TOKEN` + `GITHUB_REPOSITORY`) and shell-less `gh` CLI fallback, plus reusable workflow template `docs/github-action-review.yml`.
+- **Session Time-Travel & Turn-Aware Forking (`/rewind`, `/fork [turn]`, `aivo sessions fork`):** Added `CheckpointManager.listTurns()` and `rewindTurns()`, `countUserTurns()`/`sliceMessagesToUserTurn()`/`truncateMessagesByUserTurns()` in `src/session.ts`, `/rewind <n|turnId> [--files-only|--messages-only]` with automatic safety-fork session backup, `/fork [turn]`, enriched `/checkpoints` turn listing, and `aivo sessions fork <id> [--at <turn>] [--json]`.
+- **Structured Output CLI (`--output-schema` & `--schema-retries`):** Added zero-dependency recursive JSON Schema validator (`src/schema-validate.ts`) supporting `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, numeric/string bounds, `pattern`, `allOf`/`anyOf`/`oneOf`, corrective auto-retry turns, `structuredOutput` embedding in `--json`/`--events-json`, and CI exit code `2` on validation failure.
+- **IDE Auto-Configurator (`aivo ide status|setup`):** Added `src/ide-setup.ts` with JSONC-tolerant parsing (preserving URL literals), timestamped `.bak` backups, `--dry-run`, `--workspace`, and zero-secret ACP setup (`aivo acp`) for **Zed**, **VS Code**, **Cursor**, and **JetBrains**.
+- **Stage-3 Modularization & Headless Mock-TTY TUI E2E Harness:** Extracted `src/ui/tui/modal-dispatch.ts`, `src/cli/review-cmd.ts`, and `src/cli/sessions-cmd.ts`; added injectable `TuiInputStream`/`TuiOutputStream` (`options.io`) to `startFullScreenTui` in `src/ui/fullscreen.ts`; added 4 new test suites (`test/ci-review-sarif.test.ts`, `test/time-travel-and-schema.test.ts`, `test/ide-setup.test.ts`, `test/tui-headless-e2e.test.ts`).
+
+### Fixed
+- **Standalone `Esc` Key Flush in Full-Screen TUI:** Fixed `createStdinInputDecoder()` (`src/ui/keyboard.ts`) and `startFullScreenTui` (`src/ui/fullscreen.ts`) so standalone `Esc` (`\x1b`) presses on non-Kitty terminals are flushed after a 35ms timeout instead of remaining stuck in `pendingEsc` until the next keypress (discovered directly by the new headless mock-TTY E2E test suite).
+- **Windows CI Anti-Flake:** Increased subprocess startup wait/test timeouts in `test/v2-fixes.test.ts` and `test/hooks-plugins.test.ts` and hardened Windows temp-dir cleanup against transient `EPERM` lock races on contended CI runners.
+
 ## [1.5.0] — 2026-12-14
 
 Project Onboarding (`aivo init`), Structured Code Review & TUI Diff Review Modal (`aivo review` / `/review`), Plugin & MCP Scaffolding, Cross-Platform Browser Fix, Automated Release Pipeline, and Stage-2 Modularization.

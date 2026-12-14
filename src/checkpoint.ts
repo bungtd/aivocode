@@ -19,6 +19,19 @@ export interface UndoResult {
   restoredFiles: string[];
 }
 
+export interface CheckpointTurnSummary {
+  turnId: string;
+  createdAt: number;
+  fileCount: number;
+  files: string[];
+}
+
+export interface RewindResult {
+  turnsRewound: number;
+  turnIds: string[];
+  restoredFiles: string[];
+}
+
 export interface CheckpointManagerOptions {
   /** Directory for on-disk persistence. Omit for in-memory only (tests, one-shot). */
   dir?: string;
@@ -377,6 +390,58 @@ export class CheckpointManager {
   /** Files touched by the currently active turn (used by the post-edit review gate). */
   listActiveTurnFiles(): string[] {
     return this.activeTurn ? [...this.activeTurn.files.keys()] : [];
+  }
+
+  /** Lists non-empty undoable turns in chronological order (oldest first). */
+  listTurns(): CheckpointTurnSummary[] {
+    return this.turns
+      .filter((t) => t.files.size > 0)
+      .map((t) => ({
+        turnId: t.turnId,
+        createdAt: t.createdAt,
+        fileCount: t.files.size,
+        files: [...t.files.keys()],
+      }));
+  }
+
+  /**
+   * Rewinds multiple turns at once (by step count `N` or back through a specific `turnId`).
+   * Each rewound turn is pushed onto `redoStack` so `/redo` remains fully reversible.
+   */
+  rewindTurns(countOrTurnId: number | string): RewindResult {
+    const nonEmpty = this.turns.filter((t) => t.files.size > 0);
+    if (nonEmpty.length === 0) {
+      return { turnsRewound: 0, turnIds: [], restoredFiles: [] };
+    }
+
+    let steps = 0;
+    if (typeof countOrTurnId === "number") {
+      if (!Number.isFinite(countOrTurnId) || countOrTurnId < 1) {
+        return { turnsRewound: 0, turnIds: [], restoredFiles: [] };
+      }
+      steps = Math.min(Math.trunc(countOrTurnId), nonEmpty.length);
+    } else {
+      const target = countOrTurnId.trim();
+      const idx = nonEmpty.findIndex((t) => t.turnId === target);
+      if (idx === -1) {
+        return { turnsRewound: 0, turnIds: [], restoredFiles: [] };
+      }
+      steps = nonEmpty.length - idx;
+    }
+
+    const turnIds: string[] = [];
+    const restoredSet = new Set<string>();
+    for (let i = 0; i < steps; i++) {
+      const res = this.undoLastTurn();
+      if (!res.turnId) break;
+      turnIds.push(res.turnId);
+      for (const f of res.restoredFiles) restoredSet.add(f);
+    }
+    return {
+      turnsRewound: turnIds.length,
+      turnIds,
+      restoredFiles: [...restoredSet],
+    };
   }
 
   /** Number of undoable turns still available (persisted turns included). */

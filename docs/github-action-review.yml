@@ -1,0 +1,54 @@
+# Example GitHub Actions workflow for automated AI Code Review with AivoCode v1.6.0+.
+# Copy to `.github/workflows/aivo-review.yml` and configure repository secret `AIVOKEY_API_KEY`.
+
+name: AivoCode PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  aivo-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install AivoCode CLI
+        run: |
+          curl -fsSL https://aivokey.dev/cli/install.sh | sh
+
+      - name: Run AivoCode Structured Review (SARIF + PR Comment)
+        id: review
+        continue-on-error: true
+        env:
+          AIVOKEY_API_KEY: ${{ secrets.AIVOKEY_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          aivo review \
+            --base "origin/${{ github.base_ref }}" \
+            --format sarif \
+            --out aivo-review.sarif \
+            --fail-on high \
+            --comment \
+            --pr "${{ github.event.pull_request.number }}"
+
+      - name: Upload SARIF results to GitHub Code Scanning
+        if: always() && hashFiles('aivo-review.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: aivo-review.sarif
+
+      - name: Enforce Review Gate
+        if: steps.review.outcome == 'failure'
+        run: exit 1

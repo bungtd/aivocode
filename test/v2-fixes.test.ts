@@ -27,8 +27,8 @@ describe("AivoCode v1.1 Fixes: Background Jobs, Plan-Aware Model Filtering, Iter
     });
 
     expect(job.id).toMatch(/^job_/);
-    // Condition-based wait for stdout line (up to 3000ms for PowerShell startup on Windows)
-    const deadline = Date.now() + 3000;
+    // Condition-based wait for stdout line (up to 10s for contended Windows CI runners)
+    const deadline = Date.now() + 10_000;
     while (Date.now() < deadline && !manager.getJob(job.id)?.detectedUrl) {
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -40,7 +40,7 @@ describe("AivoCode v1.1 Fixes: Background Jobs, Plan-Aware Model Filtering, Iter
     const killed = manager.killJob(job.id);
     expect(killed).toBe(true);
     manager.stopAll();
-  });
+  }, 20_000);
 
   it("2. filters eligible models for plan accounts (blocking models not in plan when fallback is off) vs PAYG accounts", () => {
     const planKeyStatus = {

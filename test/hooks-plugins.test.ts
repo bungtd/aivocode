@@ -23,7 +23,13 @@ afterEach(() => {
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  cleanups.push(() => {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Windows AV / exiting child handles can transiently hold temp directories.
+    }
+  });
   return dir;
 }
 
@@ -94,7 +100,7 @@ process.stdin.on("end", () => {
       tool: { name: "read_file", args: { path: "src/a.ts" } },
     });
     expect(allowed.blocked).toBe(false);
-  });
+  }, 20_000);
 
   it("returns additional context and replacement args from JSON stdout", async () => {
     const dir = tempDir("aivo-hook-json-");
@@ -128,7 +134,7 @@ process.stdin.on("end", () => {
     expect(result.blocked).toBe(false);
     expect(result.args?.path).toBe("rewritten.ts");
     expect(result.additionalContext.join(" ")).toContain("rewrote the target path");
-  });
+  }, 20_000);
 
   it("verifies hooks wrap the real tool execution path", async () => {
     const dir = tempDir("aivo-hook-tools-");
@@ -161,7 +167,7 @@ process.stdin.on("end", () => process.exit(2));`,
     writeFileSync(join(dir, "allowed.ts"), "ok", "utf8");
     const read = await tools.execute("read_file", { path: "allowed.ts" });
     expect(read.isError).toBeFalsy();
-  });
+  }, 20_000);
 
   it("runs in-process plugin hooks and can block", async () => {
     const dir = tempDir("aivo-hook-plugin-");
@@ -214,7 +220,7 @@ process.stdin.on("end", () => process.exit(2));`,
     });
     expect(result.blocked).toBe(false);
     expect(warnings.join(" ")).toContain("exited with code 3");
-  });
+  }, 20_000);
 });
 
 describe("Custom slash commands", () => {

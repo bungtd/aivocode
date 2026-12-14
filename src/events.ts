@@ -62,8 +62,9 @@ export type AgentStreamEvent =
       costMicro: string;
       cacheSavedMicro: string;
       elapsedMs: number;
+      structuredOutput?: unknown;
     }
-  | { type: "error"; message: string; code?: string };
+  | { type: "error"; message: string; code?: string; errors?: string[] };
 
 export type EventSink = (event: AgentStreamEvent) => void;
 
