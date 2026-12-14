@@ -31,8 +31,10 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/redo", description: "Restore file edits reverted by /undo" },
   { cmd: "/checkpoints", description: "Show persisted undo/redo checkpoint history for this session" },
   { cmd: "/diff", description: "Show git diff & files modified in this session" },
+  { cmd: "/review", description: "Interactive diff review & structured AI code review (/review [--staged|--base main])" },
   { cmd: "/commit", description: "Analyze staged/unstaged git diff and create a clean commit (/commit [hint])" },
   { cmd: "/pr", description: "Draft or open a Pull Request from branch commits (/pr [base] [hint])" },
+  { cmd: "/init", description: "Scan workspace stack and generate AGENTS.md (/init [--dry-run] [--force] [--with-config])" },
 
   // Agents & orchestration
   { cmd: "/subagents", description: "Inspect subagent runs, logs & outputs (Alt+U)" },
@@ -59,12 +61,12 @@ export const SLASH_COMMANDS: Array<{ cmd: string; description: string }> = [
   { cmd: "/settings", description: "Alias for /config" },
 
   // Integrations
-  { cmd: "/mcp", description: "MCP servers: state, tools, resources (/mcp restart [server])" },
+  { cmd: "/mcp", description: "MCP servers: state, tools, presets (/mcp [presets|restart [server]])" },
   { cmd: "/lsp", description: "LSP servers & status, or restart one (/lsp restart [server])" },
   { cmd: "/browser", description: "Browser automation status and browser_* tools" },
   { cmd: "/web", description: "Web search & fetch configuration and provider status" },
   { cmd: "/hooks", description: "Configured lifecycle hooks (SessionStart, PreToolUse, PostToolUse, Stop, …)" },
-  { cmd: "/plugins", description: "Manage plugins, manifests, capabilities & sandbox (/plugins [enable|disable|inspect])" },
+  { cmd: "/plugins", description: "Manage plugins, manifests, scaffolding & sandbox (/plugins [init|enable|disable|inspect])" },
   { cmd: "/commands", description: "Custom slash commands from .aivokey/commands and plugins" },
   { cmd: "/skills", description: "List or load discovered skills (.aivokey, .opencode, .dsh, .claude)" },
   { cmd: "/acp", description: "Run AivoCode as an Agent Client Protocol server (aivo acp)" },

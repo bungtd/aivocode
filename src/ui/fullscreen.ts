@@ -91,6 +91,21 @@ import {
   type ModalOption,
   type SessionExitBannerOptions,
 } from "./tui/viewport.js";
+import {
+  buildElicitationModalItems,
+  syncElicitationModalState,
+  type PendingElicitationState,
+} from "./tui/elicitation-modal.js";
+import {
+  buildReviewFileDetailOptions,
+  buildReviewFileOptions,
+  type ReviewModalState,
+} from "./tui/review-modal.js";
+import {
+  buildStructuredReviewPrompt,
+  collectReviewDiff,
+  revertTrackedFile,
+} from "../review.js";
 
 // Re-export pure TUI helpers & types so existing importers of fullscreen.ts keep working.
 export {
@@ -275,12 +290,8 @@ export async function startFullScreenTui(
   let pendingBudgetResolve: ((choice: "continue" | "unlimited" | "stop") => void) | null = null;
   let pendingConflictCtx: WorktreeConflictContext | null = null;
   let pendingConflictResolve: ((choice: WorktreeConflictResolution) => void) | null = null;
-  let pendingElicitation: {
-    req: McpElicitationFormRequest;
-    values: Record<string, string>;
-    errors: Record<string, string>;
-    resolve: (res: McpElicitationFormResult) => void;
-  } | null = null;
+  let pendingElicitation: PendingElicitationState | null = null;
+  let reviewModalState: ReviewModalState | null = null;
   let updateAvailableVersion: string | null = null;
   const promptQueue = new PromptQueue();
   let searchOpen = false;
@@ -841,36 +852,6 @@ export async function startFullScreenTui(
       stopBusy();
       const values = initialElicitationValues(req.fields);
       const errors: Record<string, string> = {};
-      const buildItems = (): ModalOption[] => [
-        ...req.fields.map((field) => {
-          const val = values[field.name] ?? "";
-          const err = errors[field.name];
-          const displayVal = val !== "" ? val : "(empty)";
-          const reqMark = field.required ? "*" : "";
-          const typeTag =
-            field.type === "enum" && field.enumValues?.length
-              ? `[${field.enumValues.join("|")}]`
-              : `[${field.type}]`;
-          return {
-            value: `field:${field.name}`,
-            label: `${field.title}${reqMark}: ${displayVal}`,
-            badge: typeTag,
-            detail: err ? `ERR: ${err}` : (field.description ?? ""),
-          };
-        }),
-        {
-          value: "action:submit",
-          label: "✓ Submit Form",
-          badge: "[Enter]",
-          detail: "Validate and send values to MCP server",
-        },
-        {
-          value: "action:decline",
-          label: "✗ Decline Request",
-          badge: "[Esc]",
-          detail: "Decline MCP elicitation without sending data",
-        },
-      ];
       return new Promise<McpElicitationFormResult>((resForm) => {
         pendingElicitation = {
           req,
@@ -890,7 +871,7 @@ export async function startFullScreenTui(
           filterHint: "↑/↓ field · Type to edit · Space toggle · Enter next/submit · Esc decline",
           disableFilter: true,
           selectedIdx: 0,
-          items: buildItems(),
+          items: buildElicitationModalItems(req, values, errors),
         };
         render();
       });
@@ -1768,6 +1749,30 @@ export async function startFullScreenTui(
         render();
         return;
       }
+      if (cmdOnly === "/review") {
+        const diffCtx = collectReviewDiff(agent.config.cwd);
+        if (!diffCtx.isGitRepo) {
+          notice = diffCtx.error ?? "Not a git repository";
+          render();
+          return;
+        }
+        if (diffCtx.files.length === 0) {
+          transcriptLines.push(c.slate("Working tree is clean — no changes to review."), "");
+          scrollOffset = 0;
+          render();
+          return;
+        }
+        reviewModalState = { ctx: diffCtx, selectedFile: null };
+        modal = {
+          id: "review_files",
+          title: `Diff Review (${diffCtx.files.length} changed file(s) on ${diffCtx.branch})`,
+          filter: "",
+          selectedIdx: 0,
+          items: buildReviewFileOptions(diffCtx),
+        };
+        render();
+        return;
+      }
       if (cmdOnly === "/find" || cmdOnly.startsWith("/find ")) {
         const q = line.slice("/find".length).trim();
         openSearchBar(q);
@@ -2283,48 +2288,7 @@ export async function startFullScreenTui(
 
       if (m.id === "mcp_elicitation" && pendingElicitation) {
         const form = pendingElicitation;
-        const syncModal = () => {
-          m.items = [
-            ...form.req.fields.map((field) => {
-              const val = form.values[field.name] ?? "";
-              const err = form.errors[field.name];
-              const displayVal = val !== "" ? val : "(empty)";
-              const reqMark = field.required ? "*" : "";
-              const typeTag =
-                field.type === "enum" && field.enumValues?.length
-                  ? `[${field.enumValues.join("|")}]`
-                  : `[${field.type}]`;
-              return {
-                value: `field:${field.name}`,
-                label: `${field.title}${reqMark}: ${displayVal}`,
-                badge: typeTag,
-                detail: err ? `ERR: ${err}` : (field.description ?? ""),
-              };
-            }),
-            {
-              value: "action:submit",
-              label: "✓ Submit Form",
-              badge: "[Enter]",
-              detail: "Validate and send values to MCP server",
-            },
-            {
-              value: "action:decline",
-              label: "✗ Decline Request",
-              badge: "[Esc]",
-              detail: "Decline MCP elicitation without sending data",
-            },
-          ];
-          const curItem = m.items[m.selectedIdx];
-          if (curItem?.value.startsWith("field:")) {
-            const fname = curItem.value.slice("field:".length);
-            const fspec = form.req.fields.find((f) => f.name === fname);
-            m.filterLabel = fspec ? fspec.title : fname;
-            m.filter = form.values[fname] ?? "";
-          } else {
-            m.filterLabel = "Action";
-            m.filter = "";
-          }
-        };
+        const syncModal = () => syncElicitationModalState(m, form);
 
         const submitForm = () => {
           const validated = coerceAndValidateElicitation(form.req.fields, form.values);
@@ -2501,6 +2465,24 @@ export async function startFullScreenTui(
           fn("stop");
           return;
         }
+        if (m.id === "review_file_detail" && reviewModalState) {
+          reviewModalState.selectedFile = null;
+          modal = {
+            id: "review_files",
+            title: `Diff Review (${reviewModalState.ctx.files.length} changed file(s) on ${reviewModalState.ctx.branch})`,
+            filter: "",
+            selectedIdx: 0,
+            items: buildReviewFileOptions(reviewModalState.ctx),
+          };
+          render();
+          return;
+        }
+        if (m.id === "review_files") {
+          reviewModalState = null;
+          modal = null;
+          render();
+          return;
+        }
         if (m.id === "worktree_diff" && pendingConflictCtx) {
           const ctx = pendingConflictCtx;
           modal = {
@@ -2646,6 +2628,78 @@ export async function startFullScreenTui(
                 ? "discard"
                 : "keep",
           );
+          return;
+        }
+        if (modalId === "review_files" && reviewModalState) {
+          if (chosen?.value === "action:review_all") {
+            const prompt = buildStructuredReviewPrompt(reviewModalState.ctx);
+            reviewModalState = null;
+            render();
+            runPromptSafely(prompt);
+            return;
+          }
+          if (chosen?.value.startsWith("file:")) {
+            const rel = chosen.value.slice("file:".length);
+            const fileObj = reviewModalState.ctx.files.find((f) => f.path === rel) ?? null;
+            if (fileObj) {
+              reviewModalState.selectedFile = fileObj;
+              modal = {
+                id: "review_file_detail",
+                title: `Diff: ${fileObj.path} (+${fileObj.added}/-${fileObj.removed} · Esc back)`,
+                filter: "",
+                selectedIdx: 0,
+                items: buildReviewFileDetailOptions(fileObj),
+              };
+              render();
+              return;
+            }
+          }
+          reviewModalState = null;
+          render();
+          return;
+        }
+        if (modalId === "review_file_detail" && reviewModalState?.selectedFile) {
+          const targetFile = reviewModalState.selectedFile;
+          if (chosen?.value === "file_action:review") {
+            const singleCtx = {
+              ...reviewModalState.ctx,
+              files: [targetFile],
+              fullDiff: targetFile.patch,
+            };
+            reviewModalState = null;
+            render();
+            runPromptSafely(buildStructuredReviewPrompt(singleCtx, `Focus on ${targetFile.path}`));
+            return;
+          }
+          if (chosen?.value === "file_action:revert") {
+            const res = revertTrackedFile(agent.config.cwd, targetFile.path);
+            notice = res.message;
+            const refreshed = collectReviewDiff(agent.config.cwd);
+            if (refreshed.files.length === 0) {
+              reviewModalState = null;
+              modal = null;
+            } else {
+              reviewModalState = { ctx: refreshed, selectedFile: null };
+              modal = {
+                id: "review_files",
+                title: `Diff Review (${refreshed.files.length} changed file(s) on ${refreshed.branch})`,
+                filter: "",
+                selectedIdx: 0,
+                items: buildReviewFileOptions(refreshed),
+              };
+            }
+            render();
+            return;
+          }
+          reviewModalState.selectedFile = null;
+          modal = {
+            id: "review_files",
+            title: `Diff Review (${reviewModalState.ctx.files.length} changed file(s) on ${reviewModalState.ctx.branch})`,
+            filter: "",
+            selectedIdx: 0,
+            items: buildReviewFileOptions(reviewModalState.ctx),
+          };
+          render();
           return;
         }
         if (modalId === "worktree_diff" && pendingConflictCtx) {

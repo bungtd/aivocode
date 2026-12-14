@@ -51,6 +51,12 @@ import {
   collectCommitContext,
   collectPrContext,
 } from "./git-workflow.js";
+import { runWorkspaceInit } from "./init.js";
+import { buildStructuredReviewPrompt, collectReviewDiff } from "./review.js";
+import {
+  CURATED_MCP_PRESETS,
+  scaffoldManifestPlugin,
+} from "./scaffolding.js";
 import {
   DEFAULT_AIVOKEY_CATALOG,
   fetchModels,
@@ -1064,6 +1070,35 @@ export async function handleSlashCommand(
       const tokens = arg.trim().split(/\s+/).filter(Boolean);
       const sub = (tokens[0] ?? "list").toLowerCase();
       const targetName = tokens[1]?.trim() ?? "";
+      if (sub === "init") {
+        if (!targetName) {
+          return {
+            output: `Usage: ${c.cyan("/plugins init <name> [--workspace] [--force]")}`,
+          };
+        }
+        try {
+          const created = scaffoldManifestPlugin({
+            name: targetName,
+            cwd: agent.config.cwd,
+            workspace: tokens.includes("--workspace"),
+            force: tokens.includes("--force"),
+          });
+          return {
+            output: [
+              `${c.emerald("✓")} Created manifest plugin '${sanitizeTerminalText(created.name)}' at ${sanitizeTerminalText(created.dir)}`,
+              `  • Manifest : ${sanitizeTerminalText(created.manifestPath)}`,
+              `  • Entry    : ${sanitizeTerminalText(created.entryPath)}`,
+              ...(tokens.includes("--workspace")
+                ? [`  • Enable   : ${c.cyan(`/plugins enable ${created.name}`)} (required for workspace plugins)`]
+                : []),
+            ].join("\n"),
+          };
+        } catch (err) {
+          return {
+            output: `${c.rose("✗")} ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
+          };
+        }
+      }
       if (sub === "enable" || sub === "disable") {
         if (!targetName) {
           return { output: `Usage: ${c.cyan(`/plugins ${sub} <plugin-name>`)}` };
@@ -1122,6 +1157,19 @@ export async function handleSlashCommand(
       return { output: agent.lspManager.formatStatus() };
     }
     case "/mcp": {
+      if (arg.trim().toLowerCase() === "presets") {
+        return {
+          output: [
+            `${c.cyan("◆")} ${c.bold("Curated MCP Server Presets:")}`,
+            ...CURATED_MCP_PRESETS.map(
+              (p) =>
+                `  • ${c.bold(c.cyan(p.id.padEnd(12)))} ${p.description}${p.notes ? `\n    ${c.slate(p.notes)}` : ""}`,
+            ),
+            "",
+            c.slate("Install from CLI: aivo mcp add <name> --preset <id> (or --url / --command)"),
+          ].join("\n"),
+        };
+      }
       const restartMatch = arg.match(/^restart(?:\s+(.+))?$/i);
       if (restartMatch) {
         try {
@@ -1567,6 +1615,72 @@ export async function handleSlashCommand(
       writeFileAtomic(targetPath, rendered, 0o644, { privateDir: false });
       return {
         output: `${c.emerald("✓")} Exported session ${c.cyan(agent.session.id)} as ${format.toUpperCase()} to ${c.white(sanitizeTerminalText(targetPath))} (${agent.session.messages.length} messages).`,
+      };
+    }
+
+    case "/init": {
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      const dryRun = tokens.includes("--dry-run");
+      const force = tokens.includes("--force");
+      const withConfig = tokens.includes("--with-config");
+      const res = runWorkspaceInit({
+        cwd: agent.config.cwd,
+        dryRun,
+        force,
+        withConfig,
+      });
+      const lines = [
+        `${c.cyan("◆")} ${c.bold(`Workspace Onboarding — ${sanitizeTerminalText(res.profile.name)}`)}`,
+        `  Stack     : ${c.emerald(res.profile.stacks.join(", "))}${res.profile.monorepo ? " (monorepo)" : ""}`,
+        `  Team      : ${c.amber(res.profile.recommendedTeam)}`,
+        ...(res.profile.recommendedLsp.length > 0
+          ? [`  LSP hints : ${c.cyan(res.profile.recommendedLsp.join(", "))}`]
+          : []),
+        ...res.actions.map((a) => {
+          const badge =
+            a.status === "created" || a.status === "overwritten"
+              ? c.emerald(a.status)
+              : a.status === "skipped"
+                ? c.amber("skipped (exists; use --force)")
+                : c.cyan(a.status);
+          return `  • ${c.white(a.file)}: ${badge}`;
+        }),
+      ];
+      return { output: lines.join("\n") };
+    }
+
+    case "/review": {
+      const tokens = arg.trim().split(/\s+/).filter(Boolean);
+      const staged = tokens.includes("--staged");
+      let baseBranch: string | undefined;
+      const hintTokens: string[] = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i]!;
+        if (tok === "--staged") continue;
+        if ((tok === "--base" || tok === "-b") && tokens[i + 1]) {
+          baseBranch = tokens[++i];
+        } else {
+          hintTokens.push(tok);
+        }
+      }
+      const ctx = collectReviewDiff(agent.config.cwd, { staged, baseBranch });
+      if (!ctx.isGitRepo) {
+        return { output: c.amber(ctx.error ?? "Current workspace is not a git repository.") };
+      }
+      if (ctx.files.length === 0) {
+        return {
+          output: c.slate(
+            staged
+              ? "No staged changes found to review."
+              : baseBranch
+                ? `No diff found between '${sanitizeTerminalText(baseBranch)}' and HEAD.`
+                : "Working tree is clean — no changes to review.",
+          ),
+        };
+      }
+      return {
+        output: "",
+        prompt: buildStructuredReviewPrompt(ctx, hintTokens.join(" ")),
       };
     }
 

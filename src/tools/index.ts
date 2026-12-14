@@ -16,7 +16,6 @@ import { endpointUrl, normalizeModelId } from "../config.js";
 import { clientHeaders } from "../client-identity.js";
 import {
   ClientWebSearchRouter,
-  clientWebFetch,
   isPrivateOrLocalHost,
   privateFetchAllowed,
 } from "../web.js";
@@ -62,6 +61,7 @@ import {
   walkWorkspaceFiles,
 } from "./glob-walk.js";
 import { applyPatchToWorkspace, stripLineNumberPrefixes } from "./patch-tool.js";
+import { executeWebFetchTool, executeWebSearchTool } from "./web-tools.js";
 import {
   buildBuiltinToolSpecs,
   formatTodoList,
@@ -1114,84 +1114,23 @@ export function createToolset(opts: ToolsetOptions) {
 
         case "code_search":
         case "web_search": {
-          if (opts.webSearchEnabled === false) {
-            return {
-              isError: true,
-              output: "Web search is currently disabled in settings (enable with `/web on`).",
-            };
-          }
-          const startedAt = Date.now();
-          const query = String(args.query ?? "").trim();
-          if (!query) return { isError: true, output: "query is required" };
-          const networkDenied = await authorizeTool("webfetch", `search:${query}`, {
-            label: "web_search",
-          });
-          if (networkDenied) return networkDenied;
-          const maxResults = typeof args.maxResults === "number" ? args.maxResults : 8;
-          const searchType =
-            name === "code_search"
-              ? "code"
-              : args.type === "fast" || args.type === "deep" || args.type === "code"
-                ? args.type
-                : "auto";
-          const livecrawl = args.livecrawl === "preferred" ? "preferred" : "fallback";
-          const res = await webSearchRouter.search({
-            query,
-            maxResults,
-            type: searchType,
-            livecrawl,
+          return executeWebSearchTool({
+            toolName: name,
+            args,
+            webSearchEnabled: opts.webSearchEnabled,
+            webSearchRouter,
             signal: opts.signal,
+            authorizeWebFetch: (subject, label) => authorizeTool("webfetch", subject, { label }),
           });
-          const formatted = res.sources
-            .map(
-              (s, idx) =>
-                `${idx + 1}. **${s.title}**\n   URL: ${s.url}${s.publishedAt ? `\n   Published: ${s.publishedAt}` : ""}${s.snippet ? `\n   Highlights: ${s.snippet}` : ""}`,
-            )
-            .join("\n\n");
-          return {
-            output:
-              res.sources.length > 0
-                ? `Search results via ${res.provider} (${res.sources.length} sources):\n\n${formatted}`
-                : `No web search results found for: ${query}`,
-            summary: `${res.sources.length} results via ${res.provider}`,
-            durationMs: Date.now() - startedAt,
-          };
         }
 
         case "web_fetch": {
-          const startedAt = Date.now();
-          const url = String(args.url ?? "").trim();
-          const format =
-            args.format === "text" || args.format === "html" ? args.format : "markdown";
-          let host = "";
-          try {
-            host = new URL(url).hostname;
-          } catch {
-            /* clientWebFetch will return a clearer invalid-URL error */
-          }
-          const networkDenied = await authorizeTool("webfetch", host || url, {
-            label: `web_fetch(${url})`,
-          });
-          if (networkDenied) return networkDenied;
-          const res = await clientWebFetch({
-            url,
-            format,
+          return executeWebFetchTool({
+            args,
             fetchFn: opts.fetchFn,
             signal: opts.signal,
-            authorizeHost: async (targetHost, targetUrl) => {
-              const hopDenied = await authorizeTool("webfetch", targetHost || targetUrl, {
-                label: `web_fetch(${targetUrl})`,
-              });
-              if (hopDenied) {
-                throw new Error(hopDenied.output);
-              }
-            },
+            authorizeWebFetch: (subject, label) => authorizeTool("webfetch", subject, { label }),
           });
-          return {
-            output: res.content,
-            summary: `${res.contentType.split(";")[0]} (${res.content.length} chars)`,
-            durationMs: Date.now() - startedAt,
-          };
         }
 
         case "run_shell": {

@@ -63,7 +63,9 @@ export interface FullScreenModalState {
     | "budget_exceeded"
     | "worktree_conflict"
     | "worktree_diff"
-    | "mcp_elicitation";
+    | "mcp_elicitation"
+    | "review_files"
+    | "review_file_detail";
   title: string;
   filter: string;
   selectedIdx: number;

@@ -64,7 +64,23 @@ import { McpManager } from "./mcp.js";
 import { McpAuthStore } from "./mcp-oauth.js";
 import { LspManager } from "./lsp.js";
 import { HookRunner, loadCustomCommands } from "./hooks.js";
-import { PluginRuntime } from "./plugins.js";
+import { PluginRuntime, VALID_PLUGIN_CAPABILITIES, type PluginCapability } from "./plugins.js";
+import { runWorkspaceInit } from "./init.js";
+import {
+  buildStructuredReviewPrompt,
+  collectReviewDiff,
+  evaluateFailThreshold,
+  parseReviewFindings,
+  VALID_REVIEW_SEVERITIES,
+  type ReviewSeverity,
+} from "./review.js";
+import {
+  CURATED_MCP_PRESETS,
+  findMcpPreset,
+  removeMcpServerConfig,
+  scaffoldManifestPlugin,
+  upsertMcpServerConfig,
+} from "./scaffolding.js";
 import {
   c,
   createTerminalSanitizer,
@@ -81,6 +97,8 @@ export type CliCommand =
   | "mini"
   | "run"
   | "workflow"
+  | "init"
+  | "review"
   | "teams"
   | "config"
   | "trust"
@@ -136,6 +154,32 @@ export interface ParsedCliArgs {
   exportFormat?: SessionExportFormat;
   /** `aivo sessions export --out <path>`: destination file path (or `-` for stdout). */
   exportOutPath?: string;
+  /** `--force`: overwrite existing files in `aivo init` or `aivo plugins init`. */
+  force?: boolean;
+  /** `aivo init --with-config`: also scaffold non-secret `.aivokey.json`. */
+  withConfig?: boolean;
+  /** `aivo review --staged`: review staged git changes only. */
+  staged?: boolean;
+  /** `aivo review --base <branch>`: compare branch against base branch (`base...HEAD`). */
+  baseBranch?: string;
+  /** `aivo review --fail-on <severity>`: exit with code 2 when findings meet severity. */
+  failOn?: ReviewSeverity;
+  /** `aivo plugins init --workspace`: scaffold inside `.aivokey/plugins/` instead of global. */
+  workspaceScope?: boolean;
+  /** `aivo plugins init --capabilities tools,hooks`: capability list for generated plugin.json. */
+  capabilities?: PluginCapability[];
+  /** `aivo mcp add --url <url>`: remote MCP server endpoint. */
+  mcpUrl?: string;
+  /** `aivo mcp add --command <cmd>`: stdio MCP server command. */
+  mcpCommand?: string;
+  /** `aivo mcp add --args <arg>`: arguments for stdio MCP server. */
+  mcpArgs?: string[];
+  /** `aivo mcp add --preset <id>`: curated MCP preset ID. */
+  mcpPreset?: string;
+  /** `aivo mcp add --approval <auto|ask|deny>`: approval policy for MCP server. */
+  mcpApproval?: "auto" | "ask" | "deny";
+  /** `aivo mcp add --transport <http|sse|stdio>`: MCP transport override. */
+  mcpTransport?: "http" | "sse" | "stdio";
   /** Populated when a CLI flag has a missing or invalid value (fail-closed). */
   parseError?: string;
   cliConfig: Partial<UserConfigFile>;
@@ -164,6 +208,19 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let authUrl: string | undefined;
   let exportFormat: SessionExportFormat | undefined;
   let exportOutPath: string | undefined;
+  let force = false;
+  let withConfig = false;
+  let staged = false;
+  let baseBranch: string | undefined;
+  let failOn: ReviewSeverity | undefined;
+  let workspaceScope = false;
+  let capabilities: PluginCapability[] | undefined;
+  let mcpUrl: string | undefined;
+  let mcpCommand: string | undefined;
+  const mcpArgs: string[] = [];
+  let mcpPreset: string | undefined;
+  let mcpApproval: "auto" | "ask" | "deny" | undefined;
+  let mcpTransport: "http" | "sse" | "stdio" | undefined;
   let parseError: string | undefined;
   let explicitPrompt: string | undefined;
   let filterFlag = "";
@@ -277,6 +334,81 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       const taken = takeValue(arg, i);
       i = taken.nextIdx;
       if (taken.value) exportOutPath = taken.value.trim();
+    } else if (arg === "--force") {
+      force = true;
+    } else if (arg === "--with-config") {
+      withConfig = true;
+    } else if (arg === "--staged") {
+      staged = true;
+    } else if (arg === "--base") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) baseBranch = taken.value.trim();
+    } else if (arg === "--fail-on") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const sev = taken.value.trim().toLowerCase() as ReviewSeverity;
+      if (VALID_REVIEW_SEVERITIES.has(sev)) {
+        failOn = sev;
+      } else if (!parseError) {
+        parseError = `Invalid --fail-on '${taken.value}'. Valid: critical, high, medium, low, info.`;
+      }
+    } else if (arg === "--workspace") {
+      workspaceScope = true;
+    } else if (arg === "--capabilities") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const rawCaps = taken.value
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const valid: PluginCapability[] = [];
+      for (const cap of rawCaps) {
+        if (VALID_PLUGIN_CAPABILITIES.has(cap as PluginCapability)) {
+          valid.push(cap as PluginCapability);
+        } else if (!parseError) {
+          parseError = `Invalid capability '${cap}'. Valid: tools, hooks, env, network.`;
+        }
+      }
+      if (valid.length > 0) capabilities = valid;
+    } else if (arg === "--url") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) mcpUrl = taken.value.trim();
+    } else if (arg === "--command") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) mcpCommand = taken.value.trim();
+    } else if (arg === "--args") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) {
+        for (const piece of taken.value.split(",").map((s) => s.trim()).filter(Boolean)) {
+          mcpArgs.push(piece);
+        }
+      }
+    } else if (arg === "--preset") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (taken.value) mcpPreset = taken.value.trim();
+    } else if (arg === "--approval") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase();
+      if (val === "auto" || val === "ask" || val === "deny") {
+        mcpApproval = val;
+      } else if (!parseError) {
+        parseError = `Invalid --approval '${taken.value}'. Valid: auto, ask, deny.`;
+      }
+    } else if (arg === "--transport") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const val = taken.value.trim().toLowerCase();
+      if (val === "http" || val === "sse" || val === "stdio") {
+        mcpTransport = val;
+      } else if (!parseError) {
+        parseError = `Invalid --transport '${taken.value}'. Valid: http, sse, stdio.`;
+      }
     } else if (arg === "--network") {
       const taken = takeValue(arg, i);
       i = taken.nextIdx;
@@ -398,6 +530,19 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     ...(authUrl ? { authUrl } : {}),
     ...(exportFormat ? { exportFormat } : {}),
     ...(exportOutPath ? { exportOutPath } : {}),
+    force,
+    withConfig,
+    staged,
+    ...(baseBranch ? { baseBranch } : {}),
+    ...(failOn ? { failOn } : {}),
+    workspaceScope,
+    ...(capabilities ? { capabilities } : {}),
+    ...(mcpUrl ? { mcpUrl } : {}),
+    ...(mcpCommand ? { mcpCommand } : {}),
+    ...(mcpArgs.length > 0 ? { mcpArgs } : {}),
+    ...(mcpPreset ? { mcpPreset } : {}),
+    ...(mcpApproval ? { mcpApproval } : {}),
+    ...(mcpTransport ? { mcpTransport } : {}),
     ...(parseError ? { parseError } : {}),
     cliConfig,
   };
@@ -412,6 +557,12 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   }
   if (first === "workflow") {
     return { command: "workflow", prompt: positionals.slice(1).join(" "), filter: filterFlag, mini, ...shared };
+  }
+  if (first === "init") {
+    return { command: "init", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
+  }
+  if (first === "review") {
+    return { command: "review", prompt: positionals.slice(1).join(" "), filter: "", ...shared };
   }
   if (first === "teams") {
     return { command: "teams", prompt: "", filter: filterFlag, mini, ...shared };
@@ -654,7 +805,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     return 1;
   }
   if (
-    (parsed.command === "run" || parsed.command === "workflow") &&
+    (parsed.command === "run" || parsed.command === "workflow" || parsed.command === "review") &&
     !config.apiKey
   ) {
     writeOut(
@@ -674,6 +825,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  aivo run \"<prompt>\"           Run a coding task non-interactively",
         "  aivo -p \"<prompt>\"            Alias for `aivo run`",
         "  aivo workflow \"<goal>\"        Execute a multi-stage Specialist Agent Team workflow",
+        "  aivo init [--dry-run|--force|--with-config]  Detect stack and scaffold AGENTS.md",
+        "  aivo review [--staged|--base main] [--fail-on high] [--json]  Structured AI code review",
         "  aivo teams                    List all 7 specialist Agent Teams (Full-Stack, Backend, Frontend, Android, Blender 3D, GameDev, Autopilot)",
         "  aivo config [key value]       Inspect or update persistent AivoCode configuration",
         "  aivo trust [list|revoke]      Manage Workspace Trust for project hooks, plugins, MCP & LSP",
@@ -682,11 +835,10 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         "  aivo doctor                   Verify AivoKey gateway connectivity, key & model setup",
         "  aivo login [--browser|<key>]  Sign in via browser device flow or save an API key",
         "  aivo sessions [search <q>|export <id> --format md|html]  List, search or export saved sessions",
-        "  aivo mcp [--json|restart [srv]]  Inspect or restart configured MCP servers/tools",
-        "  aivo mcp auth [srv]           Authorize remote MCP servers with OAuth (PKCE + DCR)",
+        "  aivo mcp [presets|add|remove|auth|restart]  Manage & authorize MCP servers/tools",
         "  aivo lsp [--json|restart [srv]]  Inspect or restart LSP servers for code intelligence",
         "  aivo hooks [--json]           Show lifecycle hooks and custom slash commands",
-        "  aivo plugins [list|enable|disable|inspect <name>] [--json]  Manage manifest & sandboxed plugins",
+        "  aivo plugins [list|init|enable|disable|inspect <name>] [--json]  Manage manifest & sandboxed plugins",
         "  aivo acp                      Run the Agent Client Protocol server (editor integration)",
         "  aivo metrics [--json]         Print Prometheus or JSON metrics for the current process",
         "  aivo trace <trace.jsonl>      Summarize or export a recorded trace (--json)",
@@ -760,7 +912,141 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     return 0;
   }
 
+  if (parsed.command === "init") {
+    const res = runWorkspaceInit({
+      cwd: config.cwd,
+      dryRun: parsed.dryRun,
+      force: parsed.force,
+      withConfig: parsed.withConfig,
+    });
+    if (parsed.json) {
+      writeOut(
+        JSON.stringify(
+          {
+            profile: res.profile,
+            actions: res.actions.map((a) => ({ file: a.file, path: a.path, status: a.status })),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      writeOut(
+        [
+          `${c.cyan("◆")} ${c.bold(`AivoCode Init — ${sanitizeTerminalText(res.profile.name)}`)}`,
+          `  Stack        : ${c.emerald(res.profile.stacks.join(", "))}${res.profile.monorepo ? " (monorepo)" : ""}`,
+          ...(res.profile.packageManager
+            ? [`  Pkg Manager  : ${c.white(res.profile.packageManager)}`]
+            : []),
+          `  Team         : ${c.amber(res.profile.recommendedTeam)}`,
+          ...(res.profile.recommendedLsp.length > 0
+            ? [`  LSP Hints    : ${c.cyan(res.profile.recommendedLsp.join(", "))}`]
+            : []),
+          "",
+          ...res.actions.map((a) => {
+            const label =
+              a.status === "created" || a.status === "overwritten"
+                ? c.emerald(a.status)
+                : a.status === "skipped"
+                  ? c.amber("skipped (already exists; pass --force to overwrite)")
+                  : c.cyan(a.status);
+            return `  • ${c.white(a.file)} → ${label}`;
+          }),
+        ].join("\n"),
+      );
+    }
+    return 0;
+  }
+
   if (parsed.command === "mcp") {
+    const mcpTokens = parsed.prompt.trim().split(/\s+/).filter(Boolean);
+    const mcpSub = (mcpTokens[0] ?? "").toLowerCase();
+    if (mcpSub === "presets") {
+      if (parsed.json) {
+        writeOut(JSON.stringify({ presets: CURATED_MCP_PRESETS }, null, 2));
+      } else {
+        writeOut(`${c.cyan("◆")} ${c.bold("Curated MCP Server Presets:")}`);
+        for (const preset of CURATED_MCP_PRESETS) {
+          writeOut(`  • ${c.bold(c.cyan(preset.id.padEnd(12)))} ${preset.description}`);
+          if (preset.notes) writeOut(`    ${c.slate(preset.notes)}`);
+        }
+        writeOut("");
+        writeOut(c.slate("Install: aivo mcp add <name> --preset <id>"));
+      }
+      return 0;
+    }
+    if (mcpSub === "add") {
+      const targetName = mcpTokens[1]?.trim() || parsed.mcpPreset || "";
+      if (!targetName) {
+        writeOut(
+          "Usage: aivo mcp add <name> (--preset <id> | --url <https://...> | --command <cmd> [--args a,b]) [--approval ask|auto|deny]",
+        );
+        return 1;
+      }
+      try {
+        let url = parsed.mcpUrl;
+        let command = parsed.mcpCommand;
+        let args = parsed.mcpArgs;
+        let transport = parsed.mcpTransport;
+        let approval = parsed.mcpApproval;
+        if (parsed.mcpPreset) {
+          const preset = findMcpPreset(parsed.mcpPreset);
+          if (!preset) {
+            writeOut(
+              `Unknown MCP preset '${sanitizeTerminalText(parsed.mcpPreset)}'. Run 'aivo mcp presets' to list presets.`,
+            );
+            return 1;
+          }
+          url = url ?? preset.config.url;
+          command = command ?? preset.config.command;
+          args = args ?? preset.config.args;
+          transport = transport ?? preset.config.transport;
+          approval = approval ?? preset.config.approval;
+        }
+        const saved = upsertMcpServerConfig({
+          name: targetName,
+          url,
+          command,
+          args,
+          transport,
+          approval,
+          globalConfigPath: config.globalConfigPath,
+        });
+        if (parsed.json) {
+          writeOut(JSON.stringify(saved, null, 2));
+        } else {
+          writeOut(
+            `${c.emerald("✓")} Saved MCP server '${sanitizeTerminalText(saved.name)}' to ${saved.configPath}.`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        writeOut(
+          `${c.rose("✗")} ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
+        );
+        return 1;
+      }
+    }
+    if (mcpSub === "remove" || mcpSub === "rm") {
+      const targetName = mcpTokens[1]?.trim() ?? "";
+      if (!targetName) {
+        writeOut("Usage: aivo mcp remove <name>");
+        return 1;
+      }
+      const removed = removeMcpServerConfig(targetName, config.globalConfigPath);
+      if (parsed.json) {
+        writeOut(JSON.stringify({ name: targetName, removed }, null, 2));
+      } else if (removed) {
+        writeOut(
+          `${c.amber("✓")} Removed MCP server '${sanitizeTerminalText(targetName)}' from ${config.globalConfigPath}.`,
+        );
+      } else {
+        writeOut(`MCP server '${sanitizeTerminalText(targetName)}' was not found in ${config.globalConfigPath}.`);
+        return 1;
+      }
+      return 0;
+    }
+
     const authMatch = parsed.prompt.match(/^auth(?:\s+(\S+))?$/i);
     if (authMatch) {
       const serverName = authMatch[1]?.trim();
@@ -899,6 +1185,46 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     const tokens = parsed.prompt.trim().split(/\s+/).filter(Boolean);
     const sub = (tokens[0] ?? "list").toLowerCase();
     const targetName = tokens[1]?.trim() ?? "";
+
+    if (sub === "init") {
+      if (!targetName) {
+        writeOut(
+          "Usage: aivo plugins init <name> [--workspace] [--capabilities tools,hooks] [--force]",
+        );
+        return 1;
+      }
+      try {
+        const created = scaffoldManifestPlugin({
+          name: targetName,
+          cwd: config.cwd,
+          workspace: parsed.workspaceScope,
+          capabilities: parsed.capabilities,
+          force: parsed.force,
+        });
+        if (parsed.json) {
+          writeOut(JSON.stringify(created, null, 2));
+        } else {
+          writeOut(
+            [
+              `${c.emerald("✓")} Created manifest plugin '${sanitizeTerminalText(created.name)}' at ${sanitizeTerminalText(created.dir)}`,
+              `  • Manifest : ${sanitizeTerminalText(created.manifestPath)}`,
+              `  • Entry    : ${sanitizeTerminalText(created.entryPath)}`,
+              ...(parsed.workspaceScope
+                ? [
+                    `  • Enable   : ${c.cyan(`aivo plugins enable ${created.name}`)} (required for workspace plugins)`,
+                  ]
+                : []),
+            ].join("\n"),
+          );
+        }
+        return 0;
+      } catch (err) {
+        writeOut(
+          `${c.rose("✗")} ${sanitizeTerminalText(err instanceof Error ? err.message : String(err))}`,
+        );
+        return 1;
+      }
+    }
 
     if (sub === "enable" || sub === "disable") {
       if (!targetName) {
@@ -1494,13 +1820,24 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       : {}),
   });
 
-  const isEphemeralCommand = parsed.command === "status" || parsed.command === "config";
+  const isEphemeralCommand =
+    parsed.command === "status" || parsed.command === "config" || parsed.command === "review";
+  const agentConfig =
+    parsed.command === "review"
+      ? {
+          ...config,
+          mode: "plan" as const,
+          model: config.reviewerModel || config.model,
+        }
+      : config;
   const agent = new AivoAgent({
-    config,
+    config: agentConfig,
     catalog,
     sessionStore,
     session: initialSession,
     ephemeralSession: isEphemeralCommand,
+    readOnlyOnly: parsed.command === "review",
+    allowSubagents: parsed.command !== "review",
     fetchFn,
     tracer,
     callbacks: {
@@ -1673,6 +2010,76 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       writeOut(res.output);
       return 0;
     } finally {
+      agent.dispose();
+    }
+  }
+
+  if (parsed.command === "review") {
+    const diffCtx = collectReviewDiff(config.cwd, {
+      staged: parsed.staged,
+      baseBranch: parsed.baseBranch,
+    });
+    if (!diffCtx.isGitRepo) {
+      writeErr(`Error: ${diffCtx.error ?? "Current workspace is not a git repository."}`);
+      agent.dispose();
+      return 1;
+    }
+    if (diffCtx.files.length === 0) {
+      if (parsed.json) {
+        writeOut(JSON.stringify({ branch: diffCtx.branch, mode: diffCtx.mode, files: [], summary: "No changes to review.", findings: [] }, null, 2));
+      } else {
+        writeOut("No changes found to review.");
+      }
+      agent.dispose();
+      return 0;
+    }
+    const reviewPrompt = buildStructuredReviewPrompt(diffCtx, parsed.prompt);
+    try {
+      const res = await agent.runUserPrompt(reviewPrompt);
+      flushTextStream();
+      const report = parseReviewFindings(res.finalText);
+      const failedThreshold = evaluateFailThreshold(report.findings, parsed.failOn);
+      if (parsed.json) {
+        writeOut(
+          JSON.stringify(
+            {
+              branch: diffCtx.branch,
+              mode: diffCtx.mode,
+              ...(diffCtx.baseBranch ? { baseBranch: diffCtx.baseBranch } : {}),
+              files: diffCtx.files.map((f) => ({ path: f.path, added: f.added, removed: f.removed })),
+              summary: report.summary,
+              findings: report.findings,
+              failedThreshold,
+              failOn: parsed.failOn ?? null,
+            },
+            null,
+            2,
+          ),
+        );
+      } else if (opts.writeOut || !streamedAnyText) {
+        const lines = [
+          `${c.cyan("◆")} ${c.bold(`AivoCode Review (${diffCtx.files.length} file(s), ${report.findings.length} finding(s))`)}`,
+          `  ${sanitizeTerminalText(report.summary)}`,
+          ...report.findings.map((f) => {
+            const loc = f.line ? `${f.file}:${f.line}` : f.file;
+            const sevTag =
+              f.severity === "critical" || f.severity === "high"
+                ? c.rose(`[${f.severity.toUpperCase()}]`)
+                : f.severity === "medium"
+                  ? c.amber(`[${f.severity.toUpperCase()}]`)
+                  : c.cyan(`[${f.severity.toUpperCase()}]`);
+            return `  • ${sevTag} ${c.white(sanitizeTerminalText(loc))} — ${c.bold(sanitizeTerminalText(f.title))}\n    ${c.slate(sanitizeTerminalText(f.detail))}${f.suggestion ? `\n    Fix: ${sanitizeTerminalText(f.suggestion)}` : ""}`;
+          }),
+        ];
+        writeOut(lines.join("\n"));
+      }
+      return failedThreshold ? 2 : 0;
+    } finally {
+      turnSpinner.stop();
+      closeThinkingBlock();
+      await agent.tracer.flush();
+      persistMetricsSnapshot(agent.metrics);
+      agent.backgroundJobs.stopAll();
       agent.dispose();
     }
   }

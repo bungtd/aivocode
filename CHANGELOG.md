@@ -3,6 +3,20 @@
 All notable changes to AivoCode (`aivocode` / `aivo`) are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] — 2026-12-14
+
+Project Onboarding (`aivo init`), Structured Code Review & TUI Diff Review Modal (`aivo review` / `/review`), Plugin & MCP Scaffolding, Cross-Platform Browser Fix, Automated Release Pipeline, and Stage-2 Modularization.
+
+### Added
+- **Project Onboarding & Smart Scaffolding (`aivo init` & `/init`):** Added `src/init.ts` to auto-detect repository stacks (Node/TS/pnpm/npm/yarn/bun, Python/uv/poetry/pip, Go, Rust, Flutter/Dart, Android/Gradle, Docker, monorepos), build/test/lint commands, recommended team & LSP hints, and generate a tailored `AGENTS.md` plus optional non-secret `.aivokey.json` (`--dry-run`, `--force`, `--with-config`, `--json`).
+- **Code Review Engine & Interactive TUI Diff Review (`aivo review` & `/review`):** Added `src/review.ts` for shell-less Git diff collection (`--staged`, `--base <branch>`, working tree), structured JSON findings parser (`critical|high|medium|low|info`), CI gate exit code `2` via `--fail-on <severity>` + `--json`, and an interactive full-screen TUI Diff Review modal (`src/ui/tui/review-modal.ts`) with per-file unified diff previews, AI review/fix, and single-file revert.
+- **Ecosystem Scaffolding (`aivo plugins init` & `aivo mcp add/remove/presets`):** Added `src/scaffolding.ts` to scaffold subprocess-isolated `plugin.json` + `index.mjs` templates (`--workspace`, `--capabilities`, `--force`), manage global MCP server entries (`--preset`, `--url`, `--command`, `--args`, `--approval`), and list curated MCP presets (`/mcp presets`).
+- **Automated Release Pipeline & Hygiene Linter:** Added `.github/workflows/release.yml` (3-OS matrix verification, tarball packing, `SHA256SUMS.txt`, GitHub Release upload, optional npm publish) and zero-dependency static hygiene linter `scripts/lint.mjs` (`npm run lint`) integrated into `npm run check` and CI.
+- **Stage-2 Modularization & Tests:** Extracted `src/tools/web-tools.ts`, `src/ui/tui/review-modal.ts`, and `src/ui/tui/elicitation-modal.ts`; added `test/init-scaffolding.test.ts` and `test/review-workflow.test.ts`.
+
+### Fixed
+- **Cross-Platform `browser_navigate` Path Resolution:** Fixed `resolveBrowserUrl()` in `src/browser.ts` so absolute POSIX paths (`/tmp/.../index.html`) are never doubled against `cwd` and Windows drive paths (`C:\...`) are cleanly converted to `file://` URLs. Upgraded GitHub Actions CI matrix to Node `20`, `22`, `24` across Linux, macOS, and Windows with Actions v6/v7 (9/9 green).
+
 ## [1.4.0] — 2026-12-13
 
 Browser Device-Flow Login, Full ACP IDE Parity, MCP Interactive Elicitation & Sampling Guardrails, Plugin Manifest & Capability Sandbox, BM25 Smart Memory, Session Search/Export, and Git Workflows.
