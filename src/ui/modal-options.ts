@@ -33,12 +33,13 @@ export function buildModelOptions(
     const badges: string[] = [];
     if (m.supportsTools) badges.push("tools");
     if (m.supportsReasoning) badges.push("reasoning");
+    if (m.supportsVision) badges.push("vision");
     if (m.supportsPromptCache) badges.push("cache");
     return {
       value: m.id,
       label: sanitizeTerminalText(m.id),
-      badge: `[${badges.join("·")}]`,
-      detail: `${formatCompactTokens(m.contextWindow)} ctx · $${inUsd}/$${outUsd}`,
+      badge: badges.length > 0 ? `[${badges.join("·")}]` : "[text]",
+      detail: `${formatCompactTokens(m.contextWindow)} ctx · ${formatCompactTokens(m.maxOutputTokens)} out · $${inUsd}/$${outUsd}`,
     };
   });
 }

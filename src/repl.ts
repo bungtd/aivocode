@@ -115,8 +115,8 @@ export function formatModelsTable(
 
   const lines: string[] = [
     `${c.cyan("╭─")} ${c.bold(`AivoKey Live Model Catalog (${filtered.length})`)} ${c.cyan("─".repeat(42))}`,
-    `${c.cyan("│")} ${c.slate("Model ID                  Ctx      In / Out ($/1M)   Capabilities & Quota")}`,
-    `${c.cyan("├" + "─".repeat(74))}`,
+    `${c.cyan("│")} ${c.slate("Model ID                  Ctx / Out      In / Out ($/1M)   Capabilities & Quota")}`,
+    `${c.cyan("├" + "─".repeat(80))}`,
   ];
 
   for (const m of filtered) {
@@ -124,7 +124,7 @@ export function formatModelsTable(
     const marker = isCurrent ? c.emerald("❯ ") : "  ";
     const idPadded = sanitizeTerminalText(m.id).padEnd(23).slice(0, 23);
     const idCol = isCurrent ? c.bold(c.emerald(idPadded)) : c.white(idPadded);
-    const ctxCol = formatCompactTokens(m.contextWindow).padEnd(8);
+    const ctxCol = `${formatCompactTokens(m.contextWindow)}/${formatCompactTokens(m.maxOutputTokens)}`.padEnd(14);
     const inUsd = (Number(m.inputMicroPer1M) / 1_000_000).toFixed(2);
     const outUsd = (Number(m.outputMicroPer1M) / 1_000_000).toFixed(2);
     const priceCol = `$${inUsd} / $${outUsd}`.padEnd(17);

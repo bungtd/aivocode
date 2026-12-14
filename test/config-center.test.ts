@@ -91,9 +91,9 @@ describe("Interactive Config Center, Subagent/Role Model Selection & Argument Au
       expect(resSub.output).toContain("qwen3.8-flash");
 
       // 2. Set role-specific subagent model (e.g. architect, builder, reviewer)
-      const resArch = await handleSlashCommand("/subagent architect claude-opus-5-5", agent, null);
-      expect(agent.config.architectModel).toBe("claude-opus-5-5");
-      expect(resArch.output).toContain("claude-opus-5-5");
+      const resArch = await handleSlashCommand("/subagent architect claude-opus-5.5", agent, null);
+      expect(agent.config.architectModel).toBe("claude-opus-5.5");
+      expect(resArch.output).toContain("claude-opus-5.5");
 
       const resBuilder = await handleSlashCommand("/subagent builder deepseek-v4-pro", agent, null);
       expect(agent.config.builderModel).toBe("deepseek-v4-pro");
@@ -115,7 +115,7 @@ describe("Interactive Config Center, Subagent/Role Model Selection & Argument Au
 
       const resCfgList = await handleSlashCommand("/config", agent, null);
       expect(resCfgList.output).toContain("qwen3.8-flash");
-      expect(resCfgList.output).toContain("claude-opus-5-5");
+      expect(resCfgList.output).toContain("claude-opus-5.5");
       expect(resCfgList.output).toContain("subagent-driven");
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

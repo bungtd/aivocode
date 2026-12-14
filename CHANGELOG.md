@@ -3,6 +3,17 @@
 All notable changes to AivoCode (`aivocode` / `aivo`) are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.6.1] — 2026-12-15
+
+Accurate Live Model Capabilities, Context Window & Max Output Parsing, Plus Faster 3-OS CI Matrix.
+
+### Fixed
+- **Live Model Capabilities, Max Context Window & Pricing Parity (`src/aivokey-client.ts`, `src/agent.ts`, `src/ui/modal-options.ts`, `src/repl.ts`):**
+  - Updated `parseModelRow()` to read native AivoKey `/v1/models` fields (`context_window`, `max_output_tokens`, `supports_tools`, `supports_vision`, `supports_reasoning`, `prompt_cache`, `capabilities`, `input_modalities`, and `pricing.input_per_1m_usd` / `cached_input_per_1m_usd` / `output_per_1m_usd` / `cache_write_5m_per_1m_usd`) in addition to OpenRouter/OpenCode fields — fixing models previously falling back to `128K ctx`, `8192 maxOutput`, `$0/$0`, and empty capabilities.
+  - Updated `AivoAgent.getActiveModelInfo()` to match case-insensitively and across routing modifier suffixes (`:nitro`, `:floor`, `:free`, `:online`) so TUI context gauges and auto-compaction always use the active model's real context window.
+  - Updated `buildModelOptions()` (`Ctrl+K` picker) and `formatModelsTable()` (`/models` & `aivo models`) to display both `vision` badges and `Ctx / Out` limits accurately, and refreshed `DEFAULT_AIVOKEY_CATALOG` with current live AivoKey models.
+- **GitHub Actions macOS Queue Tuning (`.github/workflows/ci.yml` & `.github/workflows/release.yml`):** Scoped `macos-latest` to Node `22` LTS (while `ubuntu-latest` and `windows-latest` continue verifying Node `20`, `22`, `24`) to avoid GitHub macOS arm64 runner acquisition timeouts during releases.
+
 ## [1.6.0] — 2026-12-15
 
 CI/PR Code Review Integration (SARIF 2.1.0 & Idempotent PR Commenter), Session Time-Travel (`/rewind` & `/fork [turn]`), Headless Structured Output (`--output-schema`), IDE Auto-Configurator (`aivo ide setup`), Stage-3 Modularization, and Headless Mock-TTY TUI Integration Tests.

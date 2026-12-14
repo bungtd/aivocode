@@ -229,4 +229,88 @@ describe("aivokey-client (/v1/models & /v1/key)", () => {
     expect(formatMicroUsd(27_000n)).toBe("$0.0270");
     expect(formatMicroUsd(4_250_000n)).toBe("$4.25");
   });
+
+  it("parses native AivoKey /v1/models payloads (context_window, max_output_tokens, capabilities, per-1M USD pricing)", async () => {
+    const aivoNativePayload = {
+      object: "list",
+      data: [
+        {
+          id: "claude-opus-5.5",
+          name: "Anthropic: Claude Opus 5.5",
+          object: "model",
+          context_window: 1_000_000,
+          max_output_tokens: 128_000,
+          supports_tools: true,
+          supports_vision: true,
+          supports_reasoning: true,
+          prompt_cache: true,
+          input_modalities: ["text", "image", "pdf"],
+          pricing: {
+            input_per_1m_usd: 2.8,
+            cached_input_per_1m_usd: 0.14,
+            output_per_1m_usd: 14,
+            cache_write_5m_per_1m_usd: 3.5,
+          },
+        },
+        {
+          id: "gpt-image-2",
+          object: "model",
+          context_window: 128_000,
+          supports_tools: false,
+          supports_vision: true,
+          supports_reasoning: false,
+          prompt_cache: false,
+          pricing: {
+            input_per_1m_usd: 5.05,
+            cached_input_per_1m_usd: 1.26,
+            output_per_1m_usd: 30.3,
+          },
+        },
+        {
+          id: "qwen4-35b-a3b",
+          object: "model",
+          context_window: 1_048_576,
+          max_output_tokens: 65_536,
+          capabilities: { tools: true, vision: false, reasoning: true },
+          pricing: {
+            input_per_1m_usd: 0.12,
+            cached_input_per_1m_usd: 0.012,
+            output_per_1m_usd: 0.96,
+          },
+        },
+      ],
+    };
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify(aivoNativePayload), { status: 200 });
+    const models = await fetchModels("https://api.aivokey.dev", mockFetch);
+    expect(models).toHaveLength(3);
+
+    const opus = models.find((m) => m.id === "claude-opus-5.5")!;
+    expect(opus.contextWindow).toBe(1_000_000);
+    expect(opus.maxOutputTokens).toBe(128_000);
+    expect(opus.supportsTools).toBe(true);
+    expect(opus.supportsVision).toBe(true);
+    expect(opus.supportsReasoning).toBe(true);
+    expect(opus.supportsPromptCache).toBe(true);
+    expect(opus.inputMicroPer1M).toBe(2_800_000n);
+    expect(opus.outputMicroPer1M).toBe(14_000_000n);
+    expect(opus.cacheReadMicroPer1M).toBe(140_000n);
+    expect(opus.cacheWriteMicroPer1M).toBe(3_500_000n);
+
+    const img = models.find((m) => m.id === "gpt-image-2")!;
+    expect(img.contextWindow).toBe(128_000);
+    expect(img.supportsTools).toBe(false);
+    expect(img.supportsVision).toBe(true);
+    expect(img.supportsReasoning).toBe(false);
+    expect(img.supportsPromptCache).toBe(false);
+
+    const qwen = models.find((m) => m.id === "qwen4-35b-a3b")!;
+    expect(qwen.contextWindow).toBe(1_048_576);
+    expect(qwen.maxOutputTokens).toBe(65_536);
+    expect(qwen.supportsTools).toBe(true);
+    expect(qwen.supportsVision).toBe(false);
+    expect(qwen.supportsReasoning).toBe(true);
+    expect(qwen.supportsPromptCache).toBe(true);
+  });
 });

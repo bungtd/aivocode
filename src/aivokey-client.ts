@@ -74,6 +74,28 @@ export function usdPerTokenToMicroPer1M(usdStr: unknown): bigint {
   return BigInt(Math.round(num * 1e12));
 }
 
+/**
+ * Convert USD-per-1M-tokens number/string (e.g. `0.06` from AivoKey `/v1/models`)
+ * into micro-USD per 1M tokens (`1_000_000n` = $1 / 1M tokens).
+ */
+export function usdPer1MToMicroPer1M(usdVal: unknown): bigint {
+  if (typeof usdVal !== "string" && typeof usdVal !== "number") return 0n;
+  const num = Number(usdVal);
+  if (!Number.isFinite(num) || num <= 0) return 0n;
+  return BigInt(Math.round(num * 1_000_000));
+}
+
+function positiveInt(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+    return Math.trunc(val);
+  }
+  if (typeof val === "string" && /^\d+$/.test(val.trim())) {
+    const n = Number.parseInt(val.trim(), 10);
+    return n > 0 ? n : null;
+  }
+  return null;
+}
+
 function safeBigInt(val: unknown): bigint {
   if (typeof val === "bigint") return val;
   if (typeof val === "number" && Number.isFinite(val)) return BigInt(Math.trunc(val));
@@ -83,28 +105,68 @@ function safeBigInt(val: unknown): bigint {
 
 export function parseModelRow(raw: Record<string, unknown>): AivoModelInfo {
   const id = typeof raw.id === "string" ? raw.id : "";
-  const name = typeof raw.name === "string" ? raw.name : id;
-  const topProvider = (raw.top_provider ?? {}) as Record<string, unknown>;
+  const name =
+    typeof raw.name === "string" && raw.name.trim()
+      ? raw.name.trim()
+      : typeof raw.display_name === "string" && raw.display_name.trim()
+        ? raw.display_name.trim()
+        : typeof raw.displayName === "string" && raw.displayName.trim()
+          ? raw.displayName.trim()
+          : id;
+
+  const topProvider =
+    typeof raw.top_provider === "object" && raw.top_provider !== null
+      ? (raw.top_provider as Record<string, unknown>)
+      : {};
+  const limitObj =
+    typeof raw.limit === "object" && raw.limit !== null
+      ? (raw.limit as Record<string, unknown>)
+      : {};
+  const caps =
+    typeof raw.capabilities === "object" && raw.capabilities !== null
+      ? (raw.capabilities as Record<string, unknown>)
+      : {};
+
   const contextWindow =
-    typeof raw.context_length === "number" && raw.context_length > 0
-      ? raw.context_length
-      : typeof topProvider.context_length === "number" && topProvider.context_length > 0
-        ? topProvider.context_length
-        : 128_000;
+    positiveInt(raw.context_window) ??
+    positiveInt(raw.contextWindow) ??
+    positiveInt(raw.context_length) ??
+    positiveInt(topProvider.context_length) ??
+    positiveInt(limitObj.context) ??
+    128_000;
 
   const maxOutputTokens =
-    typeof topProvider.max_completion_tokens === "number" && topProvider.max_completion_tokens > 0
-      ? topProvider.max_completion_tokens
-      : 8192;
+    positiveInt(raw.max_output_tokens) ??
+    positiveInt(raw.maxOutputTokens) ??
+    positiveInt(topProvider.max_completion_tokens) ??
+    positiveInt(limitObj.output) ??
+    positiveInt(raw.max_tokens) ??
+    8192;
 
   const supportedParams = Array.isArray(raw.supported_parameters)
     ? raw.supported_parameters.filter((p): p is string => typeof p === "string")
     : [];
 
-  const arch = (raw.architecture ?? {}) as Record<string, unknown>;
-  const inputModalities = Array.isArray(arch.input_modalities)
-    ? arch.input_modalities.filter((m): m is string => typeof m === "string")
-    : ["text"];
+  const arch =
+    typeof raw.architecture === "object" && raw.architecture !== null
+      ? (raw.architecture as Record<string, unknown>)
+      : {};
+  const modalitiesObj =
+    typeof raw.modalities === "object" && raw.modalities !== null
+      ? (raw.modalities as Record<string, unknown>)
+      : {};
+
+  const rawModalities =
+    Array.isArray(raw.input_modalities)
+      ? raw.input_modalities
+      : Array.isArray(raw.inputModalities)
+        ? raw.inputModalities
+        : Array.isArray(arch.input_modalities)
+          ? arch.input_modalities
+          : Array.isArray(modalitiesObj.input)
+            ? modalitiesObj.input
+            : ["text"];
+  const inputModalities = rawModalities.filter((m): m is string => typeof m === "string");
 
   const reasoningObj =
     typeof raw.reasoning === "object" && raw.reasoning !== null
@@ -115,23 +177,113 @@ export function parseModelRow(raw: Record<string, unknown>): AivoModelInfo {
     ? reasoningObj.supported_efforts.filter((e): e is string => typeof e === "string")
     : [];
 
-  const supportsTools = supportedParams.includes("tools");
-  const supportsVision = inputModalities.includes("image");
-  const supportsReasoning = reasoningObj !== null || supportedParams.includes("reasoning");
-  const supportsPromptCache = raw.prompt_cache === true;
-  const supportsJsonMode = supportedParams.includes("response_format");
+  const explicitTools =
+    typeof raw.supports_tools === "boolean"
+      ? raw.supports_tools
+      : typeof raw.supportsTools === "boolean"
+        ? raw.supportsTools
+        : typeof caps.tools === "boolean"
+          ? caps.tools
+          : typeof raw.tool_call === "boolean"
+            ? raw.tool_call
+            : null;
+  const supportsTools = explicitTools ?? supportedParams.includes("tools");
 
-  const pricing = (raw.pricing ?? {}) as Record<string, unknown>;
-  const inputMicroPer1M = usdPerTokenToMicroPer1M(pricing.prompt);
-  const outputMicroPer1M = usdPerTokenToMicroPer1M(pricing.completion);
+  const explicitVision =
+    typeof raw.supports_vision === "boolean"
+      ? raw.supports_vision
+      : typeof raw.supportsVision === "boolean"
+        ? raw.supportsVision
+        : typeof caps.vision === "boolean"
+          ? caps.vision
+          : typeof raw.attachment === "boolean"
+            ? raw.attachment
+            : null;
+  const supportsVision = explicitVision ?? inputModalities.includes("image");
+
+  const explicitReasoning =
+    typeof raw.supports_reasoning === "boolean"
+      ? raw.supports_reasoning
+      : typeof raw.supportsReasoning === "boolean"
+        ? raw.supportsReasoning
+        : typeof caps.reasoning === "boolean"
+          ? caps.reasoning
+          : typeof raw.reasoning === "boolean"
+            ? raw.reasoning
+            : null;
+  const supportsReasoning =
+    explicitReasoning ??
+    ((reasoningObj !== null && reasoningObj.supported !== false) ||
+      supportedParams.includes("reasoning"));
+
+  const pricing =
+    typeof raw.pricing === "object" && raw.pricing !== null
+      ? (raw.pricing as Record<string, unknown>)
+      : {};
+  const costObj =
+    typeof raw.cost === "object" && raw.cost !== null
+      ? (raw.cost as Record<string, unknown>)
+      : {};
+
+  const inputMicroPer1M =
+    pricing.input_per_1m_usd != null
+      ? usdPer1MToMicroPer1M(pricing.input_per_1m_usd)
+      : raw.inputCostPer1M != null
+        ? usdPer1MToMicroPer1M(raw.inputCostPer1M)
+        : costObj.input != null
+          ? usdPer1MToMicroPer1M(costObj.input)
+          : usdPerTokenToMicroPer1M(pricing.prompt);
+
+  const outputMicroPer1M =
+    pricing.output_per_1m_usd != null
+      ? usdPer1MToMicroPer1M(pricing.output_per_1m_usd)
+      : raw.outputCostPer1M != null
+        ? usdPer1MToMicroPer1M(raw.outputCostPer1M)
+        : costObj.output != null
+          ? usdPer1MToMicroPer1M(costObj.output)
+          : usdPerTokenToMicroPer1M(pricing.completion);
+
+  const hasExplicitCacheRead =
+    pricing.cached_input_per_1m_usd != null ||
+    raw.cachedInputCostPer1M != null ||
+    costObj.cache_read != null ||
+    pricing.input_cache_read != null;
+
   const cacheReadMicroPer1M =
-    pricing.input_cache_read != null
-      ? usdPerTokenToMicroPer1M(pricing.input_cache_read)
-      : inputMicroPer1M;
+    pricing.cached_input_per_1m_usd != null
+      ? usdPer1MToMicroPer1M(pricing.cached_input_per_1m_usd)
+      : raw.cachedInputCostPer1M != null
+        ? usdPer1MToMicroPer1M(raw.cachedInputCostPer1M)
+        : costObj.cache_read != null
+          ? usdPer1MToMicroPer1M(costObj.cache_read)
+          : pricing.input_cache_read != null
+            ? usdPerTokenToMicroPer1M(pricing.input_cache_read)
+            : inputMicroPer1M;
+
   const cacheWriteMicroPer1M =
-    pricing.input_cache_write != null
-      ? usdPerTokenToMicroPer1M(pricing.input_cache_write)
-      : null;
+    pricing.cache_write_5m_per_1m_usd != null
+      ? usdPer1MToMicroPer1M(pricing.cache_write_5m_per_1m_usd)
+      : costObj.cache_write != null
+        ? usdPer1MToMicroPer1M(costObj.cache_write)
+        : pricing.input_cache_write != null
+          ? usdPerTokenToMicroPer1M(pricing.input_cache_write)
+          : null;
+
+  const explicitPromptCache =
+    typeof raw.prompt_cache === "boolean"
+      ? raw.prompt_cache
+      : typeof caps.prompt_cache === "boolean"
+        ? caps.prompt_cache
+        : null;
+  const supportsPromptCache =
+    explicitPromptCache ??
+    (cacheWriteMicroPer1M !== null ||
+      (hasExplicitCacheRead && cacheReadMicroPer1M < inputMicroPer1M));
+
+  const supportsJsonMode =
+    typeof caps.json_mode === "boolean"
+      ? caps.json_mode
+      : supportedParams.includes("response_format");
 
   return {
     id,
@@ -157,16 +309,16 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     id: "deepseek-v4.1-flash",
     name: "DeepSeek V4.1 Flash",
     contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
+    maxOutputTokens: 384_000,
     supportsTools: true,
     supportsVision: true,
     supportsReasoning: true,
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
-    inputMicroPer1M: 300_000n,
-    outputMicroPer1M: 1_200_000n,
-    cacheReadMicroPer1M: 30_000n,
+    inputMicroPer1M: 60_000n,
+    outputMicroPer1M: 240_000n,
+    cacheReadMicroPer1M: 1_200n,
     cacheWriteMicroPer1M: null,
     category: "flagship",
   },
@@ -174,72 +326,72 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     id: "deepseek-v4-flash",
     name: "DeepSeek V4 Flash",
     contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
+    maxOutputTokens: 393_216,
     supportsTools: true,
     supportsVision: true,
     supportsReasoning: true,
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
-    inputMicroPer1M: 300_000n,
-    outputMicroPer1M: 1_200_000n,
-    cacheReadMicroPer1M: 30_000n,
-    cacheWriteMicroPer1M: null,
-    category: "flagship",
-  },
-  {
-    id: "deepseek-v4-pro",
-    name: "DeepSeek V4 Pro",
-    contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
-    supportsTools: true,
-    supportsVision: true,
-    supportsReasoning: true,
-    supportsPromptCache: true,
-    supportsJsonMode: true,
-    supportedEfforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
-    inputMicroPer1M: 1_320_000n,
-    outputMicroPer1M: 3_960_000n,
-    cacheReadMicroPer1M: 132_000n,
+    inputMicroPer1M: 52_500n,
+    outputMicroPer1M: 210_000n,
+    cacheReadMicroPer1M: 1_050n,
     cacheWriteMicroPer1M: null,
     category: "flagship",
   },
   {
     id: "glm-5.3-flash",
     name: "GLM 5.3 Flash",
-    contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 943_718,
     supportsTools: true,
     supportsVision: true,
     supportsReasoning: true,
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "max"],
-    inputMicroPer1M: 150_000n,
-    outputMicroPer1M: 500_000n,
-    cacheReadMicroPer1M: 15_000n,
+    inputMicroPer1M: 52_500n,
+    outputMicroPer1M: 175_000n,
+    cacheReadMicroPer1M: 10_500n,
     cacheWriteMicroPer1M: null,
     category: "coding",
   },
   {
     id: "glm-5.3",
     name: "GLM 5.3",
-    contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
+    contextWindow: 1_024_000,
+    maxOutputTokens: 943_718,
     supportsTools: true,
     supportsVision: true,
     supportsReasoning: true,
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "max"],
-    inputMicroPer1M: 1_400_000n,
-    outputMicroPer1M: 4_400_000n,
-    cacheReadMicroPer1M: 140_000n,
+    inputMicroPer1M: 78_540n,
+    outputMicroPer1M: 245_455n,
+    cacheReadMicroPer1M: 14_735n,
     cacheWriteMicroPer1M: null,
     category: "coding",
   },
   {
-    id: "claude-opus-5-5",
+    id: "glm-5.4",
+    name: "GLM 5.4",
+    contextWindow: 1_000_000,
+    maxOutputTokens: 131_072,
+    supportsTools: true,
+    supportsVision: true,
+    supportsReasoning: true,
+    supportsPromptCache: true,
+    supportsJsonMode: true,
+    supportedEfforts: ["low", "medium", "high", "max"],
+    inputMicroPer1M: 280_000n,
+    outputMicroPer1M: 880_000n,
+    cacheReadMicroPer1M: 52_000n,
+    cacheWriteMicroPer1M: null,
+    category: "coding",
+  },
+  {
+    id: "claude-opus-5.5",
     name: "Claude Opus 5.5",
     contextWindow: 1_000_000,
     maxOutputTokens: 128_000,
@@ -249,14 +401,14 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "max"],
-    inputMicroPer1M: 4_000_000n,
-    outputMicroPer1M: 20_000_000n,
-    cacheReadMicroPer1M: 400_000n,
+    inputMicroPer1M: 2_800_000n,
+    outputMicroPer1M: 14_000_000n,
+    cacheReadMicroPer1M: 140_000n,
     cacheWriteMicroPer1M: null,
     category: "flagship",
   },
   {
-    id: "claude-sonnet-5-5",
+    id: "claude-sonnet-5.5",
     name: "Claude Sonnet 5.5",
     contextWindow: 1_000_000,
     maxOutputTokens: 128_000,
@@ -266,16 +418,33 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "max"],
-    inputMicroPer1M: 2_000_000n,
-    outputMicroPer1M: 10_000_000n,
-    cacheReadMicroPer1M: 200_000n,
+    inputMicroPer1M: 1_200_000n,
+    outputMicroPer1M: 6_000_000n,
+    cacheReadMicroPer1M: 60_000n,
+    cacheWriteMicroPer1M: null,
+    category: "flagship",
+  },
+  {
+    id: "claude-fable-5.2",
+    name: "Claude Fable 5.2",
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    supportsTools: true,
+    supportsVision: true,
+    supportsReasoning: true,
+    supportsPromptCache: true,
+    supportsJsonMode: true,
+    supportedEfforts: ["low", "medium", "high", "max"],
+    inputMicroPer1M: 5_600_000n,
+    outputMicroPer1M: 28_000_000n,
+    cacheReadMicroPer1M: 140_000n,
     cacheWriteMicroPer1M: null,
     category: "flagship",
   },
   {
     id: "gpt-6.1-sol",
     name: "GPT 6.1 Sol",
-    contextWindow: 1_100_000,
+    contextWindow: 1_050_000,
     maxOutputTokens: 128_000,
     supportsTools: true,
     supportsVision: true,
@@ -283,16 +452,16 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
-    inputMicroPer1M: 4_000_000n,
-    outputMicroPer1M: 15_000_000n,
-    cacheReadMicroPer1M: 400_000n,
+    inputMicroPer1M: 700_000n,
+    outputMicroPer1M: 3_500_000n,
+    cacheReadMicroPer1M: 35_000n,
     cacheWriteMicroPer1M: null,
     category: "flagship",
   },
   {
     id: "gpt-6-luna",
     name: "GPT 6 Luna",
-    contextWindow: 1_100_000,
+    contextWindow: 1_050_000,
     maxOutputTokens: 128_000,
     supportsTools: true,
     supportsVision: true,
@@ -300,33 +469,33 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
-    inputMicroPer1M: 200_000n,
-    outputMicroPer1M: 750_000n,
-    cacheReadMicroPer1M: 20_000n,
+    inputMicroPer1M: 30_000n,
+    outputMicroPer1M: 150_000n,
+    cacheReadMicroPer1M: 3_000n,
     cacheWriteMicroPer1M: null,
     category: "coding",
   },
   {
-    id: "gemini-4-argon",
-    name: "Gemini 4 Argon",
-    contextWindow: 1_100_000,
-    maxOutputTokens: 65_536,
+    id: "gemini-4-carbon",
+    name: "Gemini 4 Carbon",
+    contextWindow: 1_048_576,
+    maxOutputTokens: 32_768,
     supportsTools: true,
     supportsVision: true,
     supportsReasoning: true,
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "max"],
-    inputMicroPer1M: 4_000_000n,
-    outputMicroPer1M: 20_000_000n,
-    cacheReadMicroPer1M: 400_000n,
+    inputMicroPer1M: 2_560_000n,
+    outputMicroPer1M: 12_800_000n,
+    cacheReadMicroPer1M: 128_000n,
     cacheWriteMicroPer1M: null,
     category: "flagship",
   },
   {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    contextWindow: 1_100_000,
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
+    contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     supportsTools: true,
     supportsVision: true,
@@ -334,17 +503,34 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     supportsPromptCache: true,
     supportsJsonMode: true,
     supportedEfforts: ["low", "medium", "high", "max"],
-    inputMicroPer1M: 1_500_000n,
-    outputMicroPer1M: 7_500_000n,
-    cacheReadMicroPer1M: 150_000n,
+    inputMicroPer1M: 300_000n,
+    outputMicroPer1M: 1_500_000n,
+    cacheReadMicroPer1M: 15_000n,
     cacheWriteMicroPer1M: null,
     category: "coding",
+  },
+  {
+    id: "qwen4-max",
+    name: "Qwen4 Max",
+    contextWindow: 1_000_000,
+    maxOutputTokens: 262_144,
+    supportsTools: true,
+    supportsVision: true,
+    supportsReasoning: true,
+    supportsPromptCache: true,
+    supportsJsonMode: true,
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+    inputMicroPer1M: 1_500_000n,
+    outputMicroPer1M: 4_500_000n,
+    cacheReadMicroPer1M: 75_000n,
+    cacheWriteMicroPer1M: null,
+    category: "flagship",
   },
   {
     id: "qwen3.8-flash",
     name: "Qwen 3.8 Flash",
     contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
+    maxOutputTokens: 131_072,
     supportsTools: true,
     supportsVision: true,
     supportsReasoning: true,
@@ -353,15 +539,15 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     inputMicroPer1M: 150_000n,
     outputMicroPer1M: 470_000n,
-    cacheReadMicroPer1M: 15_000n,
+    cacheReadMicroPer1M: 16_000n,
     cacheWriteMicroPer1M: null,
     category: "coding",
   },
   {
-    id: "mimo-v2.5",
-    name: "MiMo V2.5",
-    contextWindow: 1_000_000,
-    maxOutputTokens: 65_536,
+    id: "mimo-v2.6-flash",
+    name: "MiMo V2.6 Flash",
+    contextWindow: 1_048_576,
+    maxOutputTokens: 131_072,
     supportsTools: true,
     supportsVision: true,
     supportsReasoning: true,
@@ -370,7 +556,7 @@ export const DEFAULT_AIVOKEY_CATALOG: AivoModelInfo[] = [
     supportedEfforts: ["low", "medium", "high"],
     inputMicroPer1M: 140_000n,
     outputMicroPer1M: 280_000n,
-    cacheReadMicroPer1M: 14_000n,
+    cacheReadMicroPer1M: 2_800n,
     cacheWriteMicroPer1M: null,
     category: "coding",
   },

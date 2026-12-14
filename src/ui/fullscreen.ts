@@ -452,7 +452,7 @@ export async function startFullScreenTui(
     const sysPrompt = getSystemPromptForState();
     const usedCtx = estimateCachedTokens(sysPrompt);
     const modelInfo = agent.getActiveModelInfo();
-    const maxCtx = modelInfo?.contextWindow ?? 1_000_000;
+    const maxCtx = modelInfo?.contextWindow ?? 128_000;
     const totalPrompt = agent.session.totalInputTokens + agent.session.totalCacheReadTokens;
     const cacheHitPct =
       totalPrompt > 0

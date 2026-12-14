@@ -2,6 +2,7 @@ import { join, relative } from "node:path";
 import type { AivoConfig } from "./config.js";
 import {
   calculateTurnCostMicro,
+  DEFAULT_AIVOKEY_CATALOG,
   formatMicroUsd,
   type AivoModelInfo,
   type TurnUsageMetrics,
@@ -532,7 +533,15 @@ export class AivoAgent {
   }
 
   getActiveModelInfo(): AivoModelInfo | undefined {
-    return this.catalog.find((m) => m.id === this.config.model);
+    const raw = this.config.model.trim();
+    if (!raw) return undefined;
+    const lower = raw.toLowerCase();
+    const baseLower = lower.replace(/:(nitro|floor|free|online)$/i, "");
+    const search = (list: readonly AivoModelInfo[]): AivoModelInfo | undefined =>
+      list.find((m) => m.id === raw) ??
+      list.find((m) => m.id.toLowerCase() === lower) ??
+      (baseLower !== lower ? list.find((m) => m.id.toLowerCase() === baseLower) : undefined);
+    return search(this.catalog) ?? search(DEFAULT_AIVOKEY_CATALOG);
   }
 
   /** Turns an MCP sampling request into a model call and returns MCP content. */
