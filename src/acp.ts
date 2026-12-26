@@ -17,11 +17,13 @@ import { AivoAgent } from "./agent.js";
 import type { AivoConfig, McpServerConfig, PermissionMode } from "./config.js";
 import type { AivoModelInfo } from "./aivokey-client.js";
 import type { SessionStore } from "./session.js";
+import { sameWorkspace } from "./path-utils.js";
 import type {
   HostCapabilitiesBridge,
   HostTerminalResult,
   ToolExecutionResult,
 } from "./tools/index.js";
+import { toolDiffs } from "./tools/specs.js";
 import { detectImageMagic, type ImageAttachment } from "./vision.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 
@@ -144,7 +146,7 @@ function toolLocations(
 ): Array<{ path: string; line?: number }> {
   const candidates: string[] = [];
   if (typeof args.path === "string") candidates.push(args.path);
-  if (typeof result?.diff?.filePath === "string") candidates.push(result.diff.filePath);
+  for (const diff of toolDiffs(result)) candidates.push(diff.filePath);
   void name;
   const locations: Array<{ path: string; line?: number }> = [];
   for (const candidate of candidates) {
@@ -697,6 +699,9 @@ export class AcpServer {
       throw new AcpMethodError(ERROR_CODES.unknownSession, `Unknown session: ${row.sessionId}`);
     }
     const cwd = this.sessionCwd(row);
+    if (!sameWorkspace(cwd, stored.cwd)) {
+      throw new AcpMethodError(ERROR_CODES.invalidParams, "Resume the session from its original workspace.");
+    }
     const existing = this.sessions.get(stored.id);
     if (existing) {
       existing.abort?.abort();
@@ -819,15 +824,13 @@ export class AcpServer {
             content: { type: "text", text: output.slice(0, 16_000) },
           },
         ];
-        if (details?.diff?.filePath) {
-          const diffPath = isAbsolute(details.diff.filePath)
-            ? details.diff.filePath
-            : resolve(state.cwd, details.diff.filePath);
+        for (const diff of toolDiffs(details)) {
+          const diffPath = resolve(state.cwd, diff.filePath);
           content.push({
             type: "diff",
             path: diffPath,
-            oldText: details.diff.before,
-            newText: details.diff.after,
+            oldText: diff.before,
+            newText: diff.after,
           });
         }
         this.sendUpdate(state.id, {

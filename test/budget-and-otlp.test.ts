@@ -20,10 +20,10 @@ import { AivoAgent } from "../src/agent.js";
 import { SessionStore } from "../src/session.js";
 import { handleSlashCommand } from "../src/repl.js";
 
-function withTempDir<T>(fn: (dir: string) => T): T {
+async function withTempDir<T>(fn: (dir: string) => T | Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "aivo-v13-budget-"));
   try {
-    return fn(dir);
+    return await fn(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
@@ -83,7 +83,7 @@ describe("BudgetTracker & config trust invariants", () => {
     expect(tracker.check(0n, 6)).toEqual({ status: "ok" });
   });
 
-  it("never allows workspace config to loosen global budget caps or inject untrusted OTLP endpoints/headers", () => {
+  it("never allows workspace config to loosen global budget caps or inject untrusted OTLP endpoints/headers", async () => {
     expect(
       mergeBudgetConfigs(
         { maxSessionCostUsd: 0.5, maxTurns: 10 },
@@ -93,7 +93,7 @@ describe("BudgetTracker & config trust invariants", () => {
       ),
     ).toEqual({ maxSessionCostUsd: 0.5, maxTurns: 10 });
 
-    withTempDir((dir) => {
+    await withTempDir((dir) => {
       const globalPath = join(dir, "global.json");
       const repoDir = join(dir, "repo");
       writeFileSync(

@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { DEFAULT_GATEWAY_ORIGIN, DEFAULT_MODEL } from "./defaults.js";
 import type { TeamId } from "./teams.js";
 import { writeFileAtomic } from "./fs-util.js";
 import { policyRealPath } from "./path-utils.js";
@@ -22,9 +23,7 @@ export interface TelemetryConfig {
   serviceName?: string;
 }
 
-export const DEFAULT_GATEWAY_ORIGIN = "https://api.aivokey.dev";
-export const DEFAULT_MODEL = "deepseek-v4.1-flash";
-export const DEFAULT_FAST_MODEL = "deepseek-v4.1-flash";
+export { DEFAULT_GATEWAY_ORIGIN, DEFAULT_MODEL, DEFAULT_FAST_MODEL } from "./defaults.js";
 
 export type AivoWire = "chat" | "messages" | "responses";
 export type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "off";

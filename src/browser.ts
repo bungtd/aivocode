@@ -11,7 +11,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -20,6 +20,7 @@ import { loadImageAttachment, type ImageAttachment } from "./vision.js";
 import { findHeadlessBrowserBinary } from "./computer-use.js";
 import { isLoopbackHost } from "./web.js";
 import { killProcessTree } from "./shared/process-tree.js";
+import { buildChildEnv } from "./env-utils.js";
 
 const DEFAULT_ACTION_TIMEOUT_MS = 20_000;
 const MAX_TEXT_CHARS = 24_000;
@@ -403,6 +404,7 @@ export class BrowserSession {
       "about:blank",
     ];
     const child = spawn(binary, chromeArgs, {
+      env: buildChildEnv(),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -425,21 +427,26 @@ export class BrowserSession {
       const wsUrl = await new Promise<string>((resolvePromise, rejectPromise) => {
         let stderr = "";
         let settled = false;
+        const ready = (url: string) => {
+          if (settled) return;
+          settled = true;
+          clearInterval(portPoll);
+          clearTimeout(timer);
+          child.stderr?.off("data", onStderr);
+          child.stderr?.resume();
+          child.off("exit", onEarlyExit);
+          resolvePromise(url);
+        };
         const onStderr = (chunk: Buffer) => {
           if (settled) return;
           stderr = (stderr + chunk.toString("utf8")).slice(-8_192);
-          const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr);
-          if (match?.[1]) {
-            settled = true;
-            clearTimeout(timer);
-            child.stderr?.off("data", onStderr);
-            child.stderr?.resume();
-            resolvePromise(match[1]);
-          }
+          const match = /DevTools listening on (ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/devtools\/browser\/[\w-]+)\s/.exec(stderr);
+          if (match?.[1]) ready(match[1]);
         };
         const onEarlyExit = (code: number | null) => {
           if (settled) return;
           settled = true;
+          clearInterval(portPoll);
           clearTimeout(timer);
           child.stderr?.off("data", onStderr);
           rejectPromise(new Error(`Headless browser exited early (code ${code ?? "null"})`));
@@ -447,13 +454,26 @@ export class BrowserSession {
         const onEarlyError = (err: Error) => {
           if (settled) return;
           settled = true;
+          clearInterval(portPoll);
           clearTimeout(timer);
           child.stderr?.off("data", onStderr);
           rejectPromise(err);
         };
+        // Some Chromium builds omit the stderr announcement. Port 0 also publishes
+        // the chosen endpoint in this session's fresh profile directory.
+        const portPoll = setInterval(() => {
+          try {
+            const [port, endpoint] = readFileSync(join(userDataDir, "DevToolsActivePort"), "utf8").trim().split(/\r?\n/);
+            if (port && /^\d+$/.test(port) && Number(port) > 0 && Number(port) <= 65535 &&
+                endpoint && /^\/devtools\/browser\/[\w-]+$/.test(endpoint)) {
+              ready(`ws://127.0.0.1:${port}${endpoint}`);
+            }
+          } catch { /* Still starting. */ }
+        }, 100);
         const timer = setTimeout(() => {
           if (settled) return;
           settled = true;
+          clearInterval(portPoll);
           child.stderr?.off("data", onStderr);
           rejectPromise(new Error(`Timed out launching headless browser (${stderr.slice(-400)})`));
         }, 20_000);

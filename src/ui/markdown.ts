@@ -1,4 +1,5 @@
 import { c, sanitizeTerminalText } from "./theme.js";
+import { lineChanges } from "./line-diff.js";
 
 /**
  * Generates a colored, line-numbered unified diff block (Claude Code / OpenCode style)
@@ -13,74 +14,46 @@ export function renderUnifiedDiff(
   const safePath = sanitizeTerminalText(filePath);
   const oldNorm = sanitizeTerminalText(before.replace(/\r\n/g, "\n"));
   const newNorm = sanitizeTerminalText(after.replace(/\r\n/g, "\n"));
-  const oldLines = oldNorm === "" ? [] : oldNorm.split("\n");
-  const newLines = newNorm === "" ? [] : newNorm.split("\n");
+  const linesOf = (text: string) => text === "" ? [] : text.replace(/\n$/, "").split("\n");
+  const oldLines = linesOf(oldNorm);
+  const newLines = linesOf(newNorm);
 
-  // Compute simple LCS / prefix-suffix + line diff
-  let prefix = 0;
-  while (
-    prefix < oldLines.length &&
-    prefix < newLines.length &&
-    oldLines[prefix] === newLines[prefix]
-  ) {
-    prefix++;
-  }
-
-  let oldSuffix = oldLines.length - 1;
-  let newSuffix = newLines.length - 1;
-  while (
-    oldSuffix >= prefix &&
-    newSuffix >= prefix &&
-    oldLines[oldSuffix] === newLines[newSuffix]
-  ) {
-    oldSuffix--;
-    newSuffix--;
-  }
-
-  const removedSlice = oldLines.slice(prefix, oldSuffix + 1);
-  const addedSlice = newLines.slice(prefix, newSuffix + 1);
-
-  const addedCount = addedSlice.length;
-  const removedCount = removedSlice.length;
-
-  const ctxStart = Math.max(0, prefix - contextLines);
-  const ctxEnd = Math.min(newLines.length - 1, newSuffix + contextLines);
-
-  const out: string[] = [
-    `${c.slate("  ──")} ${c.bold(safePath)} ${c.emerald(`+${addedCount}`)} ${c.rose(`-${removedCount}`)} ${c.slate("─".repeat(Math.max(4, 48 - safePath.length)))}`,
+  const ranges = lineChanges(oldLines, newLines);
+  const added = ranges.reduce((sum, h) => sum + h.newEnd - h.newStart, 0);
+  const removed = ranges.reduce((sum, h) => sum + h.oldEnd - h.oldStart, 0);
+  const out = [
+    `${c.slate("  ──")} ${c.bold(safePath)} ${c.emerald(`+${added}`)} ${c.rose(`-${removed}`)} ${c.slate("─".repeat(Math.max(4, 48 - safePath.length)))}`,
   ];
-
-  // Context before
-  for (let i = ctxStart; i < prefix; i++) {
-    const ln = String(i + 1).padStart(4, " ");
-    out.push(`${c.slate(`    ${ln}`)}   ${c.dim(oldLines[i] ?? "")}`);
+  const context = Math.max(0, Math.min(contextLines, 10));
+  const contextLine = (i: number) => `${c.slate(`    ${String(i + 1).padStart(4)}`)}   ${c.dim(newLines[i] ?? "")}`;
+  const showChanges = (kind: "+" | "-", lines: string[], start: number, end: number) => {
+    const style = kind === "+" ? c.diffAddLine : c.diffDelLine;
+    for (let i = start; i < Math.min(end, start + 30); i++) {
+      out.push(`    ${style(`${String(i + 1).padStart(4)} ${kind} ${lines[i] ?? ""}`)}`);
+    }
+    if (end - start > 30) out.push(c.dim(`         … ${end - start - 30} more lines`));
+  };
+  let shownThrough = 0;
+  for (const [index, h] of ranges.entries()) {
+    if (out.length > 110) {
+      out.push(c.dim(`         … ${ranges.length - index} more change(s)`));
+      break;
+    }
+    const start = Math.max(shownThrough, h.newStart - context);
+    if (start > shownThrough && index) out.push(c.slate(`         ⋮  ${start - shownThrough} unchanged lines`));
+    for (let i = start; i < h.newStart; i++) out.push(contextLine(i));
+    showChanges("-", oldLines, h.oldStart, h.oldEnd);
+    showChanges("+", newLines, h.newStart, h.newEnd);
+    shownThrough = Math.min(ranges[index + 1]?.newStart ?? newLines.length, h.newEnd + context);
+    for (let i = h.newEnd; i < shownThrough; i++) out.push(contextLine(i));
   }
-
-  // Removed lines (cap at 30 lines for readability)
-  const maxShow = 30;
-  for (let i = 0; i < Math.min(removedSlice.length, maxShow); i++) {
-    const ln = String(prefix + i + 1).padStart(4, " ");
-    out.push(`    ${c.diffDelLine(`${ln} - ${removedSlice[i] ?? ""}`)}`);
+  if (oldNorm && newNorm && oldNorm.endsWith("\n") !== newNorm.endsWith("\n")) {
+    out.push(c.slate(`         Final newline ${newNorm.endsWith("\n") ? "added" : "removed"}`));
   }
-  if (removedSlice.length > maxShow) {
-    out.push(`    ${c.dim(`     ... (${removedSlice.length - maxShow} more removed lines)`)}`);
+  if (before !== after && oldNorm === newNorm) {
+    out.push(c.slate(before.replace(/\r\n/g, "\n") === after.replace(/\r\n/g, "\n")
+      ? "         Line endings changed" : "         Non-printing characters changed"));
   }
-
-  // Added lines (cap at 30 lines for readability)
-  for (let i = 0; i < Math.min(addedSlice.length, maxShow); i++) {
-    const ln = String(prefix + i + 1).padStart(4, " ");
-    out.push(`    ${c.diffAddLine(`${ln} + ${addedSlice[i] ?? ""}`)}`);
-  }
-  if (addedSlice.length > maxShow) {
-    out.push(`    ${c.dim(`     ... (${addedSlice.length - maxShow} more added lines)`)}`);
-  }
-
-  // Context after
-  for (let i = newSuffix + 1; i <= ctxEnd; i++) {
-    const ln = String(i + 1).padStart(4, " ");
-    out.push(`${c.slate(`    ${ln}`)}   ${c.dim(newLines[i] ?? "")}`);
-  }
-
   out.push(`${c.slate("  " + "─".repeat(64))}`);
   return out.join("\n");
 }

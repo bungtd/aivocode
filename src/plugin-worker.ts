@@ -189,6 +189,7 @@ export class SubprocessPluginHost {
       capabilities: readonly PluginCapability[];
       allowedEnv: readonly string[];
       callTimeoutMs?: number;
+      startupTimeoutMs?: number;
       onLog?: (message: string) => void;
     },
   ) {}
@@ -261,6 +262,10 @@ export class SubprocessPluginHost {
       }
     };
 
+    // A worker can close its pipe between writable checks and a write.
+    child.stdin.on("error", (err) => {
+      rejectAll(`Plugin '${this.opts.pluginName}' input error: ${err.message}`);
+    });
     child.on("error", (err) => {
       rejectAll(`Plugin '${this.opts.pluginName}' worker error: ${err.message}`);
     });
@@ -329,7 +334,7 @@ export class SubprocessPluginHost {
       );
     }
     const id = this.nextId++;
-    const timeoutMs = this.opts.callTimeoutMs ?? 30_000;
+    const timeoutMs = (method === "init" ? this.opts.startupTimeoutMs : undefined) ?? this.opts.callTimeoutMs ?? 30_000;
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);

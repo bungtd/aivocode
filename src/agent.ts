@@ -1,5 +1,6 @@
-import { join, relative } from "node:path";
-import type { AivoConfig } from "./config.js";
+import { relative } from "node:path";
+import { sameWorkspace } from "./path-utils.js";
+import type { AivoConfig, AivoWire } from "./config.js";
 import {
   calculateTurnCostMicro,
   DEFAULT_AIVOKEY_CATALOG,
@@ -8,7 +9,9 @@ import {
   type TurnUsageMetrics,
 } from "./aivokey-client.js";
 import { AivoApiError } from "./errors.js";
-import { streamTurn, type ChatMessage, type ToolSpec } from "./protocol.js";
+import { SessionConflictError } from "./session-lock.js";
+import { runToolBatch, ToolFailureTracker } from "./tool-batch.js";
+import { streamTurn, type ChatMessage, type ToolSpec, type WireFallback } from "./protocol.js";
 import { CheckpointManager, defaultCheckpointDir } from "./checkpoint.js";
 import {
   createToolset,
@@ -64,7 +67,7 @@ import {
   type CustomCommand,
 } from "./hooks.js";
 import { PluginRuntime } from "./plugins.js";
-import { removeWorktree, withWorktree, worktreeChanges } from "./worktree.js";
+import { removeWorktree, withWorktree } from "./worktree.js";
 import { MetricsRegistry, Tracer, globalMetrics } from "./telemetry.js";
 import {
   BudgetExceededError,
@@ -136,6 +139,7 @@ export interface AgentCallbacks {
 }
 
 export interface AgentOptions {
+  fallbackWire?: AivoWire;
   config: AivoConfig;
   catalog?: AivoModelInfo[];
   sessionStore?: SessionStore;
@@ -165,6 +169,8 @@ export interface AgentOptions {
   ownsSharedResources?: boolean;
   /** Internal: prevents double-counting child token metrics already aggregated by parent. */
   isSubagent?: boolean;
+  /** Internal. Child requests consume the root prompt's step and session cost limits. */
+  budgetOwner?: AivoAgent;
   /** Optional host-editor capability bridge (used by ACP IDE hosts). */
   hostBridge?: HostCapabilitiesBridge;
 }
@@ -204,15 +210,25 @@ export function sanitizeDanglingToolCalls(messages: ChatMessage[]): void {
 }
 
 export interface RunPromptResult {
+  wireFallbacks?: WireFallback[];
   finalText: string;
+  incomplete?: boolean;
+  unmergedWorktrees?: { path: string; branch?: string; files: string[] }[];
   steps: number;
   turnUsage: TurnUsageMetrics;
   turnCostMicro: bigint;
   turnCacheSavedMicro: bigint;
 }
 
+export interface CompletionPolicy {
+  readonly structured?: boolean;
+  assess(text: string, run: (command: string) => Promise<ToolExecutionResult>): Promise<string | null>;
+  failure?: unknown;
+}
+
 export interface TeamWorkflowResult {
   text: string;
+  lastStageOutput?: string;
   usage: TurnUsageMetrics;
   costMicro: bigint;
   cacheSavedMicro: bigint;
@@ -235,6 +251,27 @@ export class AivoAgent {
   readonly tracer: Tracer;
   readonly metrics: MetricsRegistry;
   readonly budget: BudgetTracker;
+  private readonly budgetOwner: AivoAgent;
+  private modelSteps = 0;
+  private readonly fallbackWire?: AivoWire;
+  private readonly activeWires = new Map<string, AivoWire>();
+  private readonly wireFallbacks: WireFallback[] = [];
+
+  private transportFor(model: string) {
+    const owner = this.budgetOwner;
+    const wire = owner.activeWires.get(model) ?? this.config.wire;
+    return {
+      wire,
+      fallbackWire: owner.fallbackWire,
+      onWireFallback: (change: WireFallback) => {
+        owner.activeWires.set(model, change.to);
+        owner.wireFallbacks.push(change);
+        owner.callbacks.onNotice?.(
+          `HTTP ${change.status} on ${change.from}. Switching to ${change.to} for ${model} during this request.`,
+        );
+      },
+    };
+  }
   private pluginTools: Array<{
     spec: ToolSpec;
     handler: (args: Record<string, unknown>) => Promise<ToolExecutionResult>;
@@ -367,7 +404,9 @@ export class AivoAgent {
     this.customAgents = loadCustomAgents(this.config.cwd, { includeWorkspace: workspaceTrusted });
     this.tracer = opts.tracer ?? new Tracer({ enabled: false });
     this.metrics = opts.metrics ?? globalMetrics;
-    this.budget = new BudgetTracker(this.isSubagent ? undefined : this.config.budgets);
+    this.budgetOwner = opts.budgetOwner ?? this;
+    this.fallbackWire = opts.fallbackWire;
+    this.budget = opts.budgetOwner?.budget ?? new BudgetTracker(this.config.budgets);
     this.session =
       opts.session ??
       this.sessionStore.createSession({
@@ -419,11 +458,15 @@ export class AivoAgent {
    * just left.
    */
   switchSession(next: AivoSession): void {
-    if (!this.ephemeralSession) {
+    if (this.sessionStore.isActive(this.session)) throw new SessionConflictError("session_busy");
+    if (!sameWorkspace(this.config.cwd, next.cwd)) {
+      throw new Error(`Resume this session from its original workspace: ${next.cwd}`);
+    }
+    if (!this.ephemeralSession && next.id !== this.session.id) {
       try {
         this.sessionStore.saveSession(this.session);
-      } catch {
-        // Losing a save must not block the switch.
+      } catch (err) {
+        this.callbacks.onNotice?.(`Previous session could not be saved: ${String(err)}`);
       }
     }
     this.session = next;
@@ -462,6 +505,7 @@ export class AivoAgent {
     try {
       this.sessionStore.saveSession(this.session);
     } catch (err) {
+      if (err instanceof SessionConflictError) throw err;
       // A read-only home or full disk must not kill an otherwise successful turn.
       this.callbacks.onNotice?.(
         `Session save failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -471,6 +515,8 @@ export class AivoAgent {
 
   /** Records usage/cost on the session total exactly once per model call. */
   private addSessionUsage(usage: TurnUsageMetrics, costMicro: bigint): void {
+    // Bill the root immediately, even if a child later fails or gets cancelled.
+    if (this.budgetOwner !== this) this.budgetOwner.addSessionUsage(usage, costMicro);
     this.session.totalInputTokens += usage.inputTokens;
     this.session.totalOutputTokens += usage.outputTokens;
     this.session.totalCacheReadTokens += usage.cacheReadTokens;
@@ -519,11 +565,11 @@ export class AivoAgent {
     }
     if (signal.aborted) throw new Error("Generation interrupted by user.");
     await new Promise<void>((resolve, reject) => {
+      // The foreground CLI may have no other referenced handles while waiting for a retry.
       const timer = setTimeout(() => {
         signal.removeEventListener("abort", onAbort);
         resolve();
       }, ms);
-      (timer as unknown as { unref?: () => void }).unref?.();
       const onAbort = () => {
         clearTimeout(timer);
         reject(new Error("Generation interrupted by user."));
@@ -610,7 +656,7 @@ export class AivoAgent {
       baseUrl: this.config.baseUrl,
       apiKey: this.config.apiKey,
       sessionId: `${this.session.id}-mcp-sampling-${request.server}`,
-      wire: this.config.wire,
+      ...this.transportFor(this.config.model),
       model: this.config.model,
       systemPrompt:
         request.systemPrompt ??
@@ -837,7 +883,7 @@ export class AivoAgent {
       baseUrl: this.config.baseUrl,
       apiKey: this.config.apiKey,
       sessionId: this.session.id,
-      wire: this.config.wire,
+      ...this.transportFor(this.config.model),
       model: this.config.model,
       systemPrompt: sysPrompt,
       messages: tempMessages,
@@ -859,9 +905,9 @@ export class AivoAgent {
     teamId?: TeamId,
     signal?: AbortSignal,
   ): Promise<string> {
-    return (await this.executeTeamWorkflowWithUsage(goal, teamId, signal)).text;
+    const result = await this.runUserPrompt(goal, signal, undefined, { team: teamId });
+    return result.finalText;
   }
-
   async executeTeamWorkflowWithUsage(
     goal: string,
     teamId?: TeamId,
@@ -1024,10 +1070,11 @@ export class AivoAgent {
             },
             catalog: this.catalog,
             sessionStore: this.sessionStore,
-            checkpoints: this.checkpoints,
+            checkpoints: workflowWorktree?.info ? new CheckpointManager() : this.checkpoints,
             ephemeralSession: true,
             ownsSharedResources: false,
             isSubagent: true,
+            budgetOwner: this.budgetOwner,
             memory: this.memory,
             skills: this.skills,
             backgroundJobs: this.backgroundJobs,
@@ -1043,7 +1090,7 @@ export class AivoAgent {
             fetchFn: this.fetchFn,
             sleepFn: this.sleepFn,
             maxSteps: 12,
-            readOnlyOnly: role.readOnly || this.config.mode === "plan",
+            readOnlyOnly: this.readOnlyOnly || role.readOnly || this.config.mode === "plan",
             allowSubagents: false,
             callbacks: {
               ...this.callbacks,
@@ -1067,13 +1114,13 @@ export class AivoAgent {
 
           try {
             const res = await stageAgent.runUserPrompt(stagePrompt, signal);
+            if (res.incomplete) throw new Error(`Stage ${role.name} did not finish. Workflow stopped.`);
             totalUsage.inputTokens += res.turnUsage.inputTokens;
             totalUsage.outputTokens += res.turnUsage.outputTokens;
             totalUsage.cacheReadTokens += res.turnUsage.cacheReadTokens;
             totalUsage.cacheWriteTokens += res.turnUsage.cacheWriteTokens;
             totalCostMicro += res.turnCostMicro;
             totalCacheSavedMicro += res.turnCacheSavedMicro;
-            this.addSessionUsage(res.turnUsage, res.turnCostMicro);
             subRecord.inputTokens = (subRecord.inputTokens ?? 0) + res.turnUsage.inputTokens;
             subRecord.outputTokens = (subRecord.outputTokens ?? 0) + res.turnUsage.outputTokens;
             subRecord.costMicro = (subRecord.costMicro ?? 0n) + res.turnCostMicro;
@@ -1101,13 +1148,9 @@ export class AivoAgent {
         },
       });
 
+      signal?.throwIfAborted();
       if (workflowWorktree) {
-        if (workflowWorktree.info) {
-          for (const relChanged of worktreeChanges(workflowWorktree.info)) {
-            this.checkpoints.snapshotBeforeWrite(join(workflowWorktree.info.repoRoot, relChanged));
-          }
-        }
-        const merged = workflowWorktree.finish();
+        const merged = workflowWorktree.finish(this.checkpoints);
         if (merged.conflicts.length > 0 && workflowWorktree.info) {
           const lastSub = this.subagentRuns[this.subagentRuns.length - 1];
           if (lastSub) {
@@ -1163,14 +1206,71 @@ export class AivoAgent {
     }
     return {
       text: wfResult.finalSummary,
+      lastStageOutput: wfResult.stageOutputs.at(-1)?.output,
       usage: totalUsage,
       costMicro: totalCostMicro,
       cacheSavedMicro: totalCacheSavedMicro,
     };
   }
 
+  private executionPolicy() {
+    const shellSandbox = new ShellSandbox({
+      cwd: this.config.cwd,
+      mode: this.config.sandbox ?? "workspace",
+      network: this.config.permissions?.network ?? "allow",
+    });
+    const permissionKey = [
+      this.config.mode,
+      this.config.sandbox ?? "workspace",
+      this.config.permissions?.network ?? "allow",
+      JSON.stringify(this.config.permissions ?? {}),
+      shellSandbox.enforced ? "sandboxed" : "plain",
+    ].join("|");
+    if (!this.permissionEngine || this.permissionEngineKey !== permissionKey) {
+      this.permissionEngine = new PermissionEngine({
+        cwd: this.config.cwd,
+        mode: this.config.mode,
+        sandbox: this.config.sandbox ?? "workspace",
+        permissions: this.config.permissions,
+        confirmAction:
+          this.callbacks.confirmActionChoice || this.callbacks.confirmAction
+            ? (description) => this.confirmChoiceSerialized(description)
+            : undefined,
+        shellSandboxEnforced: shellSandbox.enforced,
+      });
+      this.permissionEngineKey = permissionKey;
+    }
+    const permissionEngine = this.permissionEngine;
+    return { shellSandbox, permissionEngine };
+  }
+
+  /** Explicit user checks run as foreground commands through the usual sandbox, permission and hook path. */
+  private async verifyCommand(command: string, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    const toolset = createToolset({
+      cwd: this.config.cwd,
+      mode: this.config.mode,
+      checkpoints: this.checkpoints,
+      todos: this.todos,
+      readOnlyOnly: this.readOnlyOnly,
+      ...this.executionPolicy(),
+      envAllow: this.config.permissions?.env,
+      hooks: this.hookRunner,
+      sessionId: this.session.id,
+      memory: this.memory,
+      skills: this.skills,
+      webSearchRouter: this.webSearchRouter,
+      hostBridge: this.hostBridge,
+      signal,
+    });
+    return toolset.execute("run_shell", { command, timeoutMs: 120_000 }, command);
+  }
+
   /** Prompts blocked by a UserPromptSubmit hook throw, so the REPL can report them. */
-  async runUserPrompt(rawPrompt: string, signal?: AbortSignal): Promise<RunPromptResult> {
+  async runUserPrompt(
+    rawPrompt: string, signal?: AbortSignal,
+    checks?: CompletionPolicy,
+    workflow?: { team?: TeamId },
+  ): Promise<RunPromptResult> {
     const turnSpan = this.tracer.startSpan("turn", {
       kind: "agent",
       attributes: {
@@ -1183,8 +1283,59 @@ export class AivoAgent {
     if (!this.isSubagent) {
       this.metrics.increment("aivo_turns_total", { mode: this.config.mode }, "Agent turns started");
     }
+    let releaseSession: (() => void) | undefined;
     try {
-      const result = await this.runUserPromptInner(rawPrompt, signal, turnSpan);
+      signal?.throwIfAborted();
+      if (!this.ephemeralSession) releaseSession = this.sessionStore.acquireSession(this.session);
+      if (this.budgetOwner === this) {
+        this.modelSteps = 0;
+        this.wireFallbacks.length = 0;
+        this.activeWires.clear();
+      }
+      const turnId = !this.ephemeralSession ? this.checkpoints.beginPrompt() : undefined;
+      const startRun = this.subagentRuns.length;
+      const pendingMerges = () => this.subagentRuns.slice(startRun).flatMap((run) =>
+        run.worktreePath && run.worktreeConflicts?.length
+          ? [{ path: run.worktreePath, branch: run.worktreeBranch, files: run.worktreeConflicts }]
+          : []);
+      const result = await this.runUserPromptInner(rawPrompt, signal, turnSpan, {
+        turnId, deferCompletion: Boolean(checks), structured: checks?.structured, workflow,
+      });
+      signal?.throwIfAborted();
+      let canComplete = !result.incomplete;
+      while (checks && canComplete && !pendingMerges().length) {
+        signal?.throwIfAborted();
+        const retry = await checks.assess(result.finalText, (command) => this.verifyCommand(command, signal));
+        signal?.throwIfAborted();
+        if (!retry) break;
+        turnSpan.addEvent("turn.correction", { steps: result.steps });
+        const next = await this.runUserPromptInner(retry, signal, turnSpan, {
+          turnId, deferCompletion: true, originalPrompt: rawPrompt,
+        });
+        result.finalText = next.finalText;
+        result.steps += next.steps;
+        result.turnCostMicro += next.turnCostMicro;
+        result.turnCacheSavedMicro += next.turnCacheSavedMicro;
+        result.turnUsage.inputTokens += next.turnUsage.inputTokens;
+        result.turnUsage.outputTokens += next.turnUsage.outputTokens;
+        result.turnUsage.cacheWriteTokens += next.turnUsage.cacheWriteTokens;
+        result.turnUsage.cacheReadTokens += next.turnUsage.cacheReadTokens;
+        canComplete = !next.incomplete;
+      }
+      signal?.throwIfAborted();
+      const unmerged = pendingMerges();
+      if (unmerged.length) {
+        result.unmergedWorktrees = unmerged;
+        canComplete = false;
+      }
+      if (checks && !checks.failure && canComplete && this.todos.length) {
+        for (const todo of this.todos) todo.status = "completed";
+        this.callbacks.onTodoUpdate?.(this.todos);
+      }
+      if (checks?.failure || !canComplete) result.incomplete = true;
+      else delete result.incomplete;
+      if (this.budgetOwner === this) result.steps = this.modelSteps;
+      if (this.wireFallbacks.length) result.wireFallbacks = [...this.wireFallbacks];
       turnSpan.setAttribute("turn.steps", result.steps);
       turnSpan.setAttribute("turn.cost_micro", result.turnCostMicro.toString());
       turnSpan.setAttribute("turn.output_tokens", result.turnUsage.outputTokens);
@@ -1221,6 +1372,8 @@ export class AivoAgent {
         );
       }
       throw err;
+    } finally {
+      releaseSession?.();
     }
   }
 
@@ -1228,10 +1381,16 @@ export class AivoAgent {
     rawPrompt: string,
     signal: AbortSignal | undefined,
     turnSpan: import("./telemetry.js").Span,
+    options: {
+      turnId?: string;
+      deferCompletion: boolean;
+      structured?: boolean;
+      originalPrompt?: string;
+      workflow?: { team?: TeamId };
+    },
   ): Promise<RunPromptResult> {
-    if (!this.ephemeralSession) {
-      this.checkpoints.beginTurn(`turn_${Date.now()}`);
-    }
+    const { turnId, deferCompletion, originalPrompt, workflow } = options;
+    const correction = originalPrompt !== undefined;
     this.pendingTeamWorkflowUsage = null;
     sanitizeDanglingToolCalls(this.session.messages);
     await this.loadPluginRuntime();
@@ -1248,7 +1407,7 @@ export class AivoAgent {
         this.callbacks.onNotice?.(line);
       }
     }
-    if (this.hookRunner.hasHooks("UserPromptSubmit")) {
+    if (!correction && this.hookRunner.hasHooks("UserPromptSubmit")) {
       const submit = await this.hookRunner.run("UserPromptSubmit", {
         sessionId: this.session.id,
         cwd: this.config.cwd,
@@ -1264,9 +1423,10 @@ export class AivoAgent {
     }
 
     // 1. Strategy Selection & Initial Live Task Seeding for substantial builds
-    const isReadOnlyQa = this.readOnlyOnly || isReadOnlyQaPrompt(rawPrompt);
-    let activeTurnTeam = this.config.team;
-    if (this.allowSubagents && !isReadOnlyQa && this.config.mode !== "plan") {
+    const isReadOnlyQa = this.readOnlyOnly || isReadOnlyQaPrompt(originalPrompt ?? rawPrompt);
+    let activeTurnTeam = workflow?.team ?? this.config.team;
+    let useWorkflow = Boolean(workflow);
+    if (!workflow && !correction && this.allowSubagents && !isReadOnlyQa && this.config.mode !== "plan") {
       const strategy = classifyTaskStrategy(rawPrompt, this.config.cwd);
       const configuredStrat = this.config.strategy ?? "auto";
 
@@ -1298,52 +1458,29 @@ export class AivoAgent {
           );
         }
 
-        if (chosenStrategy === "subagent-driven") {
-          this.session.messages.push({ role: "user", content: rawPrompt });
-          const wf = await this.executeTeamWorkflowWithUsage(rawPrompt, activeTurnTeam, signal);
-          this.pendingTeamWorkflowUsage = null;
-          this.session.messages.push({ role: "assistant", content: wf.text });
-          this.persistSession(true);
-          return {
-            finalText: wf.text,
-            steps: Math.max(1, strategy.autoTodos.length),
-            turnUsage: wf.usage,
-            turnCostMicro: wf.costMicro,
-            turnCacheSavedMicro: wf.cacheSavedMicro,
-          };
-        }
+        useWorkflow = chosenStrategy === "subagent-driven";
+      }
+    }
+    if (useWorkflow) {
+      this.session.messages.push({ role: "user", content: rawPrompt, turnId });
+      try {
+        const wf = await this.executeTeamWorkflowWithUsage(rawPrompt, activeTurnTeam, signal);
+        this.session.messages.push({ role: "assistant", content: wf.text });
+        return {
+          // The handoff transcript can contain several JSON objects. Validate the final stage only.
+          finalText: options.structured ? wf.lastStageOutput ?? wf.text : wf.text,
+          steps: this.modelSteps,
+          turnUsage: wf.usage,
+          turnCostMicro: wf.costMicro,
+          turnCacheSavedMicro: wf.cacheSavedMicro,
+        };
+      } finally {
+        this.pendingTeamWorkflowUsage = null;
+        this.persistSession(true);
       }
     }
 
-    // Build PermissionEngine BEFORE prompt hydration so `.env` or read-denied files
-    // are never auto-hydrated into the model prompt.
-    const shellSandbox = new ShellSandbox({
-      cwd: this.config.cwd,
-      mode: this.config.sandbox ?? "workspace",
-      network: this.config.permissions?.network ?? "allow",
-    });
-    const permissionKey = [
-      this.config.mode,
-      this.config.sandbox ?? "workspace",
-      this.config.permissions?.network ?? "allow",
-      JSON.stringify(this.config.permissions ?? {}),
-      shellSandbox.enforced ? "sandboxed" : "plain",
-    ].join("|");
-    if (!this.permissionEngine || this.permissionEngineKey !== permissionKey) {
-      this.permissionEngine = new PermissionEngine({
-        cwd: this.config.cwd,
-        mode: this.config.mode,
-        sandbox: this.config.sandbox ?? "workspace",
-        permissions: this.config.permissions,
-        confirmAction:
-          this.callbacks.confirmActionChoice || this.callbacks.confirmAction
-            ? (description) => this.confirmChoiceSerialized(description)
-            : undefined,
-        shellSandboxEnforced: shellSandbox.enforced,
-      });
-      this.permissionEngineKey = permissionKey;
-    }
-    const permissionEngine = this.permissionEngine;
+    const { shellSandbox, permissionEngine } = this.executionPolicy();
     const canHydrateRead = (absPath: string, relPath: string): boolean => {
       const decision = permissionEngine.evaluate(
         "read",
@@ -1353,21 +1490,23 @@ export class AivoAgent {
       return decision.action === "allow";
     };
 
-    let expandedPrompt = expandFileMentions(rawPrompt, this.config.cwd, {
+    let expandedPrompt = correction ? rawPrompt : expandFileMentions(rawPrompt, this.config.cwd, {
       canReadFile: canHydrateRead,
     });
     const hasPrehydratedFiles = expandedPrompt.includes('<file path="');
-    const promptImages = extractPromptImageAttachments(rawPrompt, this.config.cwd, {
+    const promptImages = correction ? [] : extractPromptImageAttachments(rawPrompt, this.config.cwd, {
       canReadFile: canHydrateRead,
     });
 
-    const recallBlock = this.memory.formatRecallBlock(rawPrompt, this.config.cwd, 3);
+    const recallBlock = correction ? "" : this.memory.formatRecallBlock(rawPrompt, this.config.cwd, 3);
     if (recallBlock) {
       expandedPrompt = `${expandedPrompt}\n\n${recallBlock}`;
     }
 
     this.session.messages.push({
       role: "user",
+      turnId,
+      ...(correction ? { synthetic: true } : {}),
       content: expandedPrompt,
       ...(promptImages.length > 0 ? { images: promptImages } : {}),
     });
@@ -1386,22 +1525,16 @@ export class AivoAgent {
             .map((skill) => `- ${skill.id} (${skill.name}): ${skill.description}`)
             .join("\n")}`
         : baseSystemPrompt;
-    if (this.customAgents.length > 0 && this.allowSubagents) {
-      systemPrompt += `\n\n## Custom Subagents\n${this.customAgents
-        .slice(0, 20)
+    const delegates = this.customAgents.filter((a) =>
+      a.mode !== "primary" && a.id !== "general" && a.id !== "explore",
+    ).slice(0, 20);
+    if (delegates.length > 0 && this.allowSubagents && !isReadOnlyQa) {
+      systemPrompt += `\n\n## Custom Subagents\n${delegates
         .map((a) => `- ${a.id}${a.readOnly ? " (read-only)" : ""}: ${a.description}`)
         .join("\n")}`;
     }
     const modelInfo = this.getActiveModelInfo();
     const contextLimit = modelInfo?.contextWindow ?? 128_000;
-
-    const estTokens = estimateConversationTokens(systemPrompt, this.session.messages);
-    if (estTokens > Math.floor(contextLimit * 0.8)) {
-      const c = this.compactNow();
-      this.callbacks.onNotice?.(
-        `Auto-compacted conversation (${c.beforeTokens.toLocaleString("en-US")} -> ${c.afterTokens.toLocaleString("en-US")} est. tokens)`,
-      );
-    }
 
     const totalUsage: TurnUsageMetrics = {
       inputTokens: 0,
@@ -1474,9 +1607,10 @@ export class AivoAgent {
       },
       hostBridge: this.hostBridge,
       signal,
-      onSubagent: this.allowSubagents
+      customAgentIds: delegates.map((a) => a.id),
+      onSubagent: this.allowSubagents && !isReadOnlyQa
         ? async ({ agent, description, prompt }) => {
-            const customDef = this.customAgents.find((a) => a.id === agent);
+            const customDef = delegates.find((a) => a.id === agent);
             const isReadOnlySub =
               agent === "explore" || Boolean(customDef?.readOnly) || this.config.mode === "plan";
             const subModel =
@@ -1544,10 +1678,11 @@ export class AivoAgent {
               },
               catalog: this.catalog,
               sessionStore: this.sessionStore,
-              checkpoints: this.checkpoints,
+              checkpoints: worktree?.info ? new CheckpointManager() : this.checkpoints,
               ephemeralSession: true,
               ownsSharedResources: false,
               isSubagent: true,
+              budgetOwner: this.budgetOwner,
               memory: this.memory,
               skills: this.skills,
               backgroundJobs: this.backgroundJobs,
@@ -1585,26 +1720,23 @@ export class AivoAgent {
             });
             try {
               const subRes = await subAgent.runUserPrompt(effectivePrompt, signal);
+              if (subRes.incomplete) throw new Error("Subagent did not finish. Changes were not merged.");
+              signal?.throwIfAborted();
               totalUsage.inputTokens += subRes.turnUsage.inputTokens;
               totalUsage.outputTokens += subRes.turnUsage.outputTokens;
               totalUsage.cacheReadTokens += subRes.turnUsage.cacheReadTokens;
               totalUsage.cacheWriteTokens += subRes.turnUsage.cacheWriteTokens;
               totalCostMicro += subRes.turnCostMicro;
               totalCacheSavedMicro += subRes.turnCacheSavedMicro;
-              this.addSessionUsage(subRes.turnUsage, subRes.turnCostMicro);
               subRecord.inputTokens = (subRecord.inputTokens ?? 0) + subRes.turnUsage.inputTokens;
               subRecord.outputTokens = (subRecord.outputTokens ?? 0) + subRes.turnUsage.outputTokens;
               subRecord.costMicro = (subRecord.costMicro ?? 0n) + subRes.turnCostMicro;
               let conflictInstruction = "";
               if (worktree) {
-                if (worktree.info) {
-                  for (const relChanged of worktreeChanges(worktree.info)) {
-                    this.checkpoints.snapshotBeforeWrite(join(worktree.info.repoRoot, relChanged));
-                  }
-                }
-                const merged = worktree.finish();
+                const merged = worktree.finish(this.checkpoints);
                 subRecord.logs.push("", "--- Worktree merge ---", merged.summary);
                 if (merged.conflicts.length > 0) {
+                  conflictInstruction = `\n\n[WORKTREE NOT MERGED]\n${merged.summary}`;
                   subRecord.worktreeConflicts = merged.conflicts;
                   this.callbacks.onSubagentUpdate?.(this.subagentRuns);
                   if (this.callbacks.onWorktreeConflict && worktree.info) {
@@ -1669,30 +1801,34 @@ export class AivoAgent {
             }
           }
         : undefined,
-      onTeamWorkflow: this.allowSubagents
+      onTeamWorkflow: this.allowSubagents && !isReadOnlyQa
         ? async ({ teamId, goal }) => {
-            return this.executeTeamWorkflow(goal, teamId, signal);
+            return (await this.executeTeamWorkflowWithUsage(goal, teamId, signal)).text;
           }
         : undefined,
     });
 
     let finalText = "";
     let steps = 0;
+    let incomplete = true;
     let reviewFixPassDone = false;
     let stopContinuations = 0;
     let testsJustPassed = false;
     let lastStepHadError = false;
     let initialStepEffort: string | null = null;
+    const failures = new ToolFailureTracker();
+    const toolTokens = Math.ceil(JSON.stringify(toolset.specs).length / 4);
 
     try {
-      while (steps < Math.max(this.maxSteps, this.budget.limitTurns ?? 0)) {
+      while (true) {
         if (signal?.aborted) {
           throw new Error("Generation interrupted by user.");
         }
         // Budget guardrail check before launching the next model step.
-        if (!this.isSubagent) {
-          const sessionCostNow = BigInt(this.session.totalCostMicro || "0");
-          const budgetCheck = this.budget.check(sessionCostNow, steps);
+        const owner = this.budgetOwner;
+        {
+          const sessionCostNow = BigInt(owner.session.totalCostMicro || "0");
+          const budgetCheck = this.budget.check(sessionCostNow, owner.modelSteps);
           if (budgetCheck.status === "warn") {
             turnSpan.addEvent("budget.warning", {
               reason: budgetCheck.reason,
@@ -1703,12 +1839,12 @@ export class AivoAgent {
               { reason: budgetCheck.reason },
               "Budget warning thresholds crossed",
             );
-            this.callbacks.onBudgetWarning?.({
+            owner.callbacks.onBudgetWarning?.({
               reason: budgetCheck.reason,
               pct: budgetCheck.pct,
               message: budgetCheck.message,
             });
-            this.callbacks.onNotice?.(budgetCheck.message);
+            owner.callbacks.onNotice?.(budgetCheck.message);
           } else if (budgetCheck.status === "exceeded") {
             turnSpan.addEvent("budget.exceeded", {
               reason: budgetCheck.info.reason,
@@ -1720,11 +1856,12 @@ export class AivoAgent {
               { reason: budgetCheck.info.reason },
               "Budget limits exceeded",
             );
-            if (this.callbacks.onBudgetExceeded) {
-              const decision = await this.callbacks.onBudgetExceeded(budgetCheck.info);
+            if (owner.callbacks.onBudgetExceeded) {
+              const decision = await owner.callbacks.onBudgetExceeded(budgetCheck.info);
               if (decision === "continue") {
-                this.budget.extend(budgetCheck.info.reason, sessionCostNow, steps);
+                this.budget.extend(budgetCheck.info.reason, sessionCostNow, owner.modelSteps);
                 this.callbacks.onNotice?.("Budget extended — continuing turn.");
+                continue;
               } else if (decision === "unlimited") {
                 this.budget.clearLimits();
                 this.callbacks.onNotice?.("Session budget cap removed — continuing turn.");
@@ -1740,6 +1877,9 @@ export class AivoAgent {
             }
           }
         }
+        // A user cap must be checked before the implicit max-step summary, even at exactly maxSteps.
+        if (steps >= Math.max(this.maxSteps, this.isSubagent ? 0 : this.budget.limitTurns ?? 0)) break;
+        owner.modelSteps++;
         steps++;
         this.pruneOldImagePayloads();
 
@@ -1761,6 +1901,15 @@ export class AivoAgent {
         }
 
         const effectiveModelInfo = this.catalog.find((m) => m.id === effectiveModel) ?? modelInfo;
+        const estTokens = estimateConversationTokens(systemPrompt, this.session.messages) + toolTokens;
+        if (estTokens > (effectiveModelInfo?.contextWindow ?? contextLimit) * 0.8) {
+          const c = this.compactNow();
+          if (c.afterTokens < c.beforeTokens) {
+            this.callbacks.onNotice?.(
+              `Auto-compacted conversation (${c.beforeTokens} -> ${c.afterTokens} est. tokens)`,
+            );
+          }
+        }
         const rawStepEffort = resolveStepReasoningEffort({
           configuredEffort: this.config.reasoningEffort,
           step: steps,
@@ -1781,13 +1930,15 @@ export class AivoAgent {
           const effortSuffix = stepEffort !== initialStepEffort ? `_${stepEffort}` : "";
           const retrySuffix = retryCount === 0 ? "" : `_r${retryCount}`;
           const stickySessionId = `${this.session.id}${effortSuffix}${retrySuffix}`;
+          const transport = this.transportFor(effectiveModel);
+          let streamedAnswer = false;
           const modelSpan = this.tracer.startSpan("model.call", {
             kind: "model",
             parent: turnSpan,
             attributes: {
               "model.id": effectiveModel,
               "model.effort": stepEffort,
-              "model.wire": this.config.wire,
+              "model.wire": transport.wire,
               "model.step": steps,
               "model.retry": retryCount,
             },
@@ -1797,7 +1948,12 @@ export class AivoAgent {
               baseUrl: this.config.baseUrl,
               apiKey: this.config.apiKey,
               sessionId: stickySessionId,
-              wire: this.config.wire,
+              ...transport,
+              onWireFallback: (change) => {
+                transport.onWireFallback(change);
+                modelSpan.addEvent("model.wire_fallback", { ...change });
+                modelSpan.setAttribute("model.wire", change.to);
+              },
               model: effectiveModel,
               systemPrompt,
               messages: this.session.messages,
@@ -1806,16 +1962,20 @@ export class AivoAgent {
               tools: toolset.specs,
               reasoningEffort: stepEffort,
               maxTokens:
-                this.config.wire === "messages"
-                  ? Math.min(16384, modelInfo?.maxOutputTokens ?? 8192)
+                transport.wire === "messages"
+                  ? Math.min(16384, effectiveModelInfo?.maxOutputTokens ?? 8192)
                   : undefined,
               chunkIdleTimeoutMs: this.chunkIdleTimeoutMs,
               signal,
               fetchFn: this.fetchFn,
               onReasoningDelta: this.callbacks.onReasoningDelta,
-              onTextDelta: this.callbacks.onTextDelta,
+              onTextDelta: (text) => {
+                if (text && this.callbacks.onTextDelta) streamedAnswer = true;
+                this.callbacks.onTextDelta?.(text);
+              },
               onToolCallProgress: this.callbacks.onToolCallProgress,
             });
+            signal?.throwIfAborted();
             modelSpan.setAttribute("model.request_id", stepRes.requestId ?? "");
             modelSpan.setAttribute("model.input_tokens", stepRes.usage.inputTokens);
             modelSpan.setAttribute("model.output_tokens", stepRes.usage.outputTokens);
@@ -1830,7 +1990,8 @@ export class AivoAgent {
               { model: effectiveModel },
               "Model calls that failed",
             );
-            if (err instanceof AivoApiError) {
+            // A second answer appended to a partial answer corrupts JSONL and terminal output.
+            if (!streamedAnswer && err instanceof AivoApiError) {
               if (err.recoveryAction === "compact_and_retry" && retryCount < 2) {
                 retryCount++;
                 const c = this.compactNow();
@@ -1868,7 +2029,7 @@ export class AivoAgent {
         // Emit one-time warning immediately if this step crossed the budget warning ratio.
         if (!this.isSubagent) {
           const postCost = BigInt(this.session.totalCostMicro || "0");
-          const postCheck = this.budget.check(postCost, steps);
+          const postCheck = this.budget.check(postCost, this.modelSteps);
           if (postCheck.status === "warn") {
             turnSpan.addEvent("budget.warning", {
               reason: postCheck.reason,
@@ -1938,6 +2099,7 @@ export class AivoAgent {
                     ephemeralSession: true,
                     ownsSharedResources: false,
                     isSubagent: true,
+                    budgetOwner: this.budgetOwner,
                     memory: this.memory,
                     skills: this.skills,
                     backgroundJobs: this.backgroundJobs,
@@ -1981,10 +2143,9 @@ export class AivoAgent {
                     totalUsage.cacheWriteTokens += reviewRes.turnUsage.cacheWriteTokens;
                     totalCostMicro += reviewRes.turnCostMicro;
                     totalCacheSavedMicro += reviewRes.turnCacheSavedMicro;
-                    this.addSessionUsage(reviewRes.turnUsage, reviewRes.turnCostMicro);
                     return reviewRes.finalText;
                   } catch (err) {
-                    if (signal?.aborted) throw err;
+                    if (signal?.aborted || err instanceof BudgetExceededError) throw err;
                     this.callbacks.onNotice?.(
                       `Reviewer model failed (${err instanceof Error ? err.message : String(err)}); falling back to static findings.`,
                     );
@@ -2009,6 +2170,7 @@ export class AivoAgent {
                     ephemeralSession: true,
                     ownsSharedResources: false,
                     isSubagent: true,
+                    budgetOwner: this.budgetOwner,
                     memory: this.memory,
                     skills: this.skills,
                     backgroundJobs: this.backgroundJobs,
@@ -2043,7 +2205,6 @@ export class AivoAgent {
                     totalUsage.cacheWriteTokens += fixRes.turnUsage.cacheWriteTokens;
                     totalCostMicro += fixRes.turnCostMicro;
                     totalCacheSavedMicro += fixRes.turnCacheSavedMicro;
-                    this.addSessionUsage(fixRes.turnUsage, fixRes.turnCostMicro);
                     return fixRes.finalText;
                   } finally {
                     fixerAgent.dispose();
@@ -2081,6 +2242,7 @@ export class AivoAgent {
               );
               this.session.messages.push({
                 role: "user",
+                synthetic: true,
                 content: `[Stop hook] ${stopResult.reason ?? "Continue working; the task is not complete yet."}`,
               });
               this.persistSession();
@@ -2089,7 +2251,8 @@ export class AivoAgent {
           }
 
           // Only mark all todos completed when turn finishes cleanly without failed review or Stop block.
-          if (this.todos.length > 0 && reviewGatePassed) {
+          incomplete = !reviewGatePassed;
+          if (this.todos.length > 0 && reviewGatePassed && !deferCompletion) {
             for (const t of this.todos) t.status = "completed";
             this.callbacks.onTodoUpdate?.(this.todos);
           }
@@ -2124,6 +2287,7 @@ export class AivoAgent {
           ].includes(tc.name),
         );
         const allParallelSubagents =
+          this.budget.limitCostMicro === null && this.budget.limitTurns === null &&
           stepRes.toolCalls.length > 1 &&
           stepRes.toolCalls.every((tc) => tc.name === "subagent");
 
@@ -2169,68 +2333,41 @@ export class AivoAgent {
           }
         };
 
-        if ((allReadOnly && stepRes.toolCalls.length > 1) || allParallelSubagents) {
-          const results = await Promise.all(
-            stepRes.toolCalls.map(async (tc) => {
-              const execRes = await runToolWithSpan(tc);
-              if (autoAdvanceTodos(this.todos, tc.name, tc.arguments, Boolean(execRes.isError))) {
-                this.callbacks.onTodoUpdate?.(this.todos);
-              }
-              this.callbacks.onToolResult?.(tc.name, execRes.output, execRes.isError, execRes, tc.arguments);
-              return { tc, execRes };
-            }),
-          );
-          for (const { tc, execRes } of results) {
-            if (execRes.isError) lastStepHadError = true;
-            this.session.messages.push({
-              role: "tool",
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: execRes.output,
-              isError: execRes.isError,
-            });
-            if (execRes.imageAttachments && execRes.imageAttachments.length > 0) {
-              pendingImages.push(...execRes.imageAttachments);
-            } else if (execRes.imageAttachment) {
-              pendingImages.push(execRes.imageAttachment);
-            }
-          }
-        } else {
-          for (const tc of stepRes.toolCalls) {
-            if (signal?.aborted) break;
+        const results = await runToolBatch(
+          stepRes.toolCalls, allReadOnly ? 6 : allParallelSubagents ? 3 : 1, signal,
+          async (tc) => {
             const execRes = await runToolWithSpan(tc);
-            if (execRes.isError) lastStepHadError = true;
-            if (
-              autoAdvanceTodos(this.todos, tc.name, tc.arguments, Boolean(execRes.isError)) ||
-              tc.name === "todo_write"
-            ) {
+            if (autoAdvanceTodos(this.todos, tc.name, tc.arguments, Boolean(execRes.isError)) || tc.name === "todo_write") {
               this.callbacks.onTodoUpdate?.(this.todos);
             }
             this.callbacks.onToolResult?.(tc.name, execRes.output, execRes.isError, execRes, tc.arguments);
-            this.session.messages.push({
-              role: "tool",
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: execRes.output,
-              isError: execRes.isError,
-            });
-            if (
-              tc.name === "run_shell" &&
-              !execRes.isError &&
+            return execRes;
+          },
+        );
+        for (const { tc, execRes } of results) {
+          if (execRes.isError) lastStepHadError = true;
+          this.session.messages.push({
+            role: "tool",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            content: execRes.output,
+            isError: execRes.isError,
+          });
+          if (tc.name === "run_shell" && execRes.exitCode === 0 &&
               this.checkpoints.listActiveTurnFiles().length > 0 &&
-              (/\b(test|vitest|jest|pytest|check)\b/i.test(String(tc.arguments.command ?? "")) ||
-                /\bPASS(ED)?\b/.test(execRes.output))
-            ) {
-              testsJustPassed = true;
-            }
-            if (execRes.imageAttachments && execRes.imageAttachments.length > 0) {
-              pendingImages.push(...execRes.imageAttachments);
-            } else if (execRes.imageAttachment) {
-              pendingImages.push(execRes.imageAttachment);
-            }
+              /\b(test|vitest|jest|pytest|check)\b/i.test(String(tc.arguments.command ?? ""))) {
+            testsJustPassed = true;
+          }
+          if (execRes.imageAttachments?.length) pendingImages.push(...execRes.imageAttachments);
+          else if (execRes.imageAttachment) pendingImages.push(execRes.imageAttachment);
+        }
+        if (!signal?.aborted) {
+          const warning = failures.observe(results);
+          if (warning) {
+            this.callbacks.onNotice?.(warning);
+            this.session.messages.push({ role: "user", content: warning, synthetic: true });
           }
         }
-
         const wfUsage = this.takePendingTeamWorkflowUsage();
         if (wfUsage) {
           totalUsage.inputTokens += wfUsage.usage.inputTokens;
@@ -2244,6 +2381,7 @@ export class AivoAgent {
         if (pendingImages.length > 0) {
           this.session.messages.push({
             role: "user",
+            synthetic: true,
             content: "Attached image(s) from tool execution for visual inspection:",
             images: pendingImages,
           });
@@ -2275,11 +2413,12 @@ export class AivoAgent {
         const summaryModel = hasImages
           ? pickVisionCapableModel(baseSummaryModel, this.catalog)
           : baseSummaryModel;
+        this.budgetOwner.modelSteps++;
         const summaryTurn = await streamTurn({
           baseUrl: this.config.baseUrl,
           apiKey: this.config.apiKey,
           sessionId: this.session.id,
-          wire: this.config.wire,
+          ...this.transportFor(summaryModel),
           model: summaryModel,
           systemPrompt,
           messages: [
@@ -2313,10 +2452,7 @@ export class AivoAgent {
           role: "assistant",
           content: finalText,
         });
-        if (this.todos.length > 0) {
-          for (const t of this.todos) t.status = "completed";
-          this.callbacks.onTodoUpdate?.(this.todos);
-        }
+        this.callbacks.onNotice?.("Step limit reached. Pending tasks were left open.");
         this.persistSession();
       }
     } finally {
@@ -2328,11 +2464,13 @@ export class AivoAgent {
       } catch {
         /* best-effort browser shutdown */
       }
+      sanitizeDanglingToolCalls(this.session.messages);
       this.persistSession(true);
     }
 
     return {
       finalText,
+      ...(incomplete ? { incomplete: true } : {}),
       steps,
       turnUsage: totalUsage,
       turnCostMicro: totalCostMicro,

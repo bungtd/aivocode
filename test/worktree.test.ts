@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { CheckpointManager } from "../src/checkpoint.js";
+import { runCli } from "../src/cli.js";
 import {
   createWorktree,
   findGitRoot,
@@ -16,7 +18,7 @@ import {
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
 function git(cwd: string, args: string[]): string {
@@ -45,6 +47,88 @@ function initRepo(): string {
 }
 
 describe("Git worktree isolation", () => {
+  it("returns incomplete with a preserved path and skips checks when a subagent cannot merge", async () => {
+    const repo = initRepo();
+    const target = join(repo, "app.ts");
+    writeFileSync(target, "user change\n");
+    const call = (name: string, args: Record<string, string>) => ({
+      tool_calls: [{ id: name, index: 0, function: { name, arguments: JSON.stringify(args) } }],
+    });
+    const sequence = [
+      call("subagent", { agent: "general", prompt: "Update app.ts", description: "Update" }),
+      call("write_file", { path: "app.ts", content: "agent change\n" }),
+      { content: "Edited app.ts" }, { content: "Finished" },
+    ];
+    const output: string[] = [];
+    const exit = await runCli(["run", "Implement update", "--json", "--verify", "node --version"], {
+      cwd: repo, env: { AIVOKEY_API_KEY: "sk-local" }, writeOut: (line) => output.push(line),
+      fetchFn: async (url) => {
+        if (!String(url).endsWith("/completions")) return Response.json({ data: [] });
+        const frame = JSON.stringify({ choices: [{ delta: sequence.shift() }] });
+        return new Response(`data: ${frame}\n\ndata: [DONE]\n\n`);
+      },
+    });
+    const result = JSON.parse(output.join(""));
+    const tree = result.unmergedWorktrees?.[0];
+    if (tree) cleanups.push(() => git(repo, ["worktree", "remove", "--force", tree.path]));
+    expect(exit).toBe(2);
+    expect(result).toMatchObject({ incomplete: true, verification: [], unmergedWorktrees: [{ files: ["app.ts"] }] });
+    expect(readFileSync(target, "utf8")).toBe("user change\n");
+    expect(readFileSync(join(tree.path, "app.ts"), "utf8")).toBe("agent change\n");
+  }, 30_000);
+
+  it("preserves the user's index through successful merge, undo, redo and rejected conflicting merges", () => {
+    const repo = initRepo();
+    const cp = new CheckpointManager();
+    const a = withWorktree({ cwd: repo, label: "first" });
+    const b = withWorktree({ cwd: repo, label: "second" });
+    expect(a.info).toBeTruthy();
+    expect(b.info).toBeTruthy();
+    cleanups.push(() => removeWorktree(a.info!, true), () => removeWorktree(b.info!, true));
+    writeFileSync(join(repo, "README.md"), "user staged change\n");
+    git(repo, ["add", "README.md"]);
+    const index = git(repo, ["write-tree"]);
+    const target = join(repo, "app.ts");
+    const original = readFileSync(target);
+    writeFileSync(join(a.cwd, "app.ts"), "first change\n");
+    writeFileSync(join(a.cwd, "new.bin"), Buffer.from([0, 255, 42, 1]));
+    expect(a.finish(cp).conflicts).toEqual([]);
+    expect(git(repo, ["write-tree"])).toBe(index);
+    expect(cp.listModifiedFiles().map((f) => f.replace(/\\/g, "/")).sort()).toEqual(
+      [target, join(repo, "new.bin")].map((f) => f.replace(/\\/g, "/")).sort(),
+    );
+    cp.undoLastTurn();
+    expect(readFileSync(target)).toEqual(original);
+    expect(existsSync(join(repo, "new.bin"))).toBe(false);
+    expect(git(repo, ["write-tree"])).toBe(index);
+    cp.redoLastUndo();
+    expect(readFileSync(join(repo, "new.bin"))).toEqual(Buffer.from([0, 255, 42, 1]));
+    writeFileSync(join(b.cwd, "app.ts"), "second change\n");
+    writeFileSync(join(b.cwd, "extra.txt"), "must not be applied\n");
+    expect(b.finish(cp).conflicts).toContain("app.ts");
+    expect(existsSync(b.cwd)).toBe(true);
+    expect(readFileSync(target, "utf8").trim()).toBe("first change");
+    expect(existsSync(join(repo, "extra.txt"))).toBe(false);
+    expect(git(repo, ["write-tree"])).toBe(index);
+    expect(cp.undoCount()).toBe(1);
+  }, 40_000);
+
+  it("never treats a failed git add as an empty worktree to discard", () => {
+    const repo = initRepo();
+    const context = withWorktree({ cwd: repo, label: "locked" });
+    const lock = git(context.cwd, ["rev-parse", "--git-path", "index.lock"]);
+    const lockFile = resolve(context.cwd, lock);
+    cleanups.push(() => {
+      rmSync(lockFile, { force: true });
+      removeWorktree(context.info!, true);
+    });
+    writeFileSync(join(context.cwd, "valuable"), "keep me");
+    writeFileSync(lockFile, "locked");
+    const result = context.finish();
+    expect(result.conflicts.length).toBeGreaterThan(0);
+    expect(readFileSync(join(context.cwd, "valuable"), "utf8")).toBe("keep me");
+    expect(existsSync(join(repo, "valuable"))).toBe(false);
+  }, 30_000);
   it("detects git roots and commits", () => {
     const repo = initRepo();
     expect(findGitRoot(repo)).toBeTruthy();

@@ -1,0 +1,114 @@
+{
+  "platform": "win32",
+  "node": "v26.13.1",
+  "method": "scripts/eval.mjs",
+  "gateway": "scripted loopback",
+  "baseline": "aivocode-local-preview.tgz",
+  "baselineSha256": "15a1972c711465fa0155f7cd0e9bd353f37ea8f57bfaeb80d73193dc9bdd8d65",
+  "candidate": "working tree",
+  "before": 11,
+  "after": 20,
+  "total": 20,
+  "results": [
+    {
+      "name": "basic-edit",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "ambiguous-edit",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "patch-failure",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "multi-file-diff",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "interrupted-stream",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "schema-budget",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "jsonl-metrics",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "workspace-resume",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "verify-repair",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "verify-rejection",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "offline-diagnostics",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "model-discovery",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "concurrent-resume",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "wire-recovery",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "late-input-usage",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "partial-answer",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "unicode-pipe",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "schema-local-ref",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "invalid-schema",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "project-tests",
+      "before": true,
+      "after": true
+    }
+  ]
+}

@@ -6,7 +6,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
@@ -35,9 +35,14 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm test
       - run: pnpm run build
+      - name: Verify offline installation and CLI behavior
+        if: matrix.node == 22
+        run: npm run check:package
 
   publish:
     needs: verify
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -88,7 +93,8 @@ jobs:
         shell: bash
         run: |
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            npm publish --access public
+            VER="$(node -p "require('./package.json').version")"
+            npm publish "aivocode-${VER}.tgz" --access public
           else
             echo "NPM_TOKEN not configured; skipping npm publish."
           fi

@@ -36,7 +36,7 @@ import { AGENT_TEAMS, getAgentTeam, type TeamId } from "./teams.js";
 import { auditCodeForSlop } from "./anti-slop.js";
 import { executeComputerUse, findHeadlessBrowserBinary } from "./computer-use.js";
 import { defaultCheckpointDir } from "./checkpoint.js";
-import { countUserTurns, truncateMessagesByUserTurns } from "./session.js";
+import { restoreSession } from "./rewind.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { writeFileAtomic } from "./fs-util.js";
@@ -93,14 +93,13 @@ export interface SlashCommandResult {
   prompt?: string;
 }
 
-export function formatModelsTable(
+export function filterModels(
   models: AivoModelInfo[],
-  activeModel: string,
   keyStatus: KeyInspectStatus | null,
   filter?: string,
-): string {
+): AivoModelInfo[] {
   const q = (filter ?? "").trim().toLowerCase();
-  const filtered = models.filter((m) => {
+  return models.filter((m) => {
     if (!q) return true;
     if (q === "--tools" || q === "tools") return m.supportsTools;
     if (q === "--free" || q === "free") {
@@ -108,13 +107,23 @@ export function formatModelsTable(
     }
     return m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
   });
+}
+
+export function formatModelsTable(
+  models: AivoModelInfo[],
+  activeModel: string,
+  keyStatus: KeyInspectStatus | null,
+  filter?: string,
+  offline = models === DEFAULT_AIVOKEY_CATALOG,
+): string {
+  const filtered = filterModels(models, keyStatus, filter);
 
   if (filtered.length === 0) {
     return c.amber(`No models matched '${sanitizeTerminalText(filter ?? "")}'.`);
   }
 
   const lines: string[] = [
-    `${c.cyan("╭─")} ${c.bold(`AivoKey Live Model Catalog (${filtered.length})`)} ${c.cyan("─".repeat(42))}`,
+    `${c.cyan("╭─")} ${c.bold(`AivoKey ${offline ? "Built-in" : "Live"} Model Catalog (${filtered.length})`)} ${c.cyan("─".repeat(42))}`,
     `${c.cyan("│")} ${c.slate("Model ID                  Ctx / Out      In / Out ($/1M)   Capabilities & Quota")}`,
     `${c.cyan("├" + "─".repeat(80))}`,
   ];
@@ -1212,127 +1221,10 @@ export async function handleSlashCommand(
       };
     }
 
-    case "/undo": {
-      const res = agent.checkpoints.undoLastTurn();
-      if (res.restoredFiles.length === 0) {
-        return { output: c.slate("Nothing to undo.") };
-      }
-      return {
-        output: `${c.emerald("✓")} Reverted ${res.restoredFiles.length} file(s) from ${res.turnId} (use /redo to restore):\n${res.restoredFiles.map((f) => `  • ${c.white(f)}`).join("\n")}`,
-      };
-    }
-
-    case "/redo": {
-      const res = agent.checkpoints.redoLastUndo();
-      if (res.restoredFiles.length === 0) {
-        return { output: c.slate("Nothing to redo.") };
-      }
-      return {
-        output: `${c.emerald("✓")} Restored ${res.restoredFiles.length} file(s) from ${res.turnId}:\n${res.restoredFiles.map((f) => `  • ${c.white(f)}`).join("\n")}`,
-      };
-    }
-
-    case "/rewind": {
-      const tokens = arg.trim().split(/\s+/).filter(Boolean);
-      let filesOnly = false;
-      let messagesOnly = false;
-      let targetToken = "";
-      for (const tok of tokens) {
-        const lower = tok.toLowerCase();
-        if (lower === "--files-only") filesOnly = true;
-        else if (lower === "--messages-only") messagesOnly = true;
-        else if (!targetToken) targetToken = tok;
-      }
-
-      if (filesOnly && messagesOnly) {
-        return { output: c.rose("Cannot combine --files-only and --messages-only.") };
-      }
-
-      const turns = agent.checkpoints.listTurns();
-      const userTurnCount = countUserTurns(agent.session.messages);
-
-      if (!targetToken) {
-        const recent = turns.slice(-8).reverse();
-        return {
-          output: [
-            `${c.cyan("◆")} ${c.bold("Session Time-Travel (/rewind)")}`,
-            `  User turns in session : ${c.white(String(userTurnCount))}`,
-            `  Undoable checkpoints  : ${c.white(String(turns.length))}`,
-            ...(recent.length > 0
-              ? [
-                  "",
-                  "  Recent checkpoints (newest first):",
-                  ...recent.map(
-                    (t, i) =>
-                      `    ${i + 1}. ${c.cyan(t.turnId)} (${t.fileCount} file(s), ${new Date(t.createdAt).toLocaleTimeString()})`,
-                  ),
-                ]
-              : []),
-            "",
-            c.slate("Usage: /rewind <n|turnId> [--files-only|--messages-only]"),
-          ].join("\n"),
-        };
-      }
-
-      const isStepCount = /^\d+$/.test(targetToken);
-      const parsedSteps = isStepCount ? Number.parseInt(targetToken, 10) : 0;
-      if (isStepCount && parsedSteps < 1) {
-        return { output: c.rose("Usage: /rewind <n|turnId> (N must be >= 1).") };
-      }
-
-      let rewoundFiles: string[] = [];
-      let rewoundFileTurns = 0;
-      let rewoundTurnIds: string[] = [];
-      if (!messagesOnly) {
-        const cpRes = agent.checkpoints.rewindTurns(isStepCount ? parsedSteps : targetToken);
-        rewoundFiles = cpRes.restoredFiles;
-        rewoundFileTurns = cpRes.turnsRewound;
-        rewoundTurnIds = cpRes.turnIds;
-        if (!isStepCount && rewoundFileTurns === 0) {
-          return {
-            output: c.rose(
-              `Checkpoint '${sanitizeTerminalText(targetToken)}' not found. Run /checkpoints to see available turn IDs.`,
-            ),
-          };
-        }
-      }
-
-      let droppedTurns = 0;
-      let droppedMessages = 0;
-      let backupSessionId: string | null = null;
-      if (!filesOnly) {
-        const dropSteps = isStepCount ? parsedSteps : Math.max(0, rewoundFileTurns);
-        if (dropSteps > 0 && userTurnCount > 0) {
-          agent.sessionStore.saveSession(agent.session);
-          const backup = agent.sessionStore.forkSession(agent.session.id);
-          backupSessionId = backup?.id ?? null;
-          const trunc = truncateMessagesByUserTurns(agent.session.messages, dropSteps);
-          agent.session.messages = trunc.kept;
-          droppedTurns = trunc.droppedTurns;
-          droppedMessages = trunc.droppedCount;
-          agent.sessionStore.saveSession(agent.session);
-        }
-      }
-
-      if (rewoundFileTurns === 0 && droppedTurns === 0) {
-        return { output: c.slate("Nothing to rewind.") };
-      }
-
-      const lines = [
-        `${c.emerald("✓")} Rewound session${rewoundFileTurns > 0 ? ` (${rewoundFileTurns} file checkpoint(s), ${rewoundFiles.length} file(s))` : ""}${droppedTurns > 0 ? ` (${droppedTurns} conversation turn(s), ${droppedMessages} message(s))` : ""}.`,
-      ];
-      if (rewoundTurnIds.length > 0) {
-        lines.push(`  Checkpoints : ${c.slate(rewoundTurnIds.join(", "))} (reversible via /redo)`);
-      }
-      if (rewoundFiles.length > 0) {
-        lines.push(...rewoundFiles.map((f) => `  • ${c.white(f)}`));
-      }
-      if (backupSessionId) {
-        lines.push(`  Safety fork : ${c.cyan(backupSessionId)} (resume anytime with aivo -s ${backupSessionId})`);
-      }
-      return { output: lines.join("\n") };
-    }
-
+    case "/undo":
+    case "/redo":
+    case "/rewind":
+      return { output: restoreSession(agent, cmd, arg) };
     case "/checkpoints": {
       const turns = agent.checkpoints.listTurns();
       const recent = turns.slice(-10).reverse();
@@ -1681,7 +1573,7 @@ export async function handleSlashCommand(
           ].join("\n"),
         };
       }
-      const list = agent.sessionStore.listSessions(15);
+      const list = agent.sessionStore.listSessions(15, agent.config.cwd);
       if (list.length === 0) return { output: c.slate("No saved sessions found.") };
       if (interactive) {
         const picked = await interactiveSelect({

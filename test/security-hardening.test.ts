@@ -426,6 +426,23 @@ describe("Fase 0 Security Hardening: SSRF, OAuth, Update Manifest & Linux Sandbo
     ).toBe("1.2.0");
   });
 
+  it("keeps private home directories masked when the workspace includes home", () => {
+    const ws = makeTempDir("aivo-home-overlay-");
+    mkdirSync(join(ws, ".aivokey"));
+    const variable = process.platform === "win32" ? "USERPROFILE" : "HOME";
+    const previous = process.env[variable];
+    try {
+      process.env[variable] = ws;
+      const args = buildBwrapArgs({ cwd: ws, mode: "workspace", network: "deny" }, ws, "/bin/sh", []);
+      const target = args.indexOf(join(ws, ".aivokey"));
+      expect(target).toBeGreaterThan(args.lastIndexOf("--bind"));
+      expect(args[target - 1]).toBe("--tmpfs");
+    } finally {
+      if (previous === undefined) delete process.env[variable];
+      else process.env[variable] = previous;
+    }
+  });
+
   it("does not bind writable host caches in Linux bubblewrap read-only mode and uses --tmpfs /tmp", () => {
     const ws = makeTempDir("aivo-bwrap-");
     const roArgs = buildBwrapArgs(
@@ -437,6 +454,10 @@ describe("Fase 0 Security Hardening: SSRF, OAuth, Update Manifest & Linux Sandbo
     expect(roArgs).toContain("--unshare-net");
     expect(roArgs).toContain("--tmpfs");
     expect(roArgs).not.toContain("--bind");
+    if (/^\/(?:var\/)?tmp\//.test(ws)) {
+      const target = roArgs.indexOf(ws);
+      expect(roArgs.slice(target - 1, target + 2)).toEqual(["--ro-bind", ws, ws]);
+    }
 
     // If ~/.aivokey exists on this machine, it should be masked with --tmpfs.
     const aivoDir = join(homedir(), ".aivokey");

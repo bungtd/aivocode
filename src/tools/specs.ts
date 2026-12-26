@@ -30,12 +30,20 @@ export interface ToolExecutionDiff {
 
 export interface ToolExecutionResult {
   output: string;
+  /** Present only when a foreground shell command actually ran. */
+  exitCode?: number;
   isError?: boolean;
   summary?: string;
   durationMs?: number;
   diff?: ToolExecutionDiff;
+  /** All changed paths in order. The last diff is also exposed through the legacy field. */
+  diffs?: ToolExecutionDiff[];
   imageAttachment?: ImageAttachment;
   imageAttachments?: ImageAttachment[];
+}
+
+export function toolDiffs(result?: Pick<ToolExecutionResult, "diff" | "diffs">): ToolExecutionDiff[] {
+  return result?.diffs ?? (result?.diff ? [result.diff] : []);
 }
 
 export interface HostTerminalResult {
@@ -83,8 +91,9 @@ export interface ToolsetOptions {
   webSearchEnabled?: boolean;
   readOnlyOnly?: boolean;
   confirmAction?: (description: string) => Promise<boolean>;
+  customAgentIds?: string[];
   onSubagent?: (input: {
-    agent: "explore" | "general";
+    agent: string;
     description: string;
     prompt: string;
   }) => Promise<string>;
@@ -264,7 +273,7 @@ const MUTATING_TOOL_SPECS: ToolSpec[] = [
   {
     name: "apply_patch",
     description:
-      "Apply a multi-file patch supporting '*** Add File: <path>', '*** Update File: <path>', and '*** Delete File: <path>' sections.",
+      "Apply a multi-file patch. Use '*** Add File: <new path>' with +lines, '*** Delete File: <path>', or '*** Update File: <path>' with optional '*** Move to: <new path>'. Start hunks with @@, prefix complete lines with space (unique context), - or +. Optional '*** End of File' anchors the last hunk.",
     parameters: {
       type: "object",
       properties: {
@@ -623,7 +632,7 @@ export function buildBuiltinToolSpecs(opts: ToolsetOptions): ToolSpec[] {
         parameters: {
           type: "object",
           properties: {
-            agent: { type: "string", enum: ["explore", "general"] },
+            agent: { type: "string", enum: ["explore", "general", ...(opts.customAgentIds ?? [])] },
             description: { type: "string", description: "Short 3-5 word label" },
             prompt: { type: "string", description: "Detailed task instructions for the subagent" },
           },

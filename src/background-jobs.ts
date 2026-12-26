@@ -178,7 +178,7 @@ export class BackgroundJobManager {
     );
     try {
       for (const name of readdirSync(this.dir)) {
-        if (!keep.has(name)) {
+        if (/^job_\d+\.json$/.test(name) && !keep.has(name)) {
           try {
             rmSync(join(this.dir, name), { force: true });
           } catch {
@@ -239,6 +239,7 @@ export class BackgroundJobManager {
     shellArgs?: string[];
     env?: NodeJS.ProcessEnv;
   }): BackgroundJob {
+    if (this.disposed) throw new Error("Background job manager is closed.");
     this.counter++;
     const id = `job_${this.counter}`;
     const shellBin =
@@ -304,6 +305,7 @@ export class BackgroundJobManager {
         }
       };
       const onData = (chunk: Buffer) => {
+        if (job.status !== "running") return;
         remainder += decoder.write(chunk);
         const parts = remainder.split(/\r?\n/);
         remainder = parts.pop() ?? "";
@@ -326,6 +328,7 @@ export class BackgroundJobManager {
     child.stderr?.on("data", errStream.onData);
 
     child.on("error", (err) => {
+      if (job.status !== "running") return;
       outStream.flushFinal();
       errStream.flushFinal();
       job.status = "error";
@@ -337,11 +340,11 @@ export class BackgroundJobManager {
     });
 
     child.on("close", (code) => {
+      // A stopped manager may already have been replaced by a new session.
+      if (job.status !== "running") return;
       outStream.flushFinal();
       errStream.flushFinal();
-      if (job.status === "running") {
-        job.status = "exited";
-      }
+      job.status = "exited";
       job.exitCode = code;
       job.endedAt = new Date().toISOString();
       this.procs.delete(id);
@@ -386,6 +389,20 @@ export class BackgroundJobManager {
     for (const id of [...this.procs.keys()]) {
       this.killJob(id);
     }
+  }
+
+  /** Wait for stdio and cwd handles to be released before the caller reuses the workspace. */
+  async stopAllAndWait(): Promise<void> {
+    if (!this.procs.size) return;
+    const closed = [...this.procs.values()].map((proc) => new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 5_000);
+      proc.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    }));
+    this.stopAll();
+    await Promise.all(closed);
   }
 
   /** Removes this manager from the process-wide registry. */

@@ -125,6 +125,8 @@ public static class AivoWinSandbox {
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetExitCodeProcess(IntPtr h, out uint code);
   [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateProcess(IntPtr h, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool CloseHandle(IntPtr h);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern IntPtr CreateJobObject(IntPtr a, string name);
@@ -216,7 +218,7 @@ public static class AivoWinSandbox {
       si.lpAttributeList = attrList;
 
       char q = (char)34;
-      string cmdline = shell + " -NoLogo -NoProfile -NonInteractive -File " + q + scriptPath + q;
+      string cmdline = q + shell + q + " -NoLogo -NoProfile -NonInteractive -File " + q + scriptPath + q;
 
       // Create suspended so the child cannot spawn escaped grandchildren before
       // it is attached to the Kill-on-Job-Close Job Object.
@@ -225,22 +227,27 @@ public static class AivoWinSandbox {
       }
 
       job = CreateJobObject(IntPtr.Zero, null);
-      if (job != IntPtr.Zero) {
+      if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+      {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
         info.BasicLimitInformation.LimitFlags = 0x00002000;
         IntPtr infoPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
         try {
           Marshal.StructureToPtr(info, infoPtr, false);
-          SetInformationJobObject(job, 9, infoPtr, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+          if (!SetInformationJobObject(job, 9, infoPtr, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION))))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
         } finally { Marshal.FreeHGlobal(infoPtr); }
-        AssignProcessToJobObject(job, pi.hProcess);
+        if (!AssignProcessToJobObject(job, pi.hProcess)) throw new Win32Exception(Marshal.GetLastWin32Error());
       }
 
-      ResumeThread(pi.hThread);
-      WaitForSingleObject(pi.hProcess, 0xFFFFFFFF);
+      if (ResumeThread(pi.hThread) == 0xFFFFFFFF) throw new Win32Exception(Marshal.GetLastWin32Error());
+      if (WaitForSingleObject(pi.hProcess, 0xFFFFFFFF) != 0) throw new Win32Exception(Marshal.GetLastWin32Error());
       uint code;
-      GetExitCodeProcess(pi.hProcess, out code);
+      if (!GetExitCodeProcess(pi.hProcess, out code)) throw new Win32Exception(Marshal.GetLastWin32Error());
       return unchecked((int)code);
+    } catch {
+      if (pi.hProcess != IntPtr.Zero) TerminateProcess(pi.hProcess, 1);
+      throw;
     } finally {
       if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
       if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
@@ -459,7 +466,10 @@ try {
   }
 
   $scriptPath = Join-Path $tempPath ("aivo-cmd-" + [guid]::NewGuid().ToString("N") + ".ps1")
-  Set-Content -LiteralPath $scriptPath -Value $Command -Encoding UTF8
+  # PowerShell -File normally returns 0 even if the final native command failed.
+  # Preserve explicit exit statements and the status of the final command.
+  $exitCheck = 'if (-not $?) { if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }'
+  Set-Content -LiteralPath $scriptPath -Value @($Command, $exitCheck) -Encoding UTF8
 
   $sandboxHome = $tempPath
   New-Item -ItemType Directory -Force -Path (Join-Path $sandboxHome "AppData\Local") | Out-Null
@@ -507,7 +517,7 @@ try {
     } finally {
       Unlock-Acl
     }
-    try { [AivoWinSandbox]::DeleteAppContainerProfile($profileName) } catch {}
+    try { [void][AivoWinSandbox]::DeleteAppContainerProfile($profileName) } catch {}
   }
 }
 `;

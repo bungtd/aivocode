@@ -140,7 +140,39 @@ export function parseRetryAfterHeader(raw: string | null, nowMs: number = Date.n
   return null;
 }
 
-export async function parseAivoErrorResponse(res: Response): Promise<AivoApiError> {
+// The connect timeout stops at the headers. A stalled or oversized error body
+// must not keep the CLI running indefinitely or hide the original HTTP status.
+async function readErrorBody(res: Response, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  const timer = setTimeout(cancel, timeoutMs > 0 ? Math.min(10_000, timeoutMs) : 10_000);
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    const decoder = new TextDecoder();
+    let text = "";
+    let bytes = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > 65536) {
+        cancel();
+        return "";
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+export async function parseAivoErrorResponse(
+  res: Response, timeoutMs = 10_000, signal?: AbortSignal,
+): Promise<AivoApiError> {
   const status = res.status;
   const requestId = res.headers.get("x-air-request-id");
   const headerResetAt = res.headers.get("x-air-reset-at");
@@ -159,7 +191,7 @@ export async function parseAivoErrorResponse(res: Response): Promise<AivoApiErro
   let bodyResetAt: string | null = null;
 
   try {
-    const text = await res.text();
+    const text = await readErrorBody(res, timeoutMs, signal);
     if (text) {
       const parsed = JSON.parse(text) as Record<string, unknown>;
       const errObj =

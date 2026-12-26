@@ -11,21 +11,31 @@ export function killProcessTree(
 ): void {
   const signal = options.signal ?? "SIGKILL";
   const pid = child.pid;
+  const killDirect = () => {
+    try {
+      child.kill?.(signal);
+    } catch {
+      /* already exited */
+    }
+  };
 
   if (typeof pid === "number" && pid > 0) {
     if (process.platform === "win32") {
       try {
         if (options.sync) {
-          spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          const result = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
             stdio: "ignore",
             windowsHide: true,
+            timeout: 5000,
           });
+          if (result.status !== 0) killDirect();
         } else {
           const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
             stdio: "ignore",
             windowsHide: true,
           });
-          killer.on("error", () => {});
+          killer.once("error", killDirect);
+          killer.once("exit", (code) => { if (code !== 0) killDirect(); });
           killer.unref();
         }
         return;
@@ -42,11 +52,7 @@ export function killProcessTree(
     }
   }
 
-  try {
-    child.kill?.(signal);
-  } catch {
-    /* already exited */
-  }
+  killDirect();
 }
 
 /** Quotes an argument safely for POSIX `/bin/sh`. */

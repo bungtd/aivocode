@@ -11,6 +11,7 @@ import { writeFileAtomic } from "./fs-util.js";
 import { isPathInside, policyRealPath } from "./path-utils.js";
 import { quotePowerShellLiteral } from "./shared/process-tree.js";
 import { WINDOWS_SANDBOX_HELPER_SCRIPT } from "./win-sandbox-helper.js";
+import { buildChildEnv } from "./env-utils.js";
 
 export type SandboxMode = "workspace" | "read-only" | "danger-full-access";
 export type NetworkAccess = "allow" | "deny";
@@ -89,6 +90,8 @@ function hasWindowsAppContainer(): boolean {
         timeout: 30_000,
         encoding: "utf8",
         windowsHide: true,
+        env: buildChildEnv(),
+        cwd: probeDir,
       },
     );
     windowsAppContainerAvailable =
@@ -180,8 +183,7 @@ function sensitiveUserDirs(workspaceRoot: string, workdir: string): string[] {
     (dir) =>
       existsSync(dir) &&
       !isPathInside(dir, workspaceRoot) &&
-      !isPathInside(dir, workdir) &&
-      !isPathInside(workspaceRoot, dir),
+      !isPathInside(dir, workdir),
   );
 }
 
@@ -224,6 +226,9 @@ function macSandboxProfile(opts: ShellSandboxOptions, workdir: string): string {
     "(allow file-read-metadata)",
     "(allow ipc-posix-shm)",
     `(allow file-write* ${writeRules})`,
+    ...(deniedReads.length > 0 ? [`(deny file-write* ${deniedReads.join(" ")})`] : []),
+    ...(opts.mode === "read-only"
+      ? [`(deny file-write* (subpath ${quoteSbplPath(policyRealPath(opts.cwd))}))`] : []),
     ...(opts.network === "allow" ? ["(allow network*)"] : []),
   ].join("\n");
 }
@@ -238,6 +243,10 @@ export function buildBwrapArgs(
     "--tmpfs",
     dir,
   ]);
+  // A private /tmp hides temporary checkouts and Git worktrees. Re-expose only the
+  // requested directories, with the same read-only policy as the root mount.
+  const underTemp = (dir: string) => ["/tmp", "/var/tmp"].some((root) =>
+    policyRealPath(dir).startsWith(root + "/"));
   const workspaceBinds =
     opts.mode === "workspace"
       ? [...new Set([opts.cwd, workdir, ...existingWritableCaches()])].flatMap((dir) => [
@@ -245,7 +254,9 @@ export function buildBwrapArgs(
           dir,
           dir,
         ])
-      : [];
+      : [...new Set([opts.cwd, workdir])].filter(underTemp).flatMap((dir) => [
+          "--ro-bind", dir, dir,
+        ]);
 
   return [
     "--die-with-parent",
@@ -264,8 +275,9 @@ export function buildBwrapArgs(
     "--tmpfs",
     "/tmp",
     ...(existsSync("/var/tmp") ? ["--tmpfs", "/var/tmp"] : []),
-    ...sensitiveOverlays,
     ...workspaceBinds,
+    // Mask credentials last, even when a checkout includes the home directory.
+    ...sensitiveOverlays,
     "--chdir",
     workdir,
     "--",

@@ -1,10 +1,12 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, rmSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 import type { AivoWire } from "./config.js";
 import type { ChatMessage } from "./protocol.js";
 import { writeFileAtomic } from "./fs-util.js";
+import { sameWorkspace } from "./path-utils.js";
+import { lockTranscript, SessionConflictError } from "./session-lock.js";
 
 export interface AivoSession {
   id: string;
@@ -42,53 +44,64 @@ function safeCostMicroString(val: unknown): string {
   return /^\d+$/.test(str) ? str : "0";
 }
 
-function readSessionSummaryFromFile(filePath: string): { firstLine: string; messageCount: number } | null {
-  let fd: number | null = null;
+/** New JSONL sessions carry a count and byte length. Old or appended files still work. */
+function readSessionSummaryFromFile(filePath: string, cwd?: string): {
+  meta: Record<string, unknown>;
+  messageCount: number;
+} | null {
+  const fd = openSync(filePath, "r");
   try {
-    fd = openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    let firstLine = "";
-    let foundFirstLine = false;
-    let nonEmptyLines = 0;
-    let currentLineHasContent = false;
-    let bytesRead = 0;
-    while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
-      if (!foundFirstLine) {
-        const nlIdx = buf.indexOf(0x0a, 0);
-        if (nlIdx !== -1 && nlIdx < bytesRead) {
-          firstLine += buf.subarray(0, nlIdx).toString("utf8");
-          foundFirstLine = true;
-        } else {
-          // Guard against corrupt multi-MB first line without newline.
-          if (firstLine.length < 64 * 1024) {
-            firstLine += buf.subarray(0, bytesRead).toString("utf8");
-          }
-        }
+    let buffer = Buffer.allocUnsafe(4096);
+    let size = 0;
+    let newline = -1;
+    while (newline < 0) {
+      if (size === buffer.length) {
+        if (size >= 64 * 1024) return null;
+        const larger = Buffer.allocUnsafe(64 * 1024);
+        buffer.copy(larger);
+        buffer = larger;
       }
-      for (let i = 0; i < bytesRead; i++) {
-        const b = buf[i]!;
+      const read = readSync(fd, buffer, size, buffer.length - size, null);
+      if (!read) break;
+      newline = buffer.subarray(0, size + read).indexOf(0x0a, size);
+      size += read;
+    }
+    if (!size) return null;
+    let meta: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(buffer.toString("utf8", 0, newline < 0 ? size : newline));
+      if (parsed && typeof parsed === "object") meta = parsed as Record<string, unknown>;
+    } catch {
+      // Preserve the ability to list damaged legacy sessions for manual recovery.
+    }
+    if (cwd && (typeof meta.cwd !== "string" || !sameWorkspace(cwd, meta.cwd))) return null;
+    if (newline < 0) return { meta, messageCount: 0 };
+    const count = meta.messageCount;
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0 &&
+        meta.transcriptBytes === fstatSync(fd).size - newline - 1) {
+      return { meta, messageCount: count };
+    }
+
+    let messageCount = 0;
+    let hasContent = false;
+    let start = newline + 1;
+    do {
+      for (let i = start; i < size; i++) {
+        const b = buffer[i]!;
         if (b === 0x0a) {
-          if (currentLineHasContent) nonEmptyLines++;
-          currentLineHasContent = false;
+          if (hasContent) messageCount++;
+          hasContent = false;
         } else if (b !== 0x0d && b !== 0x20 && b !== 0x09) {
-          currentLineHasContent = true;
+          hasContent = true;
         }
       }
-    }
-    if (currentLineHasContent) nonEmptyLines++;
-    if (nonEmptyLines === 0) return null;
-    return {
-      firstLine: firstLine.replace(/\r$/, "").trim(),
-      messageCount: Math.max(0, nonEmptyLines - 1),
-    };
+      start = 0;
+      if (buffer.length < 64 * 1024) buffer = Buffer.allocUnsafe(64 * 1024);
+      size = readSync(fd, buffer, 0, buffer.length, null);
+    } while (size > 0);
+    return { meta, messageCount: messageCount + Number(hasContent) };
   } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
+    closeSync(fd);
   }
 }
 
@@ -107,7 +120,7 @@ export interface SessionSearchHit {
 export function countUserTurns(messages: readonly ChatMessage[]): number {
   let count = 0;
   for (const m of messages) {
-    if (m.role === "user") count++;
+    if (m.role === "user" && !m.synthetic) count++;
   }
   return count;
 }
@@ -133,7 +146,7 @@ export function sliceMessagesToUserTurn(
   let seenUserTurns = 0;
   let cutIndex = messages.length;
   for (let i = 0; i < messages.length; i++) {
-    if (messages[i]!.role === "user") {
+    if (messages[i]!.role === "user" && !messages[i]!.synthetic) {
       seenUserTurns++;
       if (seenUserTurns > target) {
         cutIndex = i;
@@ -157,7 +170,9 @@ export function truncateMessagesByUserTurns(
     return { kept: messages.map(cloneChatMessage), droppedCount: 0, droppedTurns: 0 };
   }
   const keepTurns = totalTurns - drop;
-  const kept = keepTurns <= 0 ? [] : sliceMessagesToUserTurn(messages, keepTurns);
+  const kept = keepTurns <= 0
+    ? messages.slice(0, messages.findIndex((m) => m.role === "user" && !m.synthetic)).map(cloneChatMessage)
+    : sliceMessagesToUserTurn(messages, keepTurns);
   return {
     kept,
     droppedCount: Math.max(0, messages.length - kept.length),
@@ -165,8 +180,15 @@ export function truncateMessagesByUserTurns(
   };
 }
 
+// Keep revision data outside the transcript so it cannot be supplied by a session file.
+const revisions = new WeakMap<AivoSession, string>();
+function revision(stat: BigIntStats | undefined): string | undefined {
+  return stat && [stat.dev, stat.ino, stat.mtimeNs, stat.size].join(":");
+}
+
 export class SessionStore {
   readonly dir: string;
+  private readonly active = new WeakSet<AivoSession>();
 
   constructor(dir: string = defaultSessionsDir()) {
     this.dir = dir;
@@ -197,21 +219,59 @@ export class SessionStore {
   }
 
   private filePath(id: string): string {
-    const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "");
-    if (!safeId) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
       throw new Error(`Invalid session ID: ${JSON.stringify(id)}`);
     }
-    return join(this.dir, `${safeId}.jsonl`);
+    return join(this.dir, `${id}.jsonl`);
+  }
+
+  private checkRevision(session: AivoSession, path: string): void {
+    if (revision(statSync(path, { bigint: true, throwIfNoEntry: false })) !== revisions.get(session)) {
+      throw new SessionConflictError("session_changed");
+    }
+  }
+
+  acquireSession(session: AivoSession): () => void {
+    const path = this.filePath(session.id);
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const unlock = lockTranscript(path);
+    try {
+      this.checkRevision(session, path);
+    } catch (err) {
+      unlock();
+      throw err;
+    }
+    this.active.add(session);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.active.delete(session);
+      unlock();
+    };
+  }
+
+  isActive(session: AivoSession): boolean {
+    return this.active.has(session);
   }
 
   saveSession(session: AivoSession): void {
-    session.updatedAt = new Date().toISOString();
-    const { messages, ...meta } = session;
-    const lines = [
-      JSON.stringify({ type: "meta", ...meta }),
-      ...messages.map((m) => JSON.stringify({ type: "message", message: m })),
-    ];
-    writeFileAtomic(this.filePath(session.id), lines.join("\n") + "\n", 0o600);
+    const path = this.filePath(session.id);
+    const release = this.active.has(session) ? undefined : this.acquireSession(session);
+    try {
+      if (!release) this.checkRevision(session, path);
+      const updatedAt = new Date().toISOString();
+      const { messages, ...meta } = session;
+      const transcript = messages.map((message) => JSON.stringify({ type: "message", message }) + "\n").join("");
+      const header = JSON.stringify({
+        type: "meta", ...meta, updatedAt, messageCount: messages.length, transcriptBytes: Buffer.byteLength(transcript),
+      });
+      writeFileAtomic(path, header + "\n" + transcript, 0o600);
+      revisions.set(session, revision(statSync(path, { bigint: true }))!);
+      session.updatedAt = updatedAt;
+    } finally {
+      release?.();
+    }
   }
 
   loadSession(id: string): AivoSession | null {
@@ -223,9 +283,15 @@ export class SessionStore {
     }
     if (!existsSync(path)) return null;
     try {
-      const lines = readFileSync(path, "utf8")
-        .split(/\r?\n/)
-        .filter((l) => l.trim().length > 0);
+      const fd = openSync(path, "r");
+      let lines: string[];
+      let version: string;
+      try {
+        version = revision(fstatSync(fd, { bigint: true }))!;
+        lines = readFileSync(fd, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
+      } finally {
+        closeSync(fd);
+      }
       if (lines.length === 0) return null;
 
       // Tolerate a truncated/corrupt metadata line instead of discarding the whole session.
@@ -247,8 +313,8 @@ export class SessionStore {
           // Skip a single corrupt message line; keep the rest of the session usable.
         }
       }
-      return {
-        id: String(meta.id ?? id),
+      const session: AivoSession = {
+        id,
         createdAt: String(meta.createdAt ?? new Date().toISOString()),
         updatedAt: String(meta.updatedAt ?? new Date().toISOString()),
         model: String(meta.model ?? "deepseek-v4.1-flash"),
@@ -262,6 +328,8 @@ export class SessionStore {
         totalCostMicro: safeCostMicroString(meta.totalCostMicro),
         messages,
       };
+      revisions.set(session, version);
+      return session;
     } catch {
       return null;
     }
@@ -298,30 +366,27 @@ export class SessionStore {
     }
     if (!existsSync(path)) return false;
     try {
-      rmSync(path, { force: true });
+      const unlock = lockTranscript(path);
+      try { rmSync(path, { force: true }); }
+      finally { unlock(); }
       return true;
     } catch {
       return false;
     }
   }
 
-  listSessions(limit: number = 25): Array<Omit<AivoSession, "messages"> & { messageCount: number }> {
+  listSessions(limit: number = 25, cwd?: string): Array<Omit<AivoSession, "messages"> & { messageCount: number }> {
     if (!existsSync(this.dir)) return [];
     const files = readdirSync(this.dir).filter((f) => f.endsWith(".jsonl"));
     const items: Array<Omit<AivoSession, "messages"> & { messageCount: number }> = [];
     for (const f of files) {
       const id = f.replace(/\.jsonl$/, "");
       try {
-        const summary = readSessionSummaryFromFile(join(this.dir, f));
+        const summary = readSessionSummaryFromFile(join(this.dir, f), cwd);
         if (!summary) continue;
-        let meta: Record<string, unknown> = {};
-        try {
-          meta = JSON.parse(summary.firstLine) as Record<string, unknown>;
-        } catch {
-          meta = {};
-        }
+        const { meta } = summary;
         items.push({
-          id: String(meta.id ?? id),
+          id,
           createdAt: String(meta.createdAt ?? ""),
           updatedAt: String(meta.updatedAt ?? ""),
           model: String(meta.model ?? "deepseek-v4.1-flash"),
@@ -359,7 +424,6 @@ export class SessionStore {
     if (!clean || !existsSync(this.dir)) return [];
     const limit = Math.max(1, options.limit ?? 15);
     const terms = clean.split(/\s+/).filter(Boolean);
-    const filterCwd = options.cwd ? options.cwd.toLowerCase() : null;
     const files = readdirSync(this.dir).filter((f) => f.endsWith(".jsonl"));
     const hits: SessionSearchHit[] = [];
 
@@ -367,7 +431,7 @@ export class SessionStore {
       const id = f.replace(/\.jsonl$/, "");
       const session = this.loadSession(id);
       if (!session) continue;
-      if (filterCwd && session.cwd.toLowerCase() !== filterCwd) continue;
+      if (options.cwd && !sameWorkspace(options.cwd, session.cwd)) continue;
 
       let matchCount = 0;
       let snippet = "";

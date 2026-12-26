@@ -32,3 +32,9 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm test
       - run: pnpm run build
+      - name: Exercise compiled CLI against a local gateway
+        if: matrix.node != 22
+        run: node scripts/eval.mjs
+      - name: Install offline, exercise both launchers and run the CLI suite
+        if: matrix.node == 22
+        run: npm run check:package

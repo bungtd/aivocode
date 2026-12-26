@@ -3,6 +3,33 @@
 All notable changes to AivoCode (`aivocode` / `aivo`) are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [1.7.0] — 2026-12-26
+
+### Added
+- Run `doctor --offline --self-test --json` against disposable workspaces. Discover a custom Chromium binary with `AIVO_BROWSER_PATH`.
+- Inspect the live catalog and account with `models --json` and `status --json`. Enable an explicit secondary protocol with `--fallback-wire`.
+- Validate local schema references, nested and conditional constraints, Unicode lengths and distinct items before accepting structured answers.
+- Exercise the packed CLI with `npm run check:package` and 20 scripted end-to-end scenarios.
+- Repeatable `--verify <command>` checks for `run`, `-p` and `workflow`, with bounded repairs, JSON and JSONL evidence, and explicit failure exit codes.
+- Preview `/undo`, `/redo` and `/rewind` with `--dry-run` or `--diff`. Detect changes made outside the agent before restoring a checkpoint.
+- Exercise the compiled CLI with `npm run eval` and a local scripted gateway. Measure session listing separately with `node scripts/bench-sessions.mjs` after building.
+
+### Fixed
+- Preserve late token counts and split UTF-8 input. Avoid appending a second answer after visible partial output.
+- Protect concurrent sessions and stale transcripts. Reject unsupported schema assertions before contacting the gateway.
+- Track language servers during startup, cancel pending initialization on restart, and wait for their pipes to close on shutdown.
+- Preserve native process exit codes in Windows AppContainer, keep read-only checkouts under Linux temporary paths visible, and mask private home folders after mounting a workspace.
+- Reject ambiguous, incomplete or stale patches. Validate all destinations before applying an edit, roll back earlier writes on failure, and report diffs for every affected file.
+- Preserve editor changes and notebook extension data. Reject unsupported cells before rewriting a notebook.
+- Reject incomplete tool streams across the three wire formats. Share task limits across delegates, review, schema corrections and verification repairs. Stop repeated identical failures and respect cancellation.
+- Keep Git merges out of the primary staging area. Preserve conflicting worktrees, expose their paths and mark the result incomplete.
+- Select sessions from the active workspace, preserve redo after read-only prompts, and read message counts from new session headers with a legacy fallback.
+- Keep metrics separate from machine-readable stdout. Validate the final workflow stage and accept scalar JSON values.
+- Load help and version information without starting the agent runtime. Keep foreground retry timers alive until the next request or cancellation.
+- Wait for background job handles on CLI shutdown. Prevent late events from overwriting stopped jobs and preserve unrelated files in the job directory.
+
 ## [1.6.1] — 2026-12-15
 
 Accurate Live Model Capabilities, Context Window & Max Output Parsing, Plus Faster 3-OS CI Matrix.

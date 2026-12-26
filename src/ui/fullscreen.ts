@@ -19,6 +19,7 @@ import {
   type KeyInspectStatus,
 } from "../aivokey-client.js";
 import { walkWorkspaceFiles } from "../tools/index.js";
+import { toolDiffs, type ToolExecutionResult } from "../tools/specs.js";
 import { buildSystemPrompt, estimateConversationTokens } from "../context.js";
 import type {
   AivoAgent,
@@ -713,7 +714,7 @@ export async function startFullScreenTui(
       name: string,
       _output: string,
       isError?: boolean,
-      details?: { durationMs?: number; summary?: string; diff?: { filePath: string; before: string; after: string } },
+      details?: ToolExecutionResult,
       args?: Record<string, unknown>,
     ) => {
       if (streamingToolProgressLineIdx !== null) {
@@ -731,13 +732,8 @@ export async function startFullScreenTui(
         summary: details?.summary,
       });
       transcriptLines.push(card);
-      if (!isError && details?.diff) {
-        const diffLines = renderUnifiedDiff(
-          details.diff.filePath,
-          details.diff.before,
-          details.diff.after,
-          2,
-        ).split("\n");
+      for (const diff of isError ? [] : toolDiffs(details)) {
+        const diffLines = renderUnifiedDiff(diff.filePath, diff.before, diff.after, 2).split("\n");
         transcriptLines.push(...diffLines);
       }
       if (!isError && name === "todo_write") {
@@ -1289,7 +1285,7 @@ export async function startFullScreenTui(
     } catch {
       /* a read-only home must not block the switcher */
     }
-    const list = agent.sessionStore.listSessions(50);
+    const list = agent.sessionStore.listSessions(50, agent.config.cwd);
     if (list.length === 0) {
       notice = "No saved sessions yet — this is the first one.";
       render();

@@ -282,6 +282,8 @@ export class PluginRuntime {
       globalPluginsDir?: string;
       /** Override subprocess per-call timeout in milliseconds (default 30_000). */
       callTimeoutMs?: number;
+      /** Separate budget for cold start and importing the entry point. */
+      startupTimeoutMs?: number;
     },
   ) {}
 
@@ -517,6 +519,7 @@ export class PluginRuntime {
         capabilities: manifest.capabilities,
         allowedEnv: manifest.env ?? [],
         callTimeoutMs: this.opts.callTimeoutMs,
+        startupTimeoutMs: this.opts.startupTimeoutMs,
         onLog: (message) => this.opts.onNotice?.(`[plugin:${manifest.name}] ${message}`),
       });
       try {

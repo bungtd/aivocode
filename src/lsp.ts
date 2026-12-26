@@ -257,6 +257,7 @@ class LspClient {
   error: string | undefined;
 
   private child: ChildProcess | null = null;
+  closed: Promise<void> = Promise.resolve();
   private buffer = Buffer.alloc(0);
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
@@ -306,6 +307,10 @@ class LspClient {
       detached: process.platform !== "win32",
     });
     this.child.unref?.();
+    const processHandle = this.child;
+    this.closed = new Promise<void>((resolveClose) => {
+      processHandle.once("close", () => resolveClose());
+    });
 
     this.child.stdin?.on("error", () => {
       // EPIPE during shutdown is expected; avoid an unhandled stream error.
@@ -315,6 +320,7 @@ class LspClient {
       this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-4_000);
     });
     this.child.on("error", (err) => {
+      if (this.disposed) return;
       const lspErr = new LspError(`LSP process error: ${err.message}`);
       this.fail(lspErr);
       this.onCrash?.(lspErr.message);
@@ -736,7 +742,7 @@ class LspClient {
     }
     const child = this.child;
     this.child = null;
-    if (child) {
+    if (child && child.exitCode === null && child.signalCode === null) {
       killProcessTree(child, { sync: true });
     }
   }
@@ -802,6 +808,8 @@ export class LspManager {
   private readonly extensions = new Map<string, string>();
   private readonly statuses = new Map<string, LspServerStatus>();
   private initialized = false;
+  private disposed = false;
+  private readonly closing = new Set<Promise<void>>();
 
   constructor(
     private readonly opts: {
@@ -895,6 +903,7 @@ export class LspManager {
   }
 
   private async startOrGetClient(serverName: string): Promise<LspClient> {
+    if (this.disposed) throw new LspError("LSP manager disposed");
     const existing = this.clients.get(serverName);
     if (existing) {
       if (existing.state === "error") {
@@ -916,25 +925,30 @@ export class LspManager {
       }
     });
     if (status) status.state = "starting";
+    // Track the child before awaiting initialization. A cancelled start must
+    // never re-register itself after disposal or replace a newer server.
+    this.clients.set(serverName, client);
 
     const startPromise = (async () => {
       try {
         await client.start();
-        this.clients.set(serverName, client);
+        if (this.clients.get(serverName) !== client) throw new LspError(`LSP server '${serverName}' disposed`);
         if (status) {
           status.state = "ready";
           status.error = undefined;
         }
         return client;
       } catch (err) {
-        client.dispose();
-        if (status) {
-          status.state = "error";
-          status.error = err instanceof Error ? err.message : String(err);
+        if (this.clients.get(serverName) === client) {
+          this.stopClient(serverName);
+          if (status) {
+            status.state = "error";
+            status.error = err instanceof Error ? err.message : String(err);
+          }
         }
         throw err;
       } finally {
-        this.startingClients.delete(serverName);
+        if (this.clients.get(serverName) === client) this.startingClients.delete(serverName);
       }
     })();
 
@@ -1008,19 +1022,41 @@ export class LspManager {
     }
   }
 
+  private stopClient(name: string): void {
+    const client = this.clients.get(name);
+    this.clients.delete(name);
+    this.startingClients.delete(name);
+    if (!client) return;
+    client.dispose();
+    this.closing.add(client.closed);
+    void client.closed.then(() => this.closing.delete(client.closed));
+  }
+
+  private async waitForClose(): Promise<void> {
+    if (!this.closing.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(this.closing),
+        new Promise<void>((resolveWait) => { timer = setTimeout(resolveWait, 5000); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async restart(name?: string): Promise<void> {
     this.ensureConfigured();
     const targets = name ? [name] : [...this.clients.keys()];
     for (const serverName of targets) {
-      const client = this.clients.get(serverName);
-      client?.dispose();
-      this.clients.delete(serverName);
+      this.stopClient(serverName);
       const status = this.statuses.get(serverName);
       if (status) {
         status.state = "idle";
         status.error = undefined;
       }
     }
+    await this.waitForClose();
   }
 
   formatStatus(): string {
@@ -1042,9 +1078,15 @@ export class LspManager {
   }
 
   dispose(): void {
+    this.disposed = true;
     LspManager.activeManagers.delete(this);
-    for (const client of this.clients.values()) client.dispose();
-    this.clients.clear();
+    for (const name of this.clients.keys()) this.stopClient(name);
     this.startingClients.clear();
+  }
+
+  /** Wait for pipe closure and OS handle release before removing a worktree. */
+  async disposeAndWait(): Promise<void> {
+    this.dispose();
+    await this.waitForClose();
   }
 }

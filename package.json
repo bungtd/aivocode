@@ -1,7 +1,7 @@
 {
   "name": "aivocode",
-  "version": "1.6.1",
-  "description": "AivoCode (aivo) v1.6 — AI Coding Studio & Native CLI Coding Agent for AivoKey",
+  "version": "1.7.0",
+  "description": "AivoCode (aivo) — AI Coding Studio & Native CLI Coding Agent for AivoKey",
   "type": "module",
   "homepage": "https://aivokey.dev/cli",
   "license": "MIT",
@@ -16,6 +16,11 @@
   ],
   "files": [
     "dist",
+    "docs/AUDIT-KEANDALAN.md",
+    "docs/AUDIT-LANJUTAN.md",
+    "docs/REGRESI-CLI.json",
+    "docs/BENCHMARK-WINDOWS.json",
+    "docs/github-action-review.yml",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -32,6 +37,8 @@
     "dev": "npm run build && node dist/bin.js",
     "lint": "node scripts/lint.mjs",
     "test": "vitest run",
+    "eval": "npm run build && node scripts/eval.mjs",
+    "check:package": "node scripts/check-package.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check": "npm run lint && npm run typecheck && npm test && npm run build",
     "prepublishOnly": "npm run check"

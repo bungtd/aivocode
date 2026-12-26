@@ -8,6 +8,8 @@
  */
 import type { ToolExecutionResult } from "./tools/index.js";
 import type { TodoItem } from "./tools/index.js";
+import type { Verification } from "./cli/completion.js";
+import type { WireFallback } from "./protocol.js";
 
 export const EVENT_STREAM_VERSION = 1;
 
@@ -16,6 +18,8 @@ export type AgentStreamEvent =
   | { type: "reasoning"; text: string }
   | { type: "text"; text: string }
   | { type: "tool_start"; name: string; args: Record<string, unknown> }
+  | { type: "verification_start"; command: string; attempt: number }
+  | ({ type: "verification_end" } & Verification)
   | {
       type: "tool_progress";
       name: string;
@@ -31,6 +35,7 @@ export type AgentStreamEvent =
       summary?: string;
       durationMs?: number;
       diff?: { filePath: string; before: string; after: string };
+      diffs?: ToolExecutionResult["diffs"];
     }
   | { type: "todo"; todos: Array<{ id: string; content: string; status: string }> }
   | { type: "notice"; message: string; level: "info" | "warning" | "error" }
@@ -63,6 +68,10 @@ export type AgentStreamEvent =
       cacheSavedMicro: string;
       elapsedMs: number;
       structuredOutput?: unknown;
+      verification?: Verification[];
+      wireFallbacks?: WireFallback[];
+      incomplete?: boolean;
+      unmergedWorktrees?: { path: string; branch?: string; files: string[] }[];
     }
   | { type: "error"; message: string; code?: string; errors?: string[] };
 
@@ -101,6 +110,7 @@ export function toolEndEvent(
     isError,
     summary: details?.summary,
     durationMs: details?.durationMs,
+    ...(details?.diffs && details.diffs.length > 1 ? { diffs: details.diffs } : {}),
     diff: details?.diff
       ? {
           filePath: details.diff.filePath,

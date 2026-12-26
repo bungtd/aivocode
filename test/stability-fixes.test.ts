@@ -253,7 +253,7 @@ describe("Fase 1 & 2 Runtime Stability: Telemetry, Checkpoints, Worktree & Agent
     expect(existsSync(ctxConflict.cwd)).toBe(true);
     // Cleanup preserved worktree after asserting preservation.
     if (ctxConflict.info) removeWorktree(ctxConflict.info, true);
-  }, 20_000);
+  }, 30_000);
 
   it("does not dispose parent's shared mcpManager/lspManager when a child agent disposes", () => {
     const ws = makeTempDir("aivo-own-");

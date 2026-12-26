@@ -1,11 +1,19 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { homedir } from "node:os";
 import { writeFileAtomic } from "./fs-util.js";
 
-export interface FileSnapshot {
-  existed: boolean;
-  content: Buffer | null;
+import { asText, captureFile, commitFiles, fingerprint, RollbackError, type FileChange, type FileSnapshot } from "./workspace-files.js";
+export type { FileSnapshot } from "./workspace-files.js";
+
+export interface RestorePreview {
+  turnIds: string[];
+  files: {
+    path: string;
+    action: "create" | "delete" | "update" | "unchanged";
+    conflict: boolean;
+    diff?: { before: string; after: string };
+  }[];
 }
 
 export interface TurnCheckpoint {
@@ -44,7 +52,24 @@ export interface CheckpointManagerOptions {
 interface PersistedSnapshot {
   turnId: string;
   createdAt: number;
-  files: Array<{ path: string; existed: boolean; content: string | null }>;
+  files: Array<{ path: string; existed: boolean; content: string | null; expected?: string; mode?: number; target?: string }>;
+}
+
+function decodeFiles(raw: PersistedSnapshot): Map<string, FileSnapshot> {
+  const files = new Map<string, FileSnapshot>();
+  for (const entry of raw.files) {
+    if (typeof entry.path !== "string" || typeof entry.existed !== "boolean") {
+      throw new Error("Invalid checkpoint file.");
+    }
+    files.set(entry.path, {
+      existed: entry.existed,
+      content: entry.content === null ? null : Buffer.from(entry.content, "base64"),
+      mode: typeof entry.mode === "number" ? entry.mode & 0o777 : undefined,
+      expected: typeof entry.expected === "string" ? entry.expected : undefined,
+      target: typeof entry.target === "string" ? entry.target : undefined,
+    });
+  }
+  return files;
 }
 
 interface PersistedRedo {
@@ -64,7 +89,7 @@ let checkpointCounter = 0;
 
 function nextSequence(): string {
   checkpointCounter++;
-  return `${Date.now().toString(36)}-${checkpointCounter.toString(36)}`;
+  return `${Date.now().toString(36)}-${checkpointCounter.toString(36).padStart(6, "0")}`;
 }
 
 /**
@@ -114,14 +139,7 @@ export class CheckpointManager {
         const raw = readFileSync(path, "utf8");
         const parsed = JSON.parse(raw) as PersistedSnapshot;
         if (!parsed?.turnId || !Array.isArray(parsed.files)) continue;
-        const files = new Map<string, FileSnapshot>();
-        for (const file of parsed.files) {
-          if (typeof file.path !== "string") continue;
-          files.set(file.path, {
-            existed: Boolean(file.existed),
-            content: file.content === null ? null : Buffer.from(file.content, "base64"),
-          });
-        }
+        const files = decodeFiles(parsed);
         const turn: TurnCheckpoint = {
           turnId: parsed.turnId,
           createdAt: Number(parsed.createdAt) || Date.now(),
@@ -148,14 +166,7 @@ export class CheckpointManager {
       if (!Array.isArray(parsed?.turns)) return;
       for (const raw of parsed.turns) {
         if (!raw?.turnId || !Array.isArray(raw.files)) continue;
-        const files = new Map<string, FileSnapshot>();
-        for (const entry of raw.files) {
-          if (typeof entry.path !== "string") continue;
-          files.set(entry.path, {
-            existed: Boolean(entry.existed),
-            content: entry.content === null ? null : Buffer.from(entry.content, "base64"),
-          });
-        }
+        const files = decodeFiles(raw);
         this.redoStack.push({
           turnId: raw.turnId,
           createdAt: Number(raw.createdAt) || Date.now(),
@@ -183,6 +194,9 @@ export class CheckpointManager {
         path,
         existed: snap.existed,
         content: snap.content ? snap.content.toString("base64") : null,
+        expected: snap.expected,
+        target: snap.target,
+        mode: snap.mode,
       })),
     };
   }
@@ -258,127 +272,204 @@ export class CheckpointManager {
     }
   }
 
-  beginTurn(turnId: string = `turn_${nextSequence()}`): void {
+  private clearRedo(): void {
+    if (!this.redoStack.length) return;
+    this.redoStack.length = 0;
+    this.persistRedo();
+  }
+
+  /** A question or failed edit must not destroy the user's redo history. */
+  beginPrompt(): string {
+    return this.beginTurn(undefined, { preserveRedo: true });
+  }
+
+  beginTurn(turnId: string = `turn_${nextSequence()}`, options: { preserveRedo?: boolean } = {}): string {
     const turn: TurnCheckpoint = {
       turnId,
       createdAt: Date.now(),
       files: new Map(),
     };
     this.turns.push(turn);
-    this.redoStack.length = 0;
     this.activeTurn = turn;
-    this.persistRedo();
+    if (!options.preserveRedo) this.clearRedo();
     this.prune();
+    return turnId;
   }
 
   snapshotBeforeWrite(absPath: string): void {
-    if (!this.activeTurn) {
-      this.beginTurn();
-    }
+    if (!this.activeTurn) this.beginTurn();
     const turn = this.activeTurn!;
     if (turn.files.has(absPath)) return;
+    turn.files.set(absPath, captureFile(absPath));
+    this.clearRedo();
+    this.persist(turn);
+    this.prune();
+  }
 
-    if (existsSync(absPath)) {
-      try {
-        const content = readFileSync(absPath);
-        turn.files.set(absPath, { existed: true, content });
-      } catch {
-        // The file exists but its previous content could not be captured. Never record this
-        // as "did not exist" because undo would then DELETE a file we failed to read.
-        turn.files.set(absPath, { existed: true, content: null });
+  /** Persist the preimages as a batch before the first rename, including the expected postimages. */
+  commitEdits(edits: FileChange[]): void {
+    const changes = edits.filter(({ before, after }) => fingerprint(before) !== fingerprint(after));
+    if (changes.length === 0) return;
+    if (!this.activeTurn) this.beginPrompt();
+    const turn = this.activeTurn!;
+    const previous = turn.files;
+    const next = new Map(previous);
+    for (const { path, before, after } of changes) {
+      const original = previous.get(path);
+      if (original?.expected && original.expected !== fingerprint(before)) {
+        throw new Error(`File changed outside this edit turn: ${path}. Start a new turn before replacing it.`);
       }
-    } else {
-      turn.files.set(absPath, { existed: false, content: null });
+      next.set(path, { ...(original ?? before), expected: fingerprint(after) });
+    }
+    turn.files = next;
+    this.persist(turn);
+    try {
+      commitFiles(changes);
+    } catch (err) {
+      // Keep recovery data when even the rollback failed.
+      if (err instanceof RollbackError) {
+        this.clearRedo();
+      } else {
+        turn.files = previous;
+        if (previous.size) this.persist(turn);
+        else this.removePersisted(turn);
+      }
+      throw err;
+    }
+    this.clearRedo();
+    this.prune();
+  }
+
+  /** Record only primary workspace paths after a successful merge. */
+  recordAppliedFiles(originals: Map<string, FileSnapshot>): void {
+    if (!originals.size) return;
+    if (!this.activeTurn) this.beginTurn();
+    this.clearRedo();
+    const turn = this.activeTurn!;
+    for (const [path, before] of originals) {
+      const original = turn.files.get(path) ?? before;
+      let expected: string;
+      try {
+        expected = fingerprint(captureFile(path));
+      } catch {
+        // Preserve the preimage and require explicit confirmation for an unverified restore.
+        expected = "unknown";
+      }
+      turn.files.set(path, { ...original, expected });
     }
     this.persist(turn);
     this.prune();
   }
 
-  private captureCurrentStateForTurn(turn: TurnCheckpoint): TurnCheckpoint {
-    const inverse: TurnCheckpoint = {
-      turnId: turn.turnId,
-      createdAt: Date.now(),
-      files: new Map(),
-    };
-    for (const absPath of turn.files.keys()) {
-      if (existsSync(absPath)) {
-        try {
-          inverse.files.set(absPath, { existed: true, content: readFileSync(absPath) });
-        } catch {
-          inverse.files.set(absPath, { existed: true, content: null });
+  /** Record the result of a successful edit performed by an external writer. */
+  finishWrite(absPath: string): void {
+    const snap = this.activeTurn?.files.get(absPath);
+    if (!snap || !this.activeTurn) return;
+    snap.expected = fingerprint(captureFile(absPath));
+    this.persist(this.activeTurn);
+  }
+
+  private selectTurns(target: number | string, redo: boolean): TurnCheckpoint[] {
+    if (redo) return this.redoStack.slice(-1);
+    const turns = this.turns.filter((turn) => turn.files.size > 0);
+    if (typeof target === "string") {
+      const index = turns.findIndex((turn) => turn.turnId === target.trim());
+      return index < 0 ? [] : turns.slice(index).reverse();
+    }
+    if (!Number.isSafeInteger(target) || target < 1) return [];
+    return turns.slice(-target).reverse();
+  }
+
+  /** Simulate the whole rewind, including repeated edits to one path, before touching any file. */
+  private planRestore(target: number | string, redo: boolean) {
+    const selected = this.selectTurns(target, redo);
+    const changes = new Map<string, FileChange>();
+    const inverses: TurnCheckpoint[] = [];
+    const conflicts = new Set<string>();
+    for (const turn of selected) {
+      const inverse: TurnCheckpoint = { turnId: turn.turnId, createdAt: turn.createdAt, files: new Map() };
+      for (const [path, snap] of turn.files) {
+        const change = changes.get(path);
+        const current = change?.after ?? captureFile(path);
+        if (snap.target && snap.target !== current.target) {
+          throw new Error(`Checkpoint path now resolves to a different location: ${path}`);
         }
-      } else {
-        inverse.files.set(absPath, { existed: false, content: null });
+        const after = { ...snap, target: current.target };
+        // Old checkpoints predate permission tracking.
+        if (after.existed) after.mode ??= current.mode ?? (process.platform === "win32" ? 0o666 : 0o600);
+        if (snap.expected && snap.expected !== fingerprint(current)) conflicts.add(path);
+        inverse.files.set(path, { ...current, expected: fingerprint(after) });
+        changes.set(path, { path, before: change?.before ?? current, after });
       }
+      inverses.push(inverse);
     }
-    return inverse;
+    const files = [...changes.values()];
+    const preview: RestorePreview = {
+      turnIds: selected.map((t) => t.turnId),
+      files: files.map(({ path, before, after }) => ({
+        path,
+        action: fingerprint(before) === fingerprint(after) ? "unchanged" :
+          !before.existed ? "create" : !after.existed ? "delete" : "update",
+        conflict: conflicts.has(path),
+      })),
+    };
+    return { preview, selected, inverses, files };
   }
 
-  private applySnapshotMap(files: Map<string, FileSnapshot>): string[] {
-    const restoredFiles: string[] = [];
-    for (const [absPath, snap] of files.entries()) {
-      if (snap.existed && snap.content !== null) {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, snap.content);
-        restoredFiles.push(absPath);
-      } else if (!snap.existed && existsSync(absPath)) {
-        rmSync(absPath, { force: true });
-        restoredFiles.push(absPath);
-      }
-    }
-    return restoredFiles;
-  }
-
-  undoLastTurn(): UndoResult {
-    while (this.turns.length > 0) {
-      const turn = this.turns.pop()!;
-      if (this.activeTurn === turn) {
-        this.activeTurn = this.turns[this.turns.length - 1] ?? null;
-      }
-      if (turn.files.size === 0) {
-        this.removePersisted(turn);
-        continue;
-      }
-
-      const redoTurn = this.captureCurrentStateForTurn(turn);
-      let restoredFiles: string[];
+  previewRestore(target: number | string = 1, redo = false, includeDiffs = false): RestorePreview {
+    const { preview, files } = this.planRestore(target, redo);
+    if (!includeDiffs) return preview;
+    // Opt in to showing source. Bound the text sent to the terminal and skip binary data.
+    let remaining = 8;
+    for (const [i, { path, before, after }] of files.entries()) {
+      const item = preview.files[i]!;
+      if (remaining === 0) break;
+      if (item.action === "unchanged" ||
+          (before.content?.length ?? 0) + (after.content?.length ?? 0) > 128 * 1024) continue;
       try {
-        restoredFiles = this.applySnapshotMap(turn.files);
-      } catch (err) {
-        // Restore stack entry if disk restoration failed so undo history isn't lost.
-        this.turns.push(turn);
-        throw err;
+        item.diff = { before: asText(before, path) ?? "", after: asText(after, path) ?? "" };
+        remaining--;
+      } catch {
+        // A binary checkpoint is still restorable and listed by name.
       }
-      this.redoStack.push(redoTurn);
-      this.removePersisted(turn);
-      // Redo state lives only in redo.json; persisting it as a turn-* file would
-      // make it look undoable again after a restart.
-      this.persistRedo();
-      return { turnId: turn.turnId, restoredFiles };
     }
-    return { turnId: null, restoredFiles: [] };
+    return preview;
   }
 
-  redoLastUndo(): UndoResult {
-    const redoTurn = this.redoStack.pop();
-    if (!redoTurn) {
-      return { turnId: null, restoredFiles: [] };
+  private restore(target: number | string, redo: boolean, force: boolean): RewindResult {
+    const { preview, selected, inverses, files } = this.planRestore(target, redo);
+    const conflicts = preview.files.filter((f) => f.conflict);
+    if (!force && conflicts.length) {
+      throw new Error(`Restore blocked. Files changed since the checkpoint: ${conflicts.map((f) => f.path).join(", ")}. Review with --dry-run before using --force.`);
     }
-    const undoAgainTurn = this.captureCurrentStateForTurn(redoTurn);
-    let restoredFiles: string[];
-    try {
-      restoredFiles = this.applySnapshotMap(redoTurn.files);
-    } catch (err) {
-      this.redoStack.push(redoTurn);
-      throw err;
+    if (!selected.length) return { turnsRewound: 0, turnIds: [], restoredFiles: [] };
+    commitFiles(files);
+    this.activeTurn = null;
+    if (redo) {
+      this.redoStack.pop();
+      for (const turn of inverses) {
+        this.turns.push(turn);
+        this.persist(turn);
+      }
+    } else {
+      this.redoStack.push(...inverses);
+      this.turns = this.turns.filter((turn) => !selected.includes(turn));
+      for (const turn of selected) this.removePersisted(turn);
     }
-    this.turns.push(undoAgainTurn);
-    this.activeTurn = undoAgainTurn;
-    this.persist(undoAgainTurn);
     this.persistRedo();
-    return { turnId: redoTurn.turnId, restoredFiles };
+    this.prune();
+    return { turnsRewound: selected.length, turnIds: preview.turnIds, restoredFiles: files.map((f) => f.path) };
   }
 
+  undoLastTurn(force = false): UndoResult {
+    const result = this.restore(1, false, force);
+    return { turnId: result.turnIds[0] ?? null, restoredFiles: result.restoredFiles };
+  }
+
+  redoLastUndo(force = false): UndoResult {
+    const result = this.restore(1, true, force);
+    return { turnId: result.turnIds[0] ?? null, restoredFiles: result.restoredFiles };
+  }
   listModifiedFiles(): string[] {
     const all = new Set<string>();
     for (const t of this.turns) {
@@ -408,42 +499,9 @@ export class CheckpointManager {
    * Rewinds multiple turns at once (by step count `N` or back through a specific `turnId`).
    * Each rewound turn is pushed onto `redoStack` so `/redo` remains fully reversible.
    */
-  rewindTurns(countOrTurnId: number | string): RewindResult {
-    const nonEmpty = this.turns.filter((t) => t.files.size > 0);
-    if (nonEmpty.length === 0) {
-      return { turnsRewound: 0, turnIds: [], restoredFiles: [] };
-    }
-
-    let steps = 0;
-    if (typeof countOrTurnId === "number") {
-      if (!Number.isFinite(countOrTurnId) || countOrTurnId < 1) {
-        return { turnsRewound: 0, turnIds: [], restoredFiles: [] };
-      }
-      steps = Math.min(Math.trunc(countOrTurnId), nonEmpty.length);
-    } else {
-      const target = countOrTurnId.trim();
-      const idx = nonEmpty.findIndex((t) => t.turnId === target);
-      if (idx === -1) {
-        return { turnsRewound: 0, turnIds: [], restoredFiles: [] };
-      }
-      steps = nonEmpty.length - idx;
-    }
-
-    const turnIds: string[] = [];
-    const restoredSet = new Set<string>();
-    for (let i = 0; i < steps; i++) {
-      const res = this.undoLastTurn();
-      if (!res.turnId) break;
-      turnIds.push(res.turnId);
-      for (const f of res.restoredFiles) restoredSet.add(f);
-    }
-    return {
-      turnsRewound: turnIds.length,
-      turnIds,
-      restoredFiles: [...restoredSet],
-    };
+  rewindTurns(countOrTurnId: number | string, force = false): RewindResult {
+    return this.restore(countOrTurnId, false, force);
   }
-
   /** Number of undoable turns still available (persisted turns included). */
   undoCount(): number {
     return this.turns.filter((turn) => turn.files.size > 0).length;

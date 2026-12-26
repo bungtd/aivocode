@@ -447,6 +447,12 @@ export function compactConversation(
 
   const older = messages.slice(0, splitIdx);
   const recent = messages.slice(splitIdx).map((m) => compactSingleMessage(m, 4000, 24_000));
+  // Long tool sequences must keep the actual task (including its local checkpoint ID)
+  // instead of gradually dropping it from a summary of tool names.
+  if (!recent.some((m) => m.role === "user" && !m.synthetic)) {
+    const task = older.findLastIndex((m) => m.role === "user" && !m.synthetic);
+    if (task !== -1) recent.unshift(compactSingleMessage(older.splice(task, 1)[0]!, 4000, 16_000));
+  }
 
   if (older.length === 0) {
     return recent;
@@ -454,8 +460,10 @@ export function compactConversation(
 
   const summaryBullets: string[] = [];
   for (const m of older) {
-    if (m.role === "user") {
+    if (m.role === "user" && !m.synthetic) {
       summaryBullets.push(`- User asked: ${m.content.slice(0, 200).replace(/\s+/g, " ")}`);
+    } else if (m.role === "tool" && m.isError) {
+      summaryBullets.push(`- Failed ${m.toolName ?? "tool"}: ${m.content.slice(0, 200).replace(/\s+/g, " ")}`);
     } else if (m.role === "assistant") {
       if (m.toolCalls && m.toolCalls.length > 0) {
         const names = m.toolCalls.map((t) => t.name).join(", ");
@@ -477,6 +485,7 @@ export function compactConversation(
 
   const summaryMessage: ChatMessage = {
     role: "user",
+    synthetic: true,
     content: `[Compacted Session Summary]\nEarlier turns were compacted to preserve context window:\n${summaryBullets.slice(-25).join("\n")}`,
   };
 

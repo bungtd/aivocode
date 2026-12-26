@@ -241,6 +241,7 @@ describe("Deep Review Round 1 Fixes", () => {
       return new Response(
         new ReadableStream({
           start(c) {
+            c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "ok" } })}\n\n`));
             c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "message_stop" })}\n\n`));
             c.close();
           },

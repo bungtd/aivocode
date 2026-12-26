@@ -132,7 +132,7 @@ describe("Persistent background jobs", () => {
     const job = first.startJob({ command: sleepCommand, cwd: dir });
     first.persistNow?.(job);
     await new Promise((resolve) => setTimeout(resolve, 50));
-    first.stopAll();
+    await first.stopAllAndWait();
     first.dispose();
 
     // Simulate a crash: the on-disk record still says "running".
@@ -151,8 +151,10 @@ describe("Persistent background jobs", () => {
     expect(relaunched).toBeTruthy();
     expect(relaunched!.status).toBe("running");
     expect(relaunched!.logs[0]).toContain("[restart]");
-    second.stopAll();
+    await second.stopAllAndWait();
     second.dispose();
+    expect(relaunched!.status).toBe("killed");
+    expect(() => second.restartJob(job.id)).toThrow("closed");
   }, 30_000);
 
   it("persists status transitions and log lines for non-running jobs", async () => {
@@ -181,23 +183,27 @@ describe("Persistent background jobs", () => {
     }
   }, 30_000);
 
-  it("uses a per-session default directory and prunes old job files", () => {
+  it("uses a per-session default directory and prunes only managed job files", async () => {
     expect(defaultBackgroundJobsDir("ses_abc")).toContain(join("jobs", "ses_abc"));
     const dir = tempDir("aivo-jobs-prune-");
     const store = join(dir, "jobs");
     const manager = new BackgroundJobManager(undefined, { dir: store, maxJobs: 2 });
+    writeFileSync(join(store, "notes.txt"), "preserve this");
+    writeFileSync(join(store, "settings.json"), "{}");
     try {
       for (let i = 0; i < 4; i++) {
         const job = manager.startJob({ command: "echo hi", cwd: dir });
         manager.persistNow?.(job);
       }
     } finally {
-      manager.stopAll();
+      await manager.stopAllAndWait();
       manager.dispose();
     }
     const reloaded = new BackgroundJobManager(undefined, { dir: store, maxJobs: 2 });
     try {
       expect(reloaded.listJobs().length).toBeLessThanOrEqual(2);
+      expect(readFileSync(join(store, "notes.txt"), "utf8")).toBe("preserve this");
+      expect(readFileSync(join(store, "settings.json"), "utf8")).toBe("{}");
     } finally {
       reloaded.stopAll();
       reloaded.dispose();

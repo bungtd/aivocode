@@ -13,6 +13,9 @@ export interface ToolCall {
 
 export interface ChatMessage {
   role: "user" | "assistant" | "tool";
+  /** Local transcript metadata. Never sent as API fields. */
+  turnId?: string;
+  synthetic?: boolean;
   content: string;
   images?: ImageAttachment[];
   reasoning?: string;
@@ -30,11 +33,20 @@ export interface ToolSpec {
   annotations?: { readOnlyHint?: boolean };
 }
 
+export interface WireFallback {
+  model: string;
+  from: AivoWire;
+  to: AivoWire;
+  status: number;
+}
+
 export interface StreamTurnOptions {
   baseUrl: string;
   apiKey: string;
   sessionId: string;
   wire: AivoWire;
+  fallbackWire?: AivoWire;
+  onWireFallback?: (change: WireFallback) => void;
   model: string;
   systemPrompt: string;
   messages: ChatMessage[];
@@ -61,29 +73,74 @@ export interface StreamTurnResult {
   resolvedModel: string | null;
 }
 
-function safeParseJsonObj(raw: string): Record<string, unknown> {
-  if (!raw || !raw.trim()) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
+/** Keep progress linear in the number of streamed bytes, even for very large writes. */
+class StreamingCall {
+  private parts: string[] = [];
+  private prefix = "";
+  private tail = "";
+  private lines = 1;
+  private bytes = 0;
+  input?: string;
+
+  constructor(public id: string, public name: string) {}
+
+  append(chunk: string, progress: StreamTurnOptions["onToolCallProgress"]): void {
+    this.parts.push(chunk);
+    if (!progress) return;
+    this.bytes += Buffer.byteLength(chunk);
+    const splitEscape = this.tail.endsWith("\\") && chunk.startsWith("n");
+    this.lines += (chunk.match(/\\n/g)?.length ?? 0) + Number(splitEscape);
+    this.tail = (this.tail + chunk).slice(-180);
+    if (this.prefix.length < 512) this.prefix += chunk.slice(0, 512 - this.prefix.length);
+    const path = this.prefix.match(/"path"\s*:\s*"([^"]+)"/)?.[1];
+    const target = path ? `${this.name}(${path})` : this.name;
+    progress(target, this.bytes, this.lines, this.tail.replace(/\\n/g, " ↵ ").replace(/\\"/g, '"'));
+  }
+
+  complete(): ToolCall {
+    const raw = this.parts.length ? this.parts.join("") : this.input;
+    const rawArguments = raw?.trim() ? raw : "{}";
+    if (!this.name.trim() || !this.id.trim()) {
+      throw createStreamError("Missing tool name or call ID.", "invalid_tool_call");
+    }
+    let args: unknown;
+    try {
+      args = JSON.parse(rawArguments);
+    } catch {
+      throw createStreamError("Malformed tool arguments. No tools were executed.", "invalid_tool_call");
+    }
+    if (typeof args !== "object" || !args || Array.isArray(args)) {
+      throw createStreamError("Tool arguments must be a JSON object.", "invalid_tool_call");
+    }
+    return { id: this.id, name: this.name, arguments: args as Record<string, unknown>, rawArguments };
   }
 }
 
-function isValidJsonObjectString(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return true;
+function decodeFrame(data: string): Record<string, unknown> {
   try {
-    const parsed = JSON.parse(trimmed);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
-  } catch {
-    return false;
-  }
+    const obj = JSON.parse(data);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+  } catch { /* reject the entire batch below */ }
+  throw createStreamError("Invalid SSE data frame. No tools were executed.", "invalid_stream");
 }
 
+function completeBatch(
+  calls: Map<number, StreamingCall>, text: string, finished: boolean, truncated: boolean,
+): ToolCall[] {
+  if (truncated || !finished) {
+    throw createStreamError(
+      "The response ended before completion. No tools were executed.",
+      calls.size ? "truncated_tool_call" : "incomplete_stream",
+    );
+  }
+  if (!calls.size && !text.trim()) throw createStreamError("Empty model response.", "empty_stream");
+  const ids = new Set<string>();
+  return [...calls.entries()].sort(([a], [b]) => a - b).map(([, entry]) => {
+    if (ids.has(entry.id)) throw createStreamError("Duplicate tool call ID.", "invalid_tool_call");
+    ids.add(entry.id);
+    return entry.complete();
+  });
+}
 /**
  * Builds a retryable error for failures that arrive inside an already-open HTTP 200 stream.
  * Upstreams commonly report overload/rate-limit conditions as SSE error events instead of
@@ -311,6 +368,30 @@ function stickyHeaders(apiKey: string, sessionId: string, wire: AivoWire): Recor
     base.authorization = `Bearer ${apiKey}`;
   }
   return base;
+}
+
+function tokens(n: unknown): number | undefined {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+/** Some gateways defer input counts until message_delta. Each field is cumulative. */
+function mergeMessagesUsage(usage: TurnUsageMetrics, update: unknown): void {
+  if (!update || typeof update !== "object") return;
+  const u = update as Record<string, unknown>;
+  usage.inputTokens = Math.max(usage.inputTokens, tokens(u.input_tokens) ?? 0);
+  usage.outputTokens = Math.max(usage.outputTokens, tokens(u.output_tokens) ?? 0);
+  usage.cacheReadTokens = Math.max(usage.cacheReadTokens, tokens(u.cache_read_input_tokens) ?? 0);
+  usage.cacheWriteTokens = Math.max(usage.cacheWriteTokens, tokens(u.cache_creation_input_tokens) ?? 0);
+}
+
+function mergeOpenAiUsage(usage: TurnUsageMetrics, u: Record<string, unknown>, chat: boolean): void {
+  const details = chat ? u.prompt_tokens_details : u.input_tokens_details;
+  const d = details && typeof details === "object" ? details as Record<string, unknown> : {};
+  const prompt = tokens(chat ? u.prompt_tokens : u.input_tokens) ?? (usage.inputTokens + usage.cacheReadTokens);
+  usage.cacheReadTokens = tokens(d.cached_tokens) ?? usage.cacheReadTokens;
+  usage.cacheWriteTokens = tokens(d.cache_creation_input_tokens) ?? usage.cacheWriteTokens;
+  usage.inputTokens = Math.max(0, prompt - usage.cacheReadTokens);
+  usage.outputTokens = tokens(chat ? u.completion_tokens : u.output_tokens) ?? usage.outputTokens;
 }
 
 function buildChatCompletionsBody(opts: StreamTurnOptions): Record<string, unknown> {
@@ -563,6 +644,7 @@ function buildResponsesBody(opts: StreamTurnOptions): Record<string, unknown> {
 }
 
 export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnResult> {
+  opts.signal?.throwIfAborted();
   const fetchFn = opts.fetchFn ?? fetch;
   const url = endpointUrl(opts.baseUrl, opts.wire);
   const headers = stickyHeaders(opts.apiKey, opts.sessionId, opts.wire);
@@ -589,6 +671,7 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
     let res: Response;
     const fetchPromise = fetchFn(url, {
       method: "POST",
+      redirect: "error",
       headers,
       body: JSON.stringify(body),
       signal: connectAbort.signal,
@@ -623,7 +706,20 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
     }
 
     if (!res.ok) {
-      throw await parseAivoErrorResponse(res);
+      const error = await parseAivoErrorResponse(res, idleTimeout, opts.signal);
+      opts.signal?.throwIfAborted();
+      // Only explicit HTTP refusals are eligible. Never replay a received stream,
+      // an ambiguous client timeout, a quota error or a server-requested backoff.
+      const alternate = opts.fallbackWire;
+      const unavailable = [502, 503, 504].includes(error.status)
+        && ["model_service_unavailable", "service_unavailable", "upstream_error", "bad_gateway", "unknown_error"].includes(error.code);
+      const unsupported = [404, 405, 501].includes(error.status)
+        && ["unsupported_endpoint", "unsupported_protocol", "method_not_allowed", "not_implemented"].includes(error.code);
+      if (alternate && alternate !== opts.wire && !error.retryAfterS && (unavailable || unsupported)) {
+        opts.onWireFallback?.({ from: opts.wire, to: alternate, status: error.status, model: opts.model });
+        return streamTurn({ ...opts, wire: alternate, fallbackWire: undefined });
+      }
+      throw error;
     }
 
     const requestId = res.headers.get("x-air-request-id");
@@ -645,20 +741,15 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
       cacheWriteTokens: 0,
     };
 
+    let finished = false;
     if (opts.wire === "chat") {
-      const toolMap = new Map<number, { id: string; name: string; args: string }>();
+      const toolMap = new Map<number, StreamingCall>();
       const toolIdToIdx = new Map<string, number>();
       let truncatedByLength = false;
 
       for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
-        if (data === "[DONE]") break;
-        let chunk: Record<string, unknown>;
-        try {
-          chunk = JSON.parse(data) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-
+        if (data === "[DONE]") { finished = true; break; }
+        const chunk = decodeFrame(data);
         if (chunk.error !== undefined || chunk.type === "error") {
           const { message, code } = extractStreamErrorMessage(
             chunk.error ?? chunk,
@@ -670,6 +761,11 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
         const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
         for (const ch of choices) {
           const choice = typeof ch === "object" && ch !== null ? (ch as Record<string, unknown>) : {};
+          if (typeof choice.index === "number" && choice.index !== 0) continue;
+          if (choice.finish_reason === "content_filter") {
+            throw createStreamError("Model response was filtered.", "content_filter", false);
+          }
+          if (choice.finish_reason) finished = true;
           if (choice.finish_reason === "error") {
             throw createStreamError("Upstream chat completion finished with finish_reason=error");
           }
@@ -712,7 +808,7 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
               }
               let entry = toolMap.get(idx);
               if (!entry) {
-                entry = { id: `call_${idx}`, name: "", args: "" };
+                entry = new StreamingCall(`call_${idx}`, "");
                 toolMap.set(idx, entry);
               }
               if (typeof tc.id === "string" && tc.id) {
@@ -728,18 +824,11 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
                   entry.name += fn.name;
                   opts.onToolCallStart?.(entry.id, entry.name);
                 }
+                if (fn.arguments != null && typeof fn.arguments !== "string") {
+                  throw createStreamError("Expected serialized tool arguments.", "invalid_tool_call");
+                }
                 if (typeof fn.arguments === "string" && fn.arguments) {
-                  entry.args += fn.arguments;
-                  if (opts.onToolCallProgress) {
-                    const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
-                    const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
-                    const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
-                    const tail = entry.args
-                      .slice(-180)
-                      .replace(/\\n/g, " ↵ ")
-                      .replace(/\\"/g, '"');
-                    opts.onToolCallProgress(target, entry.args.length, lines, tail);
-                  }
+                  entry.append(fn.arguments, opts.onToolCallProgress);
                 }
               }
             }
@@ -747,63 +836,23 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
         }
 
         if (typeof chunk.usage === "object" && chunk.usage !== null) {
-          const u = chunk.usage as Record<string, unknown>;
-          const promptTokens = typeof u.prompt_tokens === "number" ? u.prompt_tokens : 0;
-          const completionTokens = typeof u.completion_tokens === "number" ? u.completion_tokens : 0;
-          const details =
-            typeof u.prompt_tokens_details === "object" && u.prompt_tokens_details !== null
-              ? (u.prompt_tokens_details as Record<string, unknown>)
-              : {};
-          const cached = typeof details.cached_tokens === "number" ? details.cached_tokens : 0;
-          const cacheWrite =
-            typeof details.cache_creation_input_tokens === "number"
-              ? details.cache_creation_input_tokens
-              : 0;
-          usage.cacheReadTokens = cached;
-          usage.cacheWriteTokens = cacheWrite;
-          usage.inputTokens = Math.max(0, promptTokens - cached);
-          usage.outputTokens = completionTokens;
+          mergeOpenAiUsage(usage, chunk.usage as Record<string, unknown>, true);
         }
       }
 
-      const orderedEntries = [...toolMap.entries()].sort((a, b) => a[0] - b[0]);
-      if (
-        truncatedByLength &&
-        orderedEntries.some(([, v]) => v.name.length > 0 && !isValidJsonObjectString(v.args))
-      ) {
-        throw createStreamError(
-          "Tool call arguments were truncated because the model hit the output token limit (finish_reason=length).",
-          "truncated_tool_call",
-          true,
-        );
-      }
-
-      const toolCalls: ToolCall[] = orderedEntries
-        .map(([, v]) => ({
-          id: v.id,
-          name: v.name,
-          arguments: safeParseJsonObj(v.args),
-          rawArguments: v.args || "{}",
-        }))
-        .filter((tc) => tc.name.length > 0);
-
+      const toolCalls = completeBatch(toolMap, text, finished, truncatedByLength);
       return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
     }
 
     if (opts.wire === "messages") {
-      const blockTools = new Map<number, { id: string; name: string; args: string }>();
+      const blockTools = new Map<number, StreamingCall>();
       let truncatedByMaxTokens = false;
 
       for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
-        if (data === "[DONE]") break;
-        let event: Record<string, unknown>;
-        try {
-          event = JSON.parse(data) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-
+        if (data === "[DONE]") { finished = true; break; }
+        const event = decodeFrame(data);
         const type = event.type;
+        if (type === "message_stop") finished = true;
         if (type === "error") {
           const { message, code } = extractStreamErrorMessage(
             event,
@@ -813,17 +862,7 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
         }
         if (type === "message_start" && typeof event.message === "object" && event.message !== null) {
           const msg = event.message as Record<string, unknown>;
-          const u =
-            typeof msg.usage === "object" && msg.usage !== null
-              ? (msg.usage as Record<string, unknown>)
-              : {};
-          if (typeof u.input_tokens === "number") usage.inputTokens = u.input_tokens;
-          if (typeof u.cache_read_input_tokens === "number") {
-            usage.cacheReadTokens = u.cache_read_input_tokens;
-          }
-          if (typeof u.cache_creation_input_tokens === "number") {
-            usage.cacheWriteTokens = u.cache_creation_input_tokens;
-          }
+          mergeMessagesUsage(usage, msg.usage);
         } else if (type === "content_block_start") {
           const idx = typeof event.index === "number" ? event.index : 0;
           const cb =
@@ -833,7 +872,9 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
           if (cb.type === "tool_use") {
             const id = typeof cb.id === "string" ? cb.id : `toolu_${idx}`;
             const name = typeof cb.name === "string" ? cb.name : "";
-            blockTools.set(idx, { id, name, args: "" });
+            const entry = new StreamingCall(id, name);
+            if (cb.input !== undefined) entry.input = JSON.stringify(cb.input);
+            blockTools.set(idx, entry);
             if (name) opts.onToolCallStart?.(id, name);
           }
         } else if (type === "content_block_delta") {
@@ -850,74 +891,76 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
             opts.onTextDelta?.(delta.text);
           } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
             const entry = blockTools.get(idx);
-            if (entry) {
-              entry.args += delta.partial_json;
-              if (opts.onToolCallProgress) {
-                const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
-                const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
-                const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
-                const tail = entry.args
-                  .slice(-180)
-                  .replace(/\\n/g, " ↵ ")
-                  .replace(/\\"/g, '"');
-                opts.onToolCallProgress(target, entry.args.length, lines, tail);
-              }
-            }
+            if (!entry) throw createStreamError("Missing tool block.", "invalid_tool_call");
+            entry.append(delta.partial_json, opts.onToolCallProgress);
           }
         } else if (type === "message_delta") {
           const delta =
             typeof event.delta === "object" && event.delta !== null
               ? (event.delta as Record<string, unknown>)
               : {};
+          if (delta.stop_reason) finished = true;
           if (delta.stop_reason === "max_tokens") {
             truncatedByMaxTokens = true;
           }
-          const u =
-            typeof event.usage === "object" && event.usage !== null
-              ? (event.usage as Record<string, unknown>)
-              : {};
-          if (typeof u.output_tokens === "number") usage.outputTokens = u.output_tokens;
+          mergeMessagesUsage(usage, event.usage);
+        } else if (type === "message_stop") {
+          mergeMessagesUsage(usage, event.usage);
         }
       }
 
-      const orderedBlocks = [...blockTools.entries()].sort((a, b) => a[0] - b[0]);
-      if (
-        truncatedByMaxTokens &&
-        orderedBlocks.some(([, v]) => v.name.length > 0 && !isValidJsonObjectString(v.args))
-      ) {
-        throw createStreamError(
-          "Tool call arguments were truncated because the model hit max_tokens.",
-          "truncated_tool_call",
-          true,
-        );
-      }
-
-      const toolCalls: ToolCall[] = orderedBlocks
-        .map(([, v]) => ({
-          id: v.id,
-          name: v.name,
-          arguments: safeParseJsonObj(v.args),
-          rawArguments: v.args || "{}",
-        }))
-        .filter((tc) => tc.name.length > 0);
-
+      const toolCalls = completeBatch(blockTools, text, finished, truncatedByMaxTokens);
       return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
     }
 
     // wire === "responses"
-    const toolCalls: ToolCall[] = [];
-    const respToolStreams = new Map<number, { name: string; args: string }>();
+    const calls = new Map<number, StreamingCall>();
+    const pending = new Set<number>();
+    const parts = new Map<string, string>();
+    const acceptText = (index: number, part: number, content: string, final: boolean) => {
+      const key = `${index}:${part}`;
+      const previous = parts.get(key) ?? "";
+      if (final && !content.startsWith(previous)) {
+        throw createStreamError("Conflicting response text for the same content block.", "invalid_stream", false);
+      }
+      const delta = final ? content.slice(previous.length) : content;
+      if (!delta) return;
+      parts.set(key, previous + delta);
+      text += delta;
+      opts.onTextDelta?.(delta);
+    };
     let responseIncomplete = false;
+    const recordItem = (idx: number, item: Record<string, unknown>, done: boolean) => {
+      if (done && item.type === "message" && Array.isArray(item.content)) {
+        for (const [i, part] of item.content.entries()) {
+          if (part?.type === "output_text" && typeof part.text === "string") acceptText(idx, i, part.text, true);
+        }
+      }
+      if (item.type !== "function_call") return;
+      const entry = calls.get(idx) ?? new StreamingCall("", "");
+      const id = item.call_id ?? (entry.id || item.id);
+      entry.id = typeof id === "string" ? id : `fc_${idx}`;
+      if (typeof item.name === "string" && item.name) entry.name = item.name;
+      if (typeof item.arguments === "string" && item.arguments) {
+        // The completed item may contain authoritative arguments without any deltas.
+        if (done) {
+          const complete = new StreamingCall(entry.id, entry.name);
+          complete.input = item.arguments;
+          calls.set(idx, complete);
+        } else {
+          entry.input = item.arguments;
+          calls.set(idx, entry);
+        }
+      } else calls.set(idx, entry);
+      if (done) {
+        if (pending.has(idx) || !finished) opts.onToolCallStart?.(entry.id, entry.name);
+        pending.delete(idx);
+      } else pending.add(idx);
+    };
 
     for await (const data of iterateSseData(res.body, idleTimeout, () => connectAbort.abort())) {
-      if (data === "[DONE]") break;
-      let event: Record<string, unknown>;
-      try {
-        event = JSON.parse(data) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
+      if (data === "[DONE]") { finished = true; break; }
+      const event = decodeFrame(data);
       const type = event.type;
       if (type === "error" || type === "response.failed") {
         const { message, code } = extractStreamErrorMessage(
@@ -935,101 +978,56 @@ export async function streamTurn(opts: StreamTurnOptions): Promise<StreamTurnRes
       ) {
         reasoning += event.delta;
         opts.onReasoningDelta?.(event.delta);
-      } else if (type === "response.output_text.delta" && typeof event.delta === "string") {
-        text += event.delta;
-        opts.onTextDelta?.(event.delta);
+      } else if (type === "response.output_text.delta" || type === "response.output_text.done") {
+        const done = type === "response.output_text.done";
+        const content = done ? event.text : event.delta;
+        if (typeof content === "string") acceptText(
+          typeof event.output_index === "number" ? event.output_index : 0,
+          typeof event.content_index === "number" ? event.content_index : 0, content, done,
+        );
       } else if (
         type === "response.output_item.added" &&
         typeof event.item === "object" &&
         event.item !== null
       ) {
         const idx = typeof event.output_index === "number" ? event.output_index : 0;
-        const item = event.item as Record<string, unknown>;
-        if (item.type === "function_call" && typeof item.name === "string") {
-          respToolStreams.set(idx, { name: item.name, args: "" });
-        }
-      } else if (
-        type === "response.function_call_arguments.delta" &&
-        typeof event.delta === "string"
-      ) {
+        recordItem(idx, event.item as Record<string, unknown>, false);
+      } else if (type === "response.function_call_arguments.delta" && typeof event.delta === "string") {
         const idx = typeof event.output_index === "number" ? event.output_index : 0;
-        let entry = respToolStreams.get(idx);
-        if (!entry) {
-          entry = { name: "tool", args: "" };
-          respToolStreams.set(idx, entry);
-        }
-        entry.args += event.delta;
-        if (opts.onToolCallProgress) {
-          const lines = (entry.args.match(/\\n/g)?.length ?? 0) + 1;
-          const pathMatch = entry.args.match(/"path"\s*:\s*"([^"]+)"/);
-          const target = pathMatch?.[1] ? `${entry.name}(${pathMatch[1]})` : entry.name;
-          const tail = entry.args.slice(-180).replace(/\\n/g, " ↵ ").replace(/\\"/g, '"');
-          opts.onToolCallProgress(target, entry.args.length, lines, tail);
-        }
-      } else if (
-        type === "response.output_item.done" &&
-        typeof event.item === "object" &&
-        event.item !== null
-      ) {
+        const entry = calls.get(idx) ?? new StreamingCall("", "");
+        calls.set(idx, entry);
+        pending.add(idx);
+        entry.append(event.delta, opts.onToolCallProgress);
+      } else if (type === "response.function_call_arguments.done" && typeof event.arguments === "string") {
         const idx = typeof event.output_index === "number" ? event.output_index : 0;
-        const item = event.item as Record<string, unknown>;
-        if (item.type === "function_call") {
-          const id =
-            typeof item.call_id === "string"
-              ? item.call_id
-              : typeof item.id === "string"
-                ? item.id
-                : `fc_${toolCalls.length}`;
-          const streamed = respToolStreams.get(idx);
-          const name = typeof item.name === "string" && item.name ? item.name : (streamed?.name ?? "");
-          const rawArgs =
-            typeof item.arguments === "string" && item.arguments.length > 0
-              ? item.arguments
-              : streamed?.args || "{}";
-          if (name) {
-            opts.onToolCallStart?.(id, name);
-            toolCalls.push({
-              id,
-              name,
-              arguments: safeParseJsonObj(rawArgs),
-              rawArguments: rawArgs,
-            });
-          }
-        }
+        recordItem(idx, { ...event, type: "function_call" }, false);
+      } else if (type === "response.output_item.done" && typeof event.item === "object" && event.item) {
+        const idx = typeof event.output_index === "number" ? event.output_index : 0;
+        recordItem(idx, event.item as Record<string, unknown>, true);
       } else if (
         type === "response.completed" &&
         typeof event.response === "object" &&
         event.response !== null
       ) {
         const resp = event.response as Record<string, unknown>;
+        if (resp.status === "incomplete" || resp.status === "failed") responseIncomplete = true;
+        if (Array.isArray(resp.output)) {
+          for (const [idx, item] of resp.output.entries()) {
+            if (item && typeof item === "object" && (!calls.has(idx) || pending.has(idx))) {
+              recordItem(idx, item, true);
+            }
+          }
+        }
+        finished = true;
         const u =
           typeof resp.usage === "object" && resp.usage !== null
             ? (resp.usage as Record<string, unknown>)
             : {};
-        const inputTokens = typeof u.input_tokens === "number" ? u.input_tokens : 0;
-        const outputTokens = typeof u.output_tokens === "number" ? u.output_tokens : 0;
-        const details =
-          typeof u.input_tokens_details === "object" && u.input_tokens_details !== null
-            ? (u.input_tokens_details as Record<string, unknown>)
-            : {};
-        const cached = typeof details.cached_tokens === "number" ? details.cached_tokens : 0;
-        usage.cacheReadTokens = cached;
-        usage.inputTokens = Math.max(0, inputTokens - cached);
-        usage.outputTokens = outputTokens;
+        mergeOpenAiUsage(usage, u, false);
       }
     }
 
-    if (
-      responseIncomplete &&
-      toolCalls.some((tc) => !isValidJsonObjectString(tc.rawArguments))
-    ) {
-      throw createStreamError(
-        "Tool call arguments were truncated because the upstream response ended incomplete.",
-        "truncated_tool_call",
-        true,
-      );
-    }
-
+    const toolCalls = completeBatch(calls, text, finished, responseIncomplete || pending.size > 0);
     return { text, reasoning, toolCalls, usage, requestId, resolvedModel };
   } finally {
     opts.signal?.removeEventListener("abort", onParentAbort);

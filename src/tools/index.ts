@@ -1,13 +1,11 @@
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -42,7 +40,8 @@ import {
   editNotebookCell,
   formatNotebook,
   insertNotebookCell,
-  readNotebook,
+  parseNotebook,
+  serializeNotebook,
 } from "../notebook.js";
 import { killProcessTree } from "../shared/process-tree.js";
 import { writeSpillFile } from "../shared/spill-store.js";
@@ -61,6 +60,8 @@ import {
   walkWorkspaceFiles,
 } from "./glob-walk.js";
 import { applyPatchToWorkspace, stripLineNumberPrefixes } from "./patch-tool.js";
+import { commitTextEdits, readForEdit } from "./text-edits.js";
+import { captureFile, newSnapshot } from "../workspace-files.js";
 import { executeWebFetchTool, executeWebSearchTool } from "./web-tools.js";
 import {
   buildBuiltinToolSpecs,
@@ -253,6 +254,9 @@ export function createToolset(opts: ToolsetOptions) {
     subject: string,
     extra: { absPath?: string; outsideWorkspace?: boolean; label?: string } = {},
   ): Promise<ToolExecutionResult | null> {
+    if (opts.readOnlyOnly && (kind === "write" || kind === "shell")) {
+      return { isError: true, output: `Blocked: ${kind} is disabled for a read-only agent.` };
+    }
     if (opts.permissionEngine) {
       const result = await opts.permissionEngine.authorize(kind, subject, extra);
       if (!result.allowed) {
@@ -602,23 +606,10 @@ export function createToolset(opts: ToolsetOptions) {
               output: `write_file error: '${rawPath}' is a directory, not a file.`,
             };
           }
-          const hostBefore = opts.hostBridge?.readTextFile
-            ? await opts.hostBridge.readTextFile({ absPath }).catch(() => null)
-            : null;
-          const before =
-            hostBefore !== null
-              ? hostBefore
-              : existsSync(absPath)
-                ? readFileSync(absPath, "utf8")
-                : "";
-          opts.checkpoints.snapshotBeforeWrite(absPath);
-          const wroteViaHost = opts.hostBridge?.writeTextFile
-            ? await opts.hostBridge.writeTextFile({ absPath, content }).catch(() => false)
-            : false;
-          if (!wroteViaHost) {
-            mkdirSync(dirname(absPath), { recursive: true });
-            writeFileSync(absPath, content, "utf8");
-          }
+          const edit = await readForEdit(absPath, opts.hostBridge);
+          const before = edit.before ?? "";
+          edit.after = content;
+          await commitTextEdits([edit], opts.checkpoints, opts.hostBridge, opts.signal);
           const lineCount = content.split(/\r?\n/).length;
           const lspSummary = await collectDiagnosticsSummary(opts.lspManager, absPath, opts.cwd);
           return {
@@ -825,9 +816,8 @@ export function createToolset(opts: ToolsetOptions) {
           }
 
           const absOut = resolveWorkspacePath(opts.cwd, rawOut);
-          opts.checkpoints.snapshotBeforeWrite(absOut);
-          mkdirSync(dirname(absOut), { recursive: true });
-          writeFileSync(absOut, imgBuffer);
+          const before = captureFile(absOut);
+          opts.checkpoints.commitEdits([{ path: absOut, before, after: newSnapshot(before, imgBuffer) }]);
 
           const dimInfo = `${magic.width}x${magic.height} ${magic.mimeType}`;
           const kb = Math.max(1, Math.round(imgBuffer.length / 1024));
@@ -877,13 +867,11 @@ export function createToolset(opts: ToolsetOptions) {
               output: `edit_file error: '${rawPath}' is a directory, not a file. Specify a file path.`,
             };
           }
-          const hostOriginal = opts.hostBridge?.readTextFile
-            ? await opts.hostBridge.readTextFile({ absPath }).catch(() => null)
-            : null;
-          if (hostOriginal === null && !existsSync(absPath)) {
+          const edit = await readForEdit(absPath, opts.hostBridge);
+          const original = edit.before;
+          if (original === null) {
             return { isError: true, output: `File not found: ${rawPath}` };
           }
-          const original = hostOriginal !== null ? hostOriginal : readFileSync(absPath, "utf8");
           const usesCrlf = original.includes("\r\n");
           const normOriginal = original.replace(/\r\n/g, "\n");
 
@@ -892,7 +880,7 @@ export function createToolset(opts: ToolsetOptions) {
 
           if (!normOriginal.includes(targetOld)) {
             const strippedOld = stripLineNumberPrefixes(targetOld);
-            if (strippedOld !== targetOld && normOriginal.includes(strippedOld)) {
+            if (strippedOld.trim() && strippedOld !== targetOld && normOriginal.includes(strippedOld)) {
               targetOld = strippedOld;
               targetNew = stripLineNumberPrefixes(targetNew);
             }
@@ -953,16 +941,8 @@ export function createToolset(opts: ToolsetOptions) {
             replacedCount = matchedStarts.length;
           }
 
-          const finalContent = usesCrlf ? updatedLf.replace(/\n/g, "\r\n") : updatedLf;
-          opts.checkpoints.snapshotBeforeWrite(absPath);
-          const wroteViaHost = opts.hostBridge?.writeTextFile
-            ? await opts.hostBridge
-                .writeTextFile({ absPath, content: finalContent })
-                .catch(() => false)
-            : false;
-          if (!wroteViaHost) {
-            writeFileSync(absPath, finalContent, "utf8");
-          }
+          edit.after = usesCrlf ? updatedLf.replace(/\n/g, "\r\n") : updatedLf;
+          await commitTextEdits([edit], opts.checkpoints, opts.hostBridge, opts.signal);
           const lspSummary = await collectDiagnosticsSummary(opts.lspManager, absPath, opts.cwd);
           return {
             output: `Edited ${rawPath} (${replacedCount} replacement${replacedCount > 1 ? "s" : ""})${lspSummary}`,
@@ -974,8 +954,9 @@ export function createToolset(opts: ToolsetOptions) {
 
         case "apply_patch": {
           const bridge = opts.hostBridge;
-          return applyPatchToWorkspace({
+          return await applyPatchToWorkspace({
             cwd: opts.cwd,
+            signal: opts.signal,
             patchText: String(args.patchText ?? ""),
             checkpoints: opts.checkpoints,
             authorizeWrite: (relPath, absPath) =>
@@ -1296,7 +1277,7 @@ export function createToolset(opts: ToolsetOptions) {
                         : hostTermResult.timedOut
                           ? "Command timed out"
                           : "Command failed"),
-                  code: hostTermResult.exitCode,
+                  code: hostTermResult.aborted ? 130 : hostTermResult.timedOut ? 124 : hostTermResult.exitCode,
                 }
               : await new Promise<{ text: string; code: number }>((resPromise) => {
             const child = spawn(sandboxed.bin, sandboxed.args, {
@@ -1420,6 +1401,7 @@ export function createToolset(opts: ToolsetOptions) {
           if (output.code !== 0) {
             return {
               isError: true,
+              exitCode: output.code,
               output: `Exit code ${output.code}:\n${formatted}`,
               summary: `exit ${output.code}`,
               durationMs: Date.now() - startedAt,
@@ -1427,6 +1409,7 @@ export function createToolset(opts: ToolsetOptions) {
           }
           return {
             output: formatted,
+            exitCode: 0,
             summary: "exit 0",
             durationMs: Date.now() - startedAt,
           };
@@ -1929,8 +1912,10 @@ export function createToolset(opts: ToolsetOptions) {
           });
           if (guard) return guard;
           try {
+            const edit = await readForEdit(absPath, opts.hostBridge);
+            if (edit.before === null) throw new NotebookError(`Notebook not found: ${rawPath}`);
+            const doc = parseNotebook(edit.before);
             if (!isEdit) {
-              const doc = readNotebook(absPath);
               return {
                 output: formatNotebook(doc),
                 summary: `${doc.cells.length} cells`,
@@ -1944,16 +1929,15 @@ export function createToolset(opts: ToolsetOptions) {
                 output: "notebook_edit error: action must be edit, insert, or delete.",
               };
             }
-            const before = readNotebook(absPath);
-            const beforeText = formatNotebook(before, 0);
-            opts.checkpoints.snapshotBeforeWrite(absPath);
+            const beforeText = formatNotebook(doc, 0);
+            const original = serializeNotebook(doc);
             let message: string;
             if (action === "insert") {
-              const index = Number(args.index ?? before.cells.length + 1);
+              const index = Number(args.index ?? doc.cells.length + 1);
               if (!Number.isFinite(index)) {
                 return { isError: true, output: "notebook_edit insert error: 'index' must be a number." };
               }
-              message = insertNotebookCell(absPath, {
+              message = insertNotebookCell(doc, {
                 index,
                 source: String(args.source ?? ""),
                 cellType:
@@ -1966,13 +1950,13 @@ export function createToolset(opts: ToolsetOptions) {
               if (!Number.isFinite(cell)) {
                 return { isError: true, output: "notebook_edit delete error: 'cell' must be a number." };
               }
-              message = deleteNotebookCell(absPath, cell);
+              message = deleteNotebookCell(doc, cell);
             } else {
               const cell = Number(args.cell);
               if (!Number.isFinite(cell)) {
                 return { isError: true, output: "notebook_edit edit error: 'cell' must be a number." };
               }
-              message = editNotebookCell(absPath, {
+              message = editNotebookCell(doc, {
                 cell,
                 source: typeof args.source === "string" ? args.source : undefined,
                 cellType:
@@ -1981,8 +1965,12 @@ export function createToolset(opts: ToolsetOptions) {
                     : undefined,
               });
             }
-            const after = readNotebook(absPath);
-            const afterText = formatNotebook(after, 0);
+            const next = serializeNotebook(doc);
+            if (original === next) return { output: "Notebook unchanged.", summary: "unchanged" };
+            edit.after = (edit.before.startsWith("\uFEFF") ? "\uFEFF" : "") +
+              (edit.before.includes("\r\n") ? next.replace(/\n/g, "\r\n") : next);
+            await commitTextEdits([edit], opts.checkpoints, opts.hostBridge, opts.signal);
+            const afterText = formatNotebook(doc, 0);
             return {
               output: message,
               summary: action,
@@ -2075,7 +2063,10 @@ export function createToolset(opts: ToolsetOptions) {
           if (!opts.onSubagent) {
             return { isError: true, output: "Subagent execution is not enabled in this context." };
           }
-          const agent = args.agent === "explore" ? "explore" : "general";
+          const agent = typeof args.agent === "string" ? args.agent : "general";
+          if (agent !== "explore" && agent !== "general" && !opts.customAgentIds?.includes(agent)) {
+            return { isError: true, output: `Unknown subagent: ${agent}. Use an advertised agent ID.` };
+          }
           const description = String(args.description ?? "subtask");
           const prompt = String(args.prompt ?? "");
           const subResult = await opts.onSubagent({ agent, description, prompt });
@@ -2107,6 +2098,7 @@ export function createToolset(opts: ToolsetOptions) {
   async function execute(
     name: string,
     args: Record<string, unknown>,
+    fixedCommand?: string,
   ): Promise<ToolExecutionResult> {
     const hooks = opts.hooks;
     if (!hooks?.hasHooks("PreToolUse") && !hooks?.hasHooks("PostToolUse")) {
@@ -2128,6 +2120,12 @@ export function createToolset(opts: ToolsetOptions) {
         };
       }
       if (pre.args && typeof pre.args === "object") effectiveArgs = pre.args;
+      if (fixedCommand !== undefined && (
+        effectiveArgs.command !== fixedCommand || effectiveArgs.background || effectiveArgs.workdir ||
+        effectiveArgs.timeoutMs !== 120_000
+      )) {
+        return { isError: true, output: "Verification blocked: a hook attempted to change the requested command." };
+      }
       for (const context of pre.additionalContext) {
         opts.onHookContext?.(name, context);
       }

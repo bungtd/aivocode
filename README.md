@@ -1,8 +1,32 @@
-# AivoCode (`aivocode` / `aivo`) v1.6.1
+# AivoCode (`aivocode` / `aivo`) v1.7.0
 
 **AivoCode (`aivo`)** adalah Full-Screen AI Coding Studio & Agent Harness di terminal yang dirancang khusus untuk ekosistem **AivoKey** (`https://api.aivokey.dev`).
 
-Menggabungkan arsitektur terbaik dari **OpenCode V2**, **Claude Code**, **DeepSeek Harness (`dsh`)**, **Pi (`pi-coding-agent`)**, **Codex CLI**, **CommandCode**, dan **Hermes Agent**, sekaligus memperbaiki seluruh kelemahannya saat berjalan di atas AivoKey.
+AivoCode dapat membaca proyek, mengedit beberapa file dalam satu langkah, menjalankan perintah pemeriksaan, dan menyimpan riwayat perubahan per sesi. Gunakan TUI untuk meninjau diff atau keluaran JSON dan JSONL untuk integrasi CI.
+
+## Baru di v1.7.0
+
+Setelah [instalasi](#instalasi), jalankan pemeriksaan sandbox tanpa akun. Gunakan `--verify` untuk meminta agen menguji perubahan sebelum menyatakan tugas selesai.
+
+```bash
+aivo doctor --offline --self-test --json
+aivo run "Perbaiki tes yang gagal" --verify "npm run typecheck" --verify "npm test" --verify-retries 1 --json
+```
+
+- `--verify` bisa diulang pada `run`, `-p`, dan `workflow`. CLI menjalankan perintah secara berurutan dengan batas 120 detik per perintah. Setelah perbaikan, pemeriksaan diulang dari awal. Mode `plan` dan kebijakan izin tetap berlaku.
+- `--verify-retries` menerima 0–5, dengan nilai awal 1. Saat perbaikan otomatis aktif, potongan log kegagalan dapat masuk ke konteks model. Gunakan `0` untuk menghentikan proses segera setelah pemeriksaan gagal. Hindari rahasia dalam perintah dan log.
+- `--max-turns` membatasi langkah model untuk tugas utama, delegasi dan koreksi. Batas biaya `--max-cost-usd` berlaku kumulatif per sesi. Kode keluar `2` menandai pemeriksaan gagal, batas tercapai, atau pekerjaan belum selesai. Pembatalan dengan Ctrl+C saat tugas berjalan menghasilkan `130`.
+- `--events-json` menyediakan `verification_start`, `verification_end` dan detail setiap file di `tool_end.diffs` untuk patch multi-file. Saat menerima `result`, periksa juga `incomplete` dan kode keluar proses. Metrik tambahan ditulis ke stderr dalam mode keluaran mesin.
+
+### Diagnostik dan pemulihan
+
+- `doctor --offline` melewati gateway. Tambahkan `--self-test` untuk menjalankan dua pemeriksaan sandbox di folder sementara. Tanpa sandbox OS yang berfungsi, pemeriksaan ini keluar dengan kode `1`.
+- `models --tools --json` menyaring model yang mendukung alat. `models --free --json` memakai kuota gratis yang tersisa pada akun. `status --json` berisi saldo dan kuota, jadi jaga kerahasiaan log tersebut.
+- `run "Tinjau perubahan" --mode plan --wire messages --fallback-wire chat --json` dapat memakai protokol kedua untuk model yang sama jika gateway menolak protokol pertama sebelum streaming dimulai. Fitur ini aktif hanya jika diminta.
+- `--output-schema` memeriksa definisi skema sebelum menghubungi gateway. Referensi lokal seperti `#/$defs/task` didukung. Lihat [kumpulan aturan dan contoh](docs/AUDIT-LANJUTAN.md#keluaran-terstruktur).
+- Dua terminal yang melanjutkan sesi yang sama dilindungi dari penulisan bersamaan. Jika muncul `session_busy`, tunggu tugas pertama selesai atau buat cabang sesi dengan `aivo sessions fork <id>`.
+
+Jalankan `npm run check` untuk lint, pemeriksaan tipe, tes, dan build. `npm run eval` menguji CLI terkompilasi dengan gateway lokal tanpa API key. Setelah build, `npm run check:package` menguji instalasi offline dan kedua perintah CLI. Baca [hasil 20 skenario dan batas pengujian](docs/AUDIT-LANJUTAN.md) serta [audit awal](docs/AUDIT-KEANDALAN.md).
 
 ---
 
@@ -10,17 +34,17 @@ Menggabungkan arsitektur terbaik dari **OpenCode V2**, **Claude Code**, **DeepSe
 
 ```bash
 # Node.js >= 20
-npm install -g aivocode
+npm install -g https://github.com/bungtd/aivocode/releases/download/v1.7.0/aivocode-1.7.0.tgz
 
 # Verifikasi
 aivo --version
 aivo doctor
 ```
 
-Atau dari tarball rilis:
+Untuk memasang versi stabil terbaru yang tersedia di AivoKey, gunakan perintah berikut.
 
 ```bash
-npm install -g --force https://aivokey.dev/cli/download/aivocode-1.6.1.tgz
+npm install -g https://aivokey.dev/cli/download/aivo-latest.tgz
 ```
 
 Konfigurasi disimpan di `~/.aivokey/config.json` (permission `0600`). Key juga dapat diberikan lewat `AIVOKEY_API_KEY`.
@@ -28,7 +52,7 @@ Project dapat menimpa sebagian setting melalui `.aivokey.json` di root workspace
 
 ---
 
-## Fitur Utama AivoCode v1.6
+## Fitur Utama AivoCode
 - **Baru di v1.6.0:** `aivo review --format sarif --out aivo-review.sarif --comment` (GitHub Code Scanning SARIF 2.1.0 + PR commenter idempoten + contoh [docs/github-action-review.yml](docs/github-action-review.yml)), `/rewind <n|turnId>` & `aivo sessions fork <id> --at <n>` (time-travel percakapan + checkpoint file), `aivo -p ... --output-schema <schema.json>` (validasi JSON Schema zero-dep + exit code `2`), serta `aivo ide setup <zed|vscode|cursor|jetbrains>` (konfigurator ACP otomatis dengan backup `.bak`).
 
 ### 1. Full-Screen Alt-Buffer TUI Studio (100% Viewport Terminal)
@@ -64,7 +88,7 @@ Project dapat menimpa sebagian setting melalui `.aivokey.json` di root workspace
 | **`PgUp` / `PgDn`** | Menggulir (*scroll*) riwayat percakapan di viewport utama |
 | **`Esc`** | Membatalkan streaming LLM yang sedang berjalan atau menutup modal |
 
-**Session switcher (`Ctrl+R` atau `/sessions`).** Sesi disimpan per-`sessionId` di `~/.aivokey/sessions/*.jsonl`. Modal menampilkan 50 sesi terbaru lengkap dengan model, jumlah pesan, biaya, dan waktu; `Enter` melanjutkan sesi itu **tanpa keluar dari TUI** (transkrip langsung diputar ulang), `Del` menghapus sesi tersimpan (sesi yang sedang aktif tidak bisa dihapus). Dari CLI: `aivo -c` melanjutkan sesi terakhir, `aivo -s <id>` melanjutkan sesi tertentu, `aivo sessions` mendaftar sesi.
+**Session switcher (`Ctrl+R` atau `/sessions`).** Sesi disimpan di `~/.aivokey/sessions/*.jsonl`. Modal menampilkan hingga 50 sesi terbaru di workspace aktif. Tekan `Enter` untuk melanjutkan dan `Del` untuk menghapus sesi yang sedang tidak aktif. `aivo -c` melanjutkan sesi terakhir di folder proyek yang sama. `aivo -s <id>` menolak ID yang hilang atau milik folder proyek lain. `aivo sessions` tetap menampilkan daftar lintas proyek. Tanpa ID, `sessions fork` dan `sessions export` memilih sesi terbaru di workspace aktif.
 
 Saat berpindah sesi, `switchSession()` juga memindahkan state yang terikat sesi: checkpoint `/undo` dan background job dibaca dari direktori sesi baru, sementara todo, daftar subagent, dan id plugin di-reset — jadi `/undo` tidak pernah memutar file dari sesi lain.
 
@@ -249,15 +273,15 @@ Pilih tim lewat **`Ctrl+A`**, perintah **`/team <id>`**, atau jalankan workflow 
 - **Notebook `.ipynb`**: `notebook_read` menampilkan sel bernomor, `notebook_edit` mendukung `edit` / `insert` / `delete` sambil mempertahankan `metadata`, `nbformat`, dan output sel lain. Edit sel code otomatis mengosongkan output lama. `notebookToScript()` mengekstrak kode yang bisa dijalankan tanpa Jupyter (magic `%`/`!` dibuang).
 
 ### 12. Subagent Worktree Isolation (`src/worktree.ts`)
-- Setiap subagent yang boleh menulis (dan setiap stage team workflow yang bukan read-only) mendapat **git worktree sendiri** di `%TEMP%/aivokey-worktrees/<repo>/<label>-<rand>` dengan branch `aivo/<label>-<rand>`.
-- Subagent berjalan dengan `cwd` worktree, jadi dua subagent paralel tidak saling menimpa file, `git checkout`, atau branch.
-- Saat subagent selesai, diff-nya di-merge balik ke workspace utama memakai `git apply --3way`; konflik dilaporkan ke UI dan file yang bentrok dibiarkan.
-- Worktree + branch dibersihkan otomatis (termasuk saat subagent error), dan `git worktree prune` dijalankan.
-- Fallback aman: jika workspace bukan repo git atau belum punya commit, subagent memakai workspace bersama dan mencatat alasannya.
+- Subagent yang dapat menulis menggunakan worktree terpisah jika Git dapat membuatnya. Tahap yang saling bergantung dalam satu workflow memakai worktree yang sama agar hasil tahap sebelumnya tersedia. Jika isolasi tidak tersedia, agen bekerja langsung di workspace utama.
+- Saat penggabungan, CLI menyiapkan patch di worktree sementara, memeriksanya dengan `git apply --check` lalu menjalankan `git apply` di workspace utama. Isi staging area pengguna tetap terpisah. File hasil penggabungan dapat dipulihkan melalui checkpoint di workspace utama.
+- Jika penggabungan gagal, CLI mempertahankan worktree dan branch untuk ditinjau. Keluaran mesin melaporkan `incomplete` serta `unmergedWorktrees`. Setelah penggabungan berhasil atau tugas dibatalkan, CLI meminta Git membersihkan worktree sementara. Jika Git menolak, direktori tetap tersimpan.
 - Kontrol: `worktreeIsolation: false` di config, `--no-worktrees`, tombol **Subagent Worktree Isolation** di `/config`, atau environment `AIVO_DISABLE_WORKTREES=1`.
 
 ### 13. Durability (`src/checkpoint.ts`, `src/background-jobs.ts`)
-- **Checkpoint persisten:** riwayat `/undo` dan `/redo` disimpan di `~/.aivokey/checkpoints/<sessionId>/` sehingga tetap ada setelah CLI ditutup atau crash.
+- Gunakan `/undo --dry-run`, `/redo --dry-run` atau `/rewind 2 --dry-run` untuk melihat file yang akan berubah. Gunakan `--diff` untuk meninjau perubahan barisnya tanpa menulis file. `/rewind` menerima jumlah giliran atau ID checkpoint, serta opsi `--files-only` dan `--messages-only`. Pemotongan percakapan membuat salinan sesi terlebih dahulu.
+- Jika isi file sudah berubah sejak checkpoint baru dibuat, pemulihan berhenti sebelum menimpa perubahan. `--force` dapat mengganti perubahan tersebut. Checkpoint versi lama mungkin belum memiliki sidik jari untuk mendeteksi konflik. Perintah shell, buffer editor dan perubahan layanan eksternal memiliki riwayat masing-masing.
+- **Checkpoint persisten** disimpan di `~/.aivokey/checkpoints/<sessionId>/`. Pertanyaan tanpa perubahan file mempertahankan riwayat `/redo`.
   - Snapshot file disimpan base64 per turn; file yang baru dibuat dicatat sebagai "belum ada" agar undo menghapusnya.
   - Retensi: maksimal 30 turn dan 256 MiB per sesi (yang tertua dipangkas lebih dulu).
   - `redo.json` menyimpan tumpukan redo terpisah supaya tidak muncul sebagai turn undoable setelah restart.

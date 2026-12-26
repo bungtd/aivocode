@@ -1,5 +1,6 @@
 import { stdin, stdout } from "node:process";
-import { spawnSync } from "node:child_process";
+import { formatCliHelp } from "./cli/help.js";
+import { runDoctor } from "./cli/doctor.js";
 import type { SessionExportFormat } from "./session-export.js";
 import {
   DEFAULT_FAST_MODEL,
@@ -29,17 +30,16 @@ import {
   fetchModels,
   filterEligibleModelsForAccount,
   formatKeyStatusSummary,
-  formatMicroUsd,
   inspectKey,
-  recommendCodingModels,
   type AivoModelInfo,
   type KeyInspectStatus,
 } from "./aivokey-client.js";
 import { interactiveSelect } from "./ui/select.js";
 import { AivoAgent } from "./agent.js";
 import { BudgetExceededError } from "./budget.js";
-import { ShellSandbox, type NetworkAccess, type SandboxMode } from "./sandbox.js";
-import { formatDetailedStatus, formatModelsTable, startInteractiveRepl } from "./repl.js";
+import { toolDiffs } from "./tools/specs.js";
+import type { NetworkAccess, SandboxMode } from "./sandbox.js";
+import { filterModels, formatDetailedStatus, formatModelsTable, startInteractiveRepl } from "./repl.js";
 import { startFullScreenTui } from "./ui/fullscreen.js";
 import { AIVO_CLIENT_VERSION } from "./client-identity.js";
 import { BrowserAuthError, runBrowserDeviceLogin } from "./browser-auth.js";
@@ -53,6 +53,8 @@ import {
 import { checkForUpdate, formatUpdateNotice, runUpdate } from "./update.js";
 import { AGENT_TEAMS, type TeamId } from "./teams.js";
 import { SessionStore } from "./session.js";
+import { SessionConflictError } from "./session-lock.js";
+import { sameWorkspace } from "./path-utils.js";
 import { McpManager } from "./mcp.js";
 import { McpAuthStore } from "./mcp-oauth.js";
 import { LspManager } from "./lsp.js";
@@ -77,13 +79,9 @@ import {
   setupIdeIntegration,
   SUPPORTED_IDES,
 } from "./ide-setup.js";
-import {
-  buildSchemaCorrectionPrompt,
-  buildStructuredOutputInstruction,
-  extractJsonCandidate,
-  loadOutputSchema,
-  validateAgainstJsonSchema,
-} from "./schema-validate.js";
+import { buildStructuredOutputInstruction, loadOutputSchema } from "./schema-validate.js";
+import { CompletionChecks } from "./cli/completion.js";
+import { ToolLoopError } from "./tool-batch.js";
 import { runReviewSubcommand } from "./cli/review-cmd.js";
 import { runSessionsSubcommand } from "./cli/sessions-cmd.js";
 import {
@@ -128,6 +126,9 @@ export interface ParsedCliArgs {
   command: CliCommand;
   prompt: string;
   filter: string;
+  offline?: boolean;
+  selfTest?: boolean;
+  fallbackWire?: AivoWire;
   sessionId?: string;
   continueLast?: boolean;
   mini?: boolean;
@@ -182,6 +183,8 @@ export interface ParsedCliArgs {
   outputSchema?: string;
   /** `aivo -p ... --schema-retries <n>`: corrective retry turns on schema violation (default 1). */
   schemaRetries?: number;
+  verify?: string[];
+  verifyRetries?: number;
   /** `aivo plugins init --workspace` / `aivo ide setup --workspace`: project-local scope. */
   workspaceScope?: boolean;
   /** `aivo plugins init --capabilities tools,hooks`: capability list for generated plugin.json. */
@@ -212,6 +215,9 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let continueLast = false;
   let mini = false;
   let json = false;
+  let offline = false;
+  let selfTest = false;
+  let fallbackWire: AivoWire | undefined;
   let eventsJson = false;
   let fullOutput = false;
   let tracePath: string | undefined;
@@ -237,6 +243,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let forkAtTurn: number | undefined;
   let outputSchema: string | undefined;
   let schemaRetries: number | undefined;
+  const verify: string[] = [];
+  let verifyRetries: number | undefined;
   let workspaceScope = false;
   let capabilities: PluginCapability[] | undefined;
   let mcpUrl: string | undefined;
@@ -293,14 +301,15 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       } else if (!parseError) {
         parseError = `Invalid --strategy '${taken.value}'. Valid: auto, subagent-driven, native, ask.`;
       }
-    } else if (arg === "--wire") {
+    } else if (arg === "--wire" || arg === "--fallback-wire") {
       const taken = takeValue(arg, i);
       i = taken.nextIdx;
       const val = taken.value.trim().toLowerCase() as AivoWire;
       if (val && VALID_WIRES.has(val)) {
-        cliConfig.wire = val;
+        if (arg === "--wire") cliConfig.wire = val;
+        else fallbackWire = val;
       } else if (!parseError) {
-        parseError = `Invalid --wire '${taken.value}'. Valid: chat, messages, responses.`;
+        parseError = `Invalid ${arg} '${taken.value}'. Valid: chat, messages, responses.`;
       }
     } else if (arg === "--effort") {
       const taken = takeValue(arg, i);
@@ -376,10 +385,24 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       } else if (!parseError) {
         parseError = `Invalid --at '${taken.value}'. Expected a positive integer user turn.`;
       }
+    } else if (arg === "--verify") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      const command = taken.value.trim();
+      if (!command || command.startsWith("-") || command.includes("\0")) {
+        parseError ??= "Expected a foreground shell command after --verify.";
+      } else verify.push(command);
+    } else if (arg === "--verify-retries") {
+      const taken = takeValue(arg, i);
+      i = taken.nextIdx;
+      if (/^[0-5]$/.test(taken.value.trim())) verifyRetries = Number(taken.value);
+      else parseError ??= "Expected --verify-retries to be an integer between 0 and 5.";
     } else if (arg === "--output-schema") {
       const taken = takeValue(arg, i);
       i = taken.nextIdx;
-      if (taken.value) outputSchema = taken.value.trim();
+      if (!taken.value.trim() || taken.value.startsWith("--")) {
+        parseError ??= "Expected a JSON schema or file after --output-schema.";
+      } else outputSchema = taken.value.trim();
     } else if (arg === "--schema-retries") {
       const taken = takeValue(arg, i);
       i = taken.nextIdx;
@@ -555,6 +578,10 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       }
     } else if (arg === "--check") {
       checkUpdate = true;
+    } else if (arg === "--offline") {
+      offline = true;
+    } else if (arg === "--self-test") {
+      selfTest = true;
     } else if (arg === "--dry-run") {
       dryRun = true;
     } else if (arg === "--allow-unverified") {
@@ -572,7 +599,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
   }
 
+  if (verifyRetries !== undefined && !verify.length) parseError ??= "--verify-retries requires --verify.";
   const shared = {
+    ...(offline ? { offline } : {}),
+    ...(selfTest ? { selfTest } : {}),
+    ...(fallbackWire ? { fallbackWire } : {}),
     sessionId,
     continueLast,
     json,
@@ -600,6 +631,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     ...(forkAtTurn !== undefined ? { forkAtTurn } : {}),
     ...(outputSchema ? { outputSchema } : {}),
     ...(schemaRetries !== undefined ? { schemaRetries } : {}),
+    ...(verify.length ? { verify } : {}),
+    ...(verifyRetries !== undefined ? { verifyRetries } : {}),
     workspaceScope,
     ...(capabilities ? { capabilities } : {}),
     ...(mcpUrl ? { mcpUrl } : {}),
@@ -697,6 +730,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
 }
 
 export interface RunCliOptions {
+  signal?: AbortSignal;
   cwd?: string;
   env?: Record<string, string | undefined>;
   globalConfigPath?: string;
@@ -758,9 +792,9 @@ async function maybeUpdateNotice(
 
 async function readPipedStdin(): Promise<string> {
   let text = "";
-  for await (const chunk of stdin) {
-    text += typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8");
-  }
+  // A pipe can split a UTF-8 code point across arbitrary OS reads.
+  stdin.setEncoding("utf8");
+  for await (const chunk of stdin) text += chunk;
   return text;
 }
 
@@ -778,9 +812,23 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   const writeErr = opts.writeErr ?? ((text: string) => process.stderr.write(text + "\n"));
   const fetchFn = opts.fetchFn ?? fetch;
 
-  if (parsed.parseError) {
-    writeErr(`Error: ${parsed.parseError}`);
+  const fail = (code: string, message: string): number => {
+    if (parsed.eventsJson) writeOut(JSON.stringify({ type: "error", code, message }));
+    else if (parsed.json) writeOut(JSON.stringify({ code, error: message }));
+    else writeErr(`Error: ${sanitizeTerminalText(message)}`);
     return 1;
+  };
+  if ((parsed.offline || parsed.selfTest) && !["doctor", "help"].includes(parsed.command)) {
+    parsed.parseError ??= "Use --offline and --self-test with aivo doctor.";
+  }
+  if (parsed.verify && !["run", "workflow", "help"].includes(parsed.command)) {
+    parsed.parseError ??= "Use --verify with aivo run, aivo -p or aivo workflow.";
+  }
+  if ((parsed.fallbackWire || parsed.outputSchema) && !["run", "workflow", "help"].includes(parsed.command)) {
+    parsed.parseError ??= "Use --fallback-wire or --output-schema with aivo run, aivo -p or aivo workflow.";
+  }
+  if (parsed.parseError) {
+    return fail("invalid_arguments", parsed.parseError);
   }
 
   let config = resolveConfig({
@@ -791,6 +839,14 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     trustWorkspace: parsed.trustWorkspace,
   });
   const envRef = opts.env ?? process.env;
+  let loadedSchema: ReturnType<typeof loadOutputSchema> | null = null;
+  if (parsed.outputSchema && parsed.command !== "help") {
+    try {
+      loadedSchema = loadOutputSchema(parsed.outputSchema, config.cwd);
+    } catch (err) {
+      return fail("invalid_schema", err instanceof Error ? err.message : String(err));
+    }
+  }
   if (parsed.command === "run" && !parsed.cliConfig.team && !envRef.AIVOKEY_TEAM) {
     delete config.team;
   }
@@ -869,10 +925,12 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
 
   // One-shot commands cannot prompt for a key or a prompt, so fail fast before network work.
   if (parsed.command === "run" && !parsed.prompt.trim()) {
+    if (parsed.eventsJson || parsed.json) return fail("missing_prompt", "A non-empty prompt is required.");
     writeOut('Usage: aivo run "<prompt>" (or aivo -p "<prompt>")');
     return 1;
   }
   if (parsed.command === "workflow" && !parsed.prompt.trim()) {
+    if (parsed.eventsJson || parsed.json) return fail("missing_prompt", "A non-empty workflow goal is required.");
     writeOut('Usage: aivo workflow "<goal>" [--team <id>]');
     return 1;
   }
@@ -880,6 +938,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     (parsed.command === "run" || parsed.command === "workflow" || parsed.command === "review") &&
     !config.apiKey
   ) {
+    if (parsed.eventsJson || parsed.json) return fail("missing_api_key", "Set AIVOKEY_API_KEY or run aivo login.");
     writeOut(
       "Error: AIVOKEY_API_KEY is not set. Run `aivo login <sk-aivo_...>` or pass `--api-key`.",
     );
@@ -887,73 +946,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   }
 
   if (parsed.command === "help") {
-    writeOut(
-      [
-        `${c.cyan(c.bold(`◆ AivoCode (\`aivo\`) v${AIVO_CLIENT_VERSION}`))} — Native AI Coding Studio for AivoKey`,
-        "",
-        c.bold("Usage:"),
-        "  aivo                          Launch Interactive TUI Studio",
-        "  aivo mini                     Launch compact inline terminal mode",
-        "  aivo run \"<prompt>\"           Run a coding task non-interactively",
-        "  aivo -p \"<prompt>\"            Alias for `aivo run`",
-        "  aivo workflow \"<goal>\"        Execute a multi-stage Specialist Agent Team workflow",
-        "  aivo init [--dry-run|--force|--with-config]  Detect stack and scaffold AGENTS.md",
-        "  aivo review [--staged|--base main] [--format text|json|sarif] [--out <f>] [--fail-on high] [--comment]",
-        "  aivo ide [status|setup <zed|vscode|cursor|jetbrains>] [--workspace] [--dry-run]  Configure IDE ACP integration",
-        "  aivo teams                    List all 7 specialist Agent Teams (Full-Stack, Backend, Frontend, Android, Blender 3D, GameDev, Autopilot)",
-        "  aivo config [key value]       Inspect or update persistent AivoCode configuration",
-        "  aivo trust [list|revoke]      Manage Workspace Trust for project hooks, plugins, MCP & LSP",
-        "  aivo models [--tools|--free]  List live AivoKey models, prices & capabilities",
-        "  aivo status                   Inspect live AivoKey balance, free tokens & plan quota",
-        "  aivo doctor                   Verify AivoKey gateway connectivity, key & model setup",
-        "  aivo login [--browser|<key>]  Sign in via browser device flow or save an API key",
-        "  aivo sessions [search <q>|fork <id> --at <n>|export <id> --format md|html]  Manage saved sessions",
-        "  aivo mcp [presets|add|remove|auth|restart]  Manage & authorize MCP servers/tools",
-        "  aivo lsp [--json|restart [srv]]  Inspect or restart LSP servers for code intelligence",
-        "  aivo hooks [--json]           Show lifecycle hooks and custom slash commands",
-        "  aivo plugins [list|init|enable|disable|inspect <name>] [--json]  Manage manifest & sandboxed plugins",
-        "  aivo acp                      Run the Agent Client Protocol server (editor integration)",
-        "  aivo metrics [--json]         Print Prometheus or JSON metrics for the current process",
-        "  aivo trace <trace.jsonl>      Summarize or export a recorded trace (--json)",
-        "  aivo update [--check|--dry-run|--allow-unverified]  Verify SHA-256 & upgrade in place",
-        "",
-        c.bold("Flags:"),
-        `  -m, --model <id>              Canonical model ID (default: ${DEFAULT_MODEL})`,
-        "  --fast-model, --subagent-model <id>  Fast model for explore subagents",
-        "  --architect-model <id>        Model for Team Stage 1 Architect role",
-        "  --builder-model <id>          Model for Team Stage 2 Builder role",
-        "  --reviewer-model <id>         Model for QA / Automated Review-Fix gate",
-        "  --strategy <auto|subagent-driven|native|ask>  Workflow execution strategy",
-        "  -t, --team <id>               Specialist team (fullstack|backend|frontend|android|blender3d|gamedev|autopilot)",
-        "  --wire <chat|messages|responses> Protocol wire (default: chat)",
-        "  --effort <off|minimal..max>   Reasoning effort level (default: off for instant streaming)",
-        "  --mode <auto|safe|plan>       Permission mode (default: auto)",
-        "  --sandbox <workspace|read-only|danger-full-access>",
-        "                                OS/path sandbox policy (default: workspace)",
-        "  --network <allow|deny>        Allow/deny network for permissions and shell sandbox",
-        "  --allow-outside-workspace     Allow read/write outside the workspace without asking",
-        "  --trust-workspace             Trust workspace .aivokey.json / plugins / hooks for this run",
-        "  --worktrees / --no-worktrees  Enable/disable per-subagent git worktree isolation",
-        "  --mini                        Use inline terminal mode instead of TUI Studio",
-        "  --base-url <url>              AivoKey gateway URL (default: https://api.aivokey.dev)",
-        "  --api-key <key>               AivoKey API key (or set AIVOKEY_API_KEY)",
-        "  --browser                     Use browser device-flow login with `aivo login`",
-        "  --no-open                     Print login URL/code without opening a browser",
-        "  --auth-url <url>              Override Developer Console URL for `aivo login --browser`",
-        "  -c, --continue                Resume most recent session",
-        "  -s, --session <id>            Resume specific session ID",
-        "  --json                        Machine-readable final result for one-shot runs",
-        "  --output-schema <file|json>   Validate one-shot JSON output against JSON Schema (exit 2 on failure)",
-        "  --schema-retries <0..5>       Corrective retries when --output-schema fails (default: 1)",
-        "  --events-json                 Newline-delimited JSON event stream (headless/CI)",
-        "  --full-output                 Include full tool output in --events-json",
-        "  --trace <path>                Write JSONL execution trace to file",
-        "  --otlp-endpoint <url>         Export spans live via OTLP/HTTP (or OTEL_EXPORTER_OTLP_ENDPOINT)",
-        "  --max-cost-usd <usd>          Stop/confirm when cumulative session cost hits USD cap",
-        "  --max-turns <n>               Stop/confirm when steps reach N (1..200)",
-        "  --metrics-json / --metrics-prom  Print collected metrics after run",
-      ].join("\n"),
-    );
+    writeOut(formatCliHelp());
     return 0;
   }
 
@@ -1216,7 +1209,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       }
       return 0;
     } finally {
-      manager.dispose();
+      await manager.disposeAndWait();
     }
   }
 
@@ -1480,7 +1473,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     return runAcpServer({
       config,
       catalog: DEFAULT_AIVOKEY_CATALOG,
-      sessionStore: new SessionStore(),
+      sessionStore: new SessionStore(opts.sessionsDir),
       fetchFn,
       writeErr,
     });
@@ -1747,16 +1740,17 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     DEFAULT_AIVOKEY_CATALOG.some((m) => m.id === config.model) &&
     !opts.fetchFn;
 
-  if (!isFastRun) {
+  if (!isFastRun && !parsed.offline) {
     const bootSpinner = new TerminalSpinner();
-    if (!opts.writeOut) {
+    if (!opts.writeOut && !parsed.json && !parsed.eventsJson && !parsed.outputSchema) {
       bootSpinner.start("Connecting to AivoKey Gateway...");
     }
 
     await Promise.all([
-      fetchModels(config.baseUrl, fetchFn, undefined, config.apiKey)
+      parsed.command === "status" ? Promise.resolve() : fetchModels(config.baseUrl, fetchFn, undefined, config.apiKey)
         .then((m) => {
           if (m.length > 0) catalog = m;
+          else catalogErr = "Gateway returned an empty model catalog.";
         })
         .catch((e) => {
           catalogErr = e instanceof Error ? e.message : String(e);
@@ -1780,79 +1774,47 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   }
 
   if (parsed.command === "models") {
-    writeOut(formatModelsTable(catalog, config.model, keyStatus, parsed.filter));
+    const free = ["free", "--free"].includes(parsed.filter.trim().toLowerCase());
+    if (free && !keyStatus) return fail("quota_unavailable", "Cannot determine free quota. Check aivo doctor.");
+    if (parsed.json) {
+      if (catalogErr) return fail("catalog_unavailable", "Could not retrieve live models. Check aivo doctor.");
+      const models = filterModels(catalog, keyStatus, parsed.filter);
+      writeOut(JSON.stringify({ active: config.model, models }, (_key, value) =>
+        typeof value === "bigint" ? value.toString() : value));
+    } else {
+      if (catalogErr) writeErr("Live catalog unavailable. Showing built-in defaults.");
+      writeOut(formatModelsTable(catalog, config.model, keyStatus, parsed.filter, Boolean(catalogErr)));
+    }
     return 0;
   }
 
   if (parsed.command === "doctor") {
-    const nodeMajor = Number(process.versions.node.split(".")[0] ?? 0);
-    const gitCheck = spawnSync("git", ["--version"], {
-      encoding: "utf8",
-      timeout: 3000,
-      windowsHide: true,
+    return runDoctor({
+      config, catalog, keyStatus, catalogErr, keyErr, writeOut,
+      offline: parsed.offline, selfTest: parsed.selfTest, json: parsed.json,
     });
-    const gitOk = gitCheck.status === 0;
-    writeOut(`${c.cyan("╭─")} ${c.bold("AivoCode Doctor")} ${c.cyan("─".repeat(55))}`);
-    writeOut(
-      `${c.cyan("│")} Node.js        : ${nodeMajor >= 20 ? c.emerald(`OK (v${process.versions.node})`) : c.rose(`UNSUPPORTED (v${process.versions.node}; need >=20)`)}`,
-    );
-    writeOut(
-      `${c.cyan("│")} Git            : ${gitOk ? c.emerald("OK") : c.amber("not found (optional, needed for /diff and branches)")}`,
-    );
-    const doctorSandbox = new ShellSandbox({
-      cwd: config.cwd,
-      mode: config.sandbox ?? "workspace",
-      network: config.permissions?.network ?? "allow",
-    });
-    writeOut(`${c.cyan("│")} Sandbox        : ${c.white(doctorSandbox.describe())}`);
-    const doctorLsp = new LspManager({
-      cwd: config.cwd,
-      servers: config.lspServers,
-      envAllow: config.permissions?.env,
-      allowWorkspaceBinaries: Boolean(config.workspaceTrusted),
-    });
-    const lspStatuses = doctorLsp.getStatuses();
-    doctorLsp.dispose();
-    writeOut(
-      `${c.cyan("│")} LSP            : ${
-        lspStatuses.length === 0
-          ? c.amber("not configured (add lspServers to ~/.aivokey/config.json)")
-          : c.emerald(
-              `${lspStatuses.length} server(s): ${lspStatuses.map((status) => status.name).join(", ")}`,
-            )
-      }`,
-    );
-    writeOut(`${c.cyan("│")} Gateway Origin : ${c.white(sanitizeTerminalText(config.baseUrl))}`);
-    writeOut(`${c.cyan("│")} API Key        : ${c.white(maskApiKey(config.apiKey))}`);
-    writeOut(
-      `${c.cyan("│")} Model Catalog  : ${catalogErr ? c.rose(`FAILED (${catalogErr})`) : c.emerald(`OK (${catalog.length} canonical models loaded)`)}`,
-    );
-    if (!config.apiKey) {
-      writeOut(
-        `${c.cyan("│")} Key Inspection : ${c.amber("MISSING (set AIVOKEY_API_KEY or run 'aivo login <key>')")}`,
-      );
-    } else if (keyErr) {
-      writeOut(`${c.cyan("│")} Key Inspection : ${c.rose(`FAILED (${keyErr})`)}`);
-    } else if (keyStatus) {
-      writeOut(
-        `${c.cyan("│")} Key Inspection : ${c.emerald(`OK (mode=${keyStatus.mode}, balance=${formatMicroUsd(keyStatus.balanceMicro)})`)}`,
-      );
-    }
-    const rec = recommendCodingModels(catalog, keyStatus, config.model);
-    writeOut(
-      `${c.cyan("│")} Active Model   : ${c.emerald(config.model)} (recommended fast subagent: ${c.teal(rec.fastModel)})`,
-    );
-    writeOut(`${c.cyan("╰" + "─".repeat(73))}`);
-    return catalogErr || keyErr || !config.apiKey || nodeMajor < 20 ? 1 : 0;
   }
 
-  const sessionStore = new SessionStore();
+  const sessionStore = new SessionStore(opts.sessionsDir);
   let initialSession = parsed.sessionId
     ? (sessionStore.loadSession(parsed.sessionId) ?? undefined)
     : undefined;
+  if (parsed.sessionId && !initialSession) {
+    return fail("unknown_session", "Session not found. Use aivo sessions to list saved IDs.");
+  }
   if (!initialSession && parsed.continueLast) {
-    const recent = sessionStore.listSessions(1)[0];
+    const recent = sessionStore.listSessions(1, config.cwd)[0];
     if (recent) initialSession = sessionStore.loadSession(recent.id) ?? undefined;
+    if (!initialSession) return fail("unknown_session", "No saved session for this workspace. Omit -c to start a new one.");
+  }
+  if (initialSession) {
+    if (!sameWorkspace(config.cwd, initialSession.cwd)) {
+      return fail("workspace_mismatch", `Resume this session from its original workspace: ${initialSession.cwd}`);
+    }
+    if (!parsed.cliConfig.model && !envRef.AIVOKEY_MODEL) config.model = initialSession.model;
+    if (!parsed.cliConfig.wire && !envRef.AIVOKEY_WIRE) config.wire = initialSession.wire;
+    initialSession.model = config.model;
+    initialSession.wire = config.wire;
   }
 
   let inThinkingBlock = false;
@@ -1875,6 +1837,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   };
   const suppressStdoutStream = Boolean(
     parsed.json ||
+      parsed.verify ||
       parsed.outputSchema ||
       (parsed.command === "review" &&
         (parsed.reviewFormat === "sarif" || parsed.reviewFormat === "json")),
@@ -1924,6 +1887,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       : config;
   const agent = new AivoAgent({
     config: agentConfig,
+    fallbackWire: parsed.fallbackWire,
     catalog,
     sessionStore,
     session: initialSession,
@@ -1952,12 +1916,11 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         const formatted = safe.replace(/\n/g, `\n${c.slate("│ ")}`);
         process.stderr.write(c.dim(formatted));
       },
-      onTextDelta: (d) => {
+      onTextDelta: suppressStdoutStream && !emitEvent ? undefined : (d) => {
         if (emitEvent) {
           emitEvent({ type: "text", text: d });
           return;
         }
-        if (suppressStdoutStream) return;
         turnSpinner.stop();
         closeThinkingBlock();
         const safe = textSanitizer.push(d);
@@ -2012,14 +1975,8 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           summary: details?.summary,
         });
         process.stderr.write(`\n${card}\n`);
-        if (!isError && details?.diff) {
-          process.stderr.write(
-            renderUnifiedDiff(
-              details.diff.filePath,
-              details.diff.before,
-              details.diff.after,
-            ) + "\n",
-          );
+        for (const diff of isError ? [] : toolDiffs(details)) {
+          process.stderr.write(renderUnifiedDiff(diff.filePath, diff.before, diff.after) + "\n");
         }
         if (!isError && name === "todo_write") {
           process.stderr.write(renderTodoBoard(agent.todos) + "\n");
@@ -2046,18 +2003,20 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         }
       },
       confirmAction: async (description) => {
-        if (emitEvent || parsed.json || !stdin.isTTY) return false;
+        if (emitEvent || parsed.json || parsed.outputSchema || !stdin.isTTY) return false;
         turnSpinner.stop();
         const decision = await interactiveConfirmBar(description);
         return decision !== "no";
       },
       confirmActionChoice: async (description) => {
-        if (emitEvent || parsed.json || !stdin.isTTY) return "no";
+        if (emitEvent || parsed.json || parsed.outputSchema || !stdin.isTTY) return "no";
         turnSpinner.stop();
         return interactiveConfirmBar(description);
       },
       chooseStrategy: async ({ teamName, recommendedMode }) => {
-        if (!stdin.isTTY || !stdout.isTTY || opts.writeOut) return recommendedMode;
+        if (emitEvent || parsed.json || parsed.outputSchema || !stdin.isTTY || !stdout.isTTY || opts.writeOut) {
+          return recommendedMode;
+        }
         turnSpinner.stop();
         const picked = await interactiveSelect<"subagent-driven" | "native">({
           title: `Choose Execution Strategy — ${teamName}`,
@@ -2083,9 +2042,27 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
   });
 
   if (parsed.command === "status") {
-    writeOut(formatDetailedStatus(agent, keyStatus));
-    agent.dispose();
-    return 0;
+    try {
+      if (parsed.json) {
+        if (!config.apiKey) return fail("missing_api_key", "Run aivo login or set AIVOKEY_API_KEY.");
+        if (!keyStatus) return fail("quota_unavailable", "Could not inspect the current account. Check aivo doctor.");
+        const s = agent.session;
+        writeOut(JSON.stringify({
+          model: config.model, wire: config.wire, mode: config.mode,
+          account: keyStatus,
+          session: initialSession ? {
+            id: s.id, inputTokens: s.totalInputTokens, outputTokens: s.totalOutputTokens,
+            cacheReadTokens: s.totalCacheReadTokens, cacheWriteTokens: s.totalCacheWriteTokens,
+            costMicro: s.totalCostMicro,
+          } : null,
+        }, (_key, value) => typeof value === "bigint" ? value.toString() : value));
+      } else {
+        writeOut(formatDetailedStatus(agent, keyStatus));
+      }
+      return 0;
+    } finally {
+      agent.dispose();
+    }
   }
 
   if (parsed.command === "config") {
@@ -2130,63 +2107,12 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     });
   }
 
-  if (parsed.command === "workflow") {
-    if (!parsed.prompt.trim()) {
-      writeOut('Usage: aivo workflow "<goal>" [--team <id>]');
-      agent.dispose();
-      return 1;
-    }
-    if (!config.apiKey) {
-      writeOut(
-        "Error: AIVOKEY_API_KEY is not set. Run `aivo login <sk-aivo_...>` or pass `--api-key`.",
-      );
-      agent.dispose();
-      return 1;
-    }
-    try {
-      const out = await agent.executeTeamWorkflow(parsed.prompt, config.team);
-      flushTextStream();
-      if (parsed.json) {
-        writeOut(JSON.stringify({ sessionId: agent.session.id, text: out }));
-      } else if (opts.writeOut || !streamedAnyText) {
-        writeOut(out);
-      } else {
-        writeOut("");
-      }
-      return 0;
-    } finally {
-      turnSpinner.stop();
-      closeThinkingBlock();
-      await agent.tracer.flush();
-      persistMetricsSnapshot(agent.metrics);
-      agent.backgroundJobs.stopAll();
-      agent.dispose();
-    }
-  }
-
-  if (parsed.command === "run") {
-    if (!parsed.prompt.trim()) {
-      writeOut('Usage: aivo run "<prompt>" (or aivo -p "<prompt>")');
-      agent.dispose();
-      return 1;
-    }
-    if (!config.apiKey) {
-      writeOut(
-        "Error: AIVOKEY_API_KEY is not set. Run `aivo login <sk-aivo_...>` or pass `--api-key`.",
-      );
-      agent.dispose();
-      return 1;
-    }
-    let loadedSchema: { schema: Record<string, unknown>; source: string } | null = null;
-    if (parsed.outputSchema) {
-      try {
-        loadedSchema = loadOutputSchema(parsed.outputSchema, config.cwd);
-      } catch (err) {
-        writeErr(`Error: ${err instanceof Error ? err.message : String(err)}`);
-        agent.dispose();
-        return 1;
-      }
-    }
+  if (parsed.command === "run" || parsed.command === "workflow") {
+    const abort = new AbortController();
+    const interrupt = () => abort.abort();
+    if (opts.signal?.aborted) interrupt();
+    else opts.signal?.addEventListener("abort", interrupt, { once: true });
+    if (!opts.writeOut) process.once("SIGINT", interrupt);
     const agentT0 = Date.now();
     emitEvent?.({
       type: "start",
@@ -2199,10 +2125,40 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       const effectivePrompt = loadedSchema
         ? `${parsed.prompt}${buildStructuredOutputInstruction(loadedSchema.schema)}`
         : parsed.prompt;
+      const checks = loadedSchema || parsed.verify ? new CompletionChecks({
+        schema: loadedSchema,
+        schemaRetries: parsed.schemaRetries,
+        commands: parsed.verify ?? [],
+        verifyRetries: parsed.verifyRetries,
+        emitEvent,
+        onCheck: (v) => {
+          if (!parsed.json && !emitEvent) {
+            writeErr(sanitizeTerminalText(`[verify ${v.attempt}] ${v.passed ? "PASS" : "FAIL"} ${v.command} (${v.durationMs}ms)`));
+          }
+        },
+      }) : undefined;
       let res;
       try {
-        res = await agent.runUserPrompt(effectivePrompt);
+        res = await agent.runUserPrompt(
+          effectivePrompt, abort.signal, checks,
+          parsed.command === "workflow" ? { team: config.team } : undefined,
+        );
       } catch (err) {
+        if (abort.signal.aborted) {
+          flushTextStream();
+          fail("cancelled", "Run interrupted by user.");
+          return 130;
+        }
+        if (err instanceof ToolLoopError) {
+          flushTextStream();
+          fail(err.code, err.message);
+          return 2;
+        }
+        if (err instanceof SessionConflictError) {
+          flushTextStream();
+          fail(err.code, err.message);
+          return 2;
+        }
         if (err instanceof BudgetExceededError) {
           flushTextStream();
           emitEvent?.({
@@ -2235,69 +2191,35 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           type: "error",
           message: err instanceof Error ? err.message : String(err),
         });
+        if (parsed.eventsJson) return 1;
+        if (parsed.json) {
+          writeOut(JSON.stringify({ code: "run_failed", error: err instanceof Error ? err.message : String(err) }));
+          return 1;
+        }
         throw err;
       }
 
-      let validatedStructuredOutput: unknown = undefined;
-      if (loadedSchema) {
-        const maxRetries = parsed.schemaRetries ?? 1;
-        let attempt = 0;
-        let lastErrors: string[] = [];
-        let passed = false;
-
-        while (true) {
-          const extracted = extractJsonCandidate(res.finalText);
-          if (extracted.ok) {
-            const check = validateAgainstJsonSchema(extracted.value, loadedSchema.schema);
-            if (check.ok) {
-              validatedStructuredOutput = extracted.value;
-              passed = true;
-              break;
-            }
-            lastErrors = check.errors;
-          } else {
-            lastErrors = [extracted.error];
-          }
-
-          if (attempt >= maxRetries) break;
-          attempt++;
-          res = await agent.runUserPrompt(
-            buildSchemaCorrectionPrompt(loadedSchema.schema, lastErrors),
-          );
+      const validatedStructuredOutput = checks?.structuredOutput;
+      const checkDetails = {
+        ...(res.wireFallbacks ? { wireFallbacks: res.wireFallbacks } : {}),
+        ...(parsed.verify ? { verification: checks?.verification } : {}),
+        ...(res.incomplete ? { incomplete: true } : {}),
+        ...(res.unmergedWorktrees ? { unmergedWorktrees: res.unmergedWorktrees } : {}),
+      };
+      if (checks?.failure) {
+        flushTextStream();
+        const { code, message, errors } = checks.failure;
+        emitEvent?.({ type: "error", code, message, errors });
+        if (parsed.json && !parsed.eventsJson) {
+          writeOut(JSON.stringify({
+            sessionId: agent.session.id, error: message, code, errors, text: res.finalText,
+            steps: res.steps, usage: res.turnUsage, costMicro: res.turnCostMicro.toString(), ...checkDetails,
+          }));
+        } else if (!parsed.eventsJson) {
+          writeErr(c.rose(sanitizeTerminalText([message, ...errors].join("\n"))));
         }
-
-        if (!passed) {
-          flushTextStream();
-          emitEvent?.({
-            type: "error",
-            code: "schema_validation_failed",
-            message: `Output did not match schema (${loadedSchema.source}).`,
-            errors: lastErrors,
-          });
-          if (parsed.json && !parsed.eventsJson) {
-            writeOut(
-              JSON.stringify(
-                {
-                  error: `Output did not match schema (${loadedSchema.source}).`,
-                  code: "schema_validation_failed",
-                  errors: lastErrors,
-                  text: res.finalText,
-                },
-                null,
-                2,
-              ),
-            );
-          } else if (!parsed.eventsJson) {
-            writeErr(
-              c.rose(
-                `Schema validation failed (${loadedSchema.source}):\n${lastErrors.map((e) => `  • ${e}`).join("\n")}`,
-              ),
-            );
-          }
-          return 2;
-        }
+        return 2;
       }
-
       flushTextStream();
       const agentTimeMs = Math.max(1, Date.now() - agentT0);
       emitEvent?.({
@@ -2313,6 +2235,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
         costMicro: res.turnCostMicro.toString(),
         cacheSavedMicro: res.turnCacheSavedMicro.toString(),
         elapsedMs: Date.now() - streamStartMs,
+        ...checkDetails,
         ...(loadedSchema ? { structuredOutput: validatedStructuredOutput } : {}),
       });
       if (parsed.json && !parsed.eventsJson) {
@@ -2321,6 +2244,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
             sessionId: agent.session.id,
             model: agent.config.model,
             text: res.finalText,
+            ...checkDetails,
             ...(loadedSchema ? { structuredOutput: validatedStructuredOutput } : {}),
             steps: res.steps,
             agentTimeMs,
@@ -2330,28 +2254,32 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
           }),
         );
       } else if (loadedSchema && !parsed.eventsJson) {
-        writeOut(JSON.stringify(validatedStructuredOutput, null, 2));
+        if (res.incomplete) writeErr("Task incomplete. No verified structured output was produced.");
+        else writeOut(JSON.stringify(validatedStructuredOutput, null, 2));
       } else if (!parsed.eventsJson) {
-        writeOut("");
+        writeOut(parsed.verify || !streamedAnyText ? sanitizeTerminalText(res.finalText) : "");
       }
       if (parsed.metricsProm || parsed.metricsJson) {
         const metrics = agent.metrics;
+        const writeMetrics = parsed.eventsJson || parsed.json || loadedSchema ? writeErr : writeOut;
         if (parsed.metricsJson) {
-          writeOut(JSON.stringify(metrics.toJSON(), null, 2));
+          writeMetrics(JSON.stringify(metrics.toJSON(), null, 2));
         } else {
-          writeOut(metrics.toPrometheus());
+          writeMetrics(metrics.toPrometheus());
         }
       }
       if (parsed.tracePath) {
         writeErr(`Trace written to ${parsed.tracePath} (${agent.tracer.listSpans().length} spans)`);
       }
-      return 0;
+      return res.incomplete ? 2 : 0;
     } finally {
+      opts.signal?.removeEventListener("abort", interrupt);
+      if (!opts.writeOut) process.off("SIGINT", interrupt);
       turnSpinner.stop();
       closeThinkingBlock();
       await agent.tracer.flush();
       persistMetricsSnapshot(agent.metrics);
-      agent.backgroundJobs.stopAll();
+      await Promise.all([agent.backgroundJobs.stopAllAndWait(), agent.lspManager.disposeAndWait()]);
       agent.dispose();
     }
   }
@@ -2361,7 +2289,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       writeOut(
         "`aivo mini` requires an interactive terminal. Use `aivo -p \"<prompt>\"` for one-shot runs.",
       );
-      agent.backgroundJobs.stopAll();
+      await agent.backgroundJobs.stopAllAndWait();
       agent.dispose();
       return 1;
     }
@@ -2384,7 +2312,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
       turnSpinner.stop();
       await agent.tracer.flush();
       persistMetricsSnapshot(agent.metrics);
-      agent.backgroundJobs.stopAll();
+      await Promise.all([agent.backgroundJobs.stopAllAndWait(), agent.lspManager.disposeAndWait()]);
       agent.dispose();
     }
   }
@@ -2393,7 +2321,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     writeOut(
       "AivoCode TUI requires an interactive terminal. Use `aivo -p \"<prompt>\"` for one-shot runs or `aivo mini` in a TTY.",
     );
-    agent.backgroundJobs.stopAll();
+    await agent.backgroundJobs.stopAllAndWait();
     agent.dispose();
     return 1;
   }
@@ -2421,7 +2349,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     turnSpinner.stop();
     await agent.tracer.flush();
     persistMetricsSnapshot(agent.metrics);
-    agent.backgroundJobs.stopAll();
+    await Promise.all([agent.backgroundJobs.stopAllAndWait(), agent.lspManager.disposeAndWait()]);
     agent.dispose();
   }
 }

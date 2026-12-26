@@ -1,0 +1,104 @@
+{
+  "date": "2026-12-26",
+  "platform": "Windows 10.0.26300 x64",
+  "shell": "PowerShell 7.7.0",
+  "node": "26.13.1",
+  "sessionListing": {
+    "node": "v26.13.1",
+    "platform": "win32",
+    "sessions": 32,
+    "bytes": 33571670,
+    "trials": 11,
+    "medianMs": {
+      "current": 31.09,
+      "baseline": 91.18
+    }
+  },
+  "launch": {
+    "warmups": 1,
+    "rounds": 9,
+    "unit": "ms",
+    "order": "reversed each round",
+    "workload": "CLI launch to process exit, stdout and stderr captured, no model calls",
+    "programs": [
+      {
+        "name": "AivoCode aadec9d",
+        "version": "1.6.1",
+        "entry": "node dist/bin.js",
+        "--help": {
+          "median": 231.03,
+          "samples": [269.94, 238.41, 213.82, 217.59, 204.57, 227.57, 259.38, 297.56, 231.03]
+        },
+        "--version": {
+          "median": 276.83,
+          "samples": [214.68, 210.86, 276.83, 278.02, 292.91, 258.5, 251.49, 283.19, 317.57]
+        }
+      },
+      {
+        "name": "AivoCode lokal",
+        "version": "1.6.1",
+        "entry": "node dist/bin.js",
+        "--help": {
+          "median": 65.93,
+          "samples": [96.78, 63.51, 59.81, 65.33, 60.46, 66.71, 137.08, 72.03, 65.93]
+        },
+        "--version": {
+          "median": 61.98,
+          "samples": [60.43, 49.28, 51.55, 61.98, 75.07, 93.6, 65.03, 53.96, 107.65]
+        }
+      },
+      {
+        "name": "Claude Code",
+        "version": "2.1.302",
+        "entry": "claude.exe",
+        "--help": {
+          "median": 193.53,
+          "samples": [211.75, 193.53, 227.18, 204.89, 172.43, 190.16, 176.81, 184.05, 194.45]
+        },
+        "--version": {
+          "median": 38.64,
+          "samples": [34.97, 23.89, 38.64, 38.92, 45.83, 37.48, 42.79, 33.9, 46.44]
+        }
+      },
+      {
+        "name": "Codex",
+        "version": "0.180.0-alpha.5.1",
+        "entry": "codex.exe",
+        "--help": {
+          "median": 37.41,
+          "samples": [57.08, 37.25, 53.72, 37.82, 35.49, 37.41, 31.85, 52.17, 33.51]
+        },
+        "--version": {
+          "median": 37.55,
+          "samples": [35.47, 29.22, 40.23, 34.21, 46.64, 52.53, 34.91, 37.55, 41.11]
+        }
+      },
+      {
+        "name": "OpenCode",
+        "version": "2.6.7",
+        "entry": "opencode.cmd",
+        "--help": {
+          "median": 178.28,
+          "samples": [159.2, 170.28, 212.41, 172.04, 197.4, 171.79, 203.57, 178.28, 185.51]
+        },
+        "--version": {
+          "median": 177.47,
+          "samples": [165.86, 175.84, 177.47, 176.94, 178.09, 190.52, 183.29, 196.9, 171.19]
+        }
+      },
+      {
+        "name": "DeepSeek Harness",
+        "version": "0.3.0-rc.2",
+        "entry": "dsh.cmd",
+        "--help": {
+          "median": 265.44,
+          "samples": [331.88, 254.79, 250.47, 374.97, 377.79, 426.48, 265.44, 217.52, 259.58]
+        },
+        "--version": {
+          "median": 277.38,
+          "samples": [264.42, 309.47, 326.39, 283.41, 277.38, 259.22, 244.44, 375.46, 268.91]
+        }
+      }
+    ]
+  }
+}

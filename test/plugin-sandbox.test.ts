@@ -143,6 +143,7 @@ describe("plugin manifest & capability sandbox (v1.4.0)", () => {
       cwd: wsDir,
       globalPluginsDir,
       allowWorkspacePlugins: false,
+      startupTimeoutMs: 5000,
       callTimeoutMs: 400,
     });
 
@@ -189,7 +190,7 @@ describe("plugin manifest & capability sandbox (v1.4.0)", () => {
       if (prevAllowed === undefined) delete process.env.ALLOWED_PLUGIN_VAR;
       else process.env.ALLOWED_PLUGIN_VAR = prevAllowed;
     }
-  });
+  }, 12_000);
 
   it("enforces global-only opt-in policy for workspace manifest plugins and CLI enable/disable/inspect", async () => {
     const dir = makeTmpDir();

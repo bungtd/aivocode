@@ -49,10 +49,10 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function withTempDir<T>(fn: (dir: string) => T): T {
+async function withTempDir<T>(fn: (dir: string) => T | Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "aivo-update-"));
   try {
-    return fn(dir);
+    return await fn(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
@@ -105,8 +105,8 @@ describe("update cache", () => {
     );
   });
 
-  it("survives a corrupt cache file", () => {
-    withTempDir((dir) => {
+  it("survives a corrupt cache file", async () => {
+    await withTempDir((dir) => {
       const path = join(dir, "update-check.json");
       writeUpdateCache(path, { checkedAt: 5, latest: "1.2.0", downloadUrl: MANIFEST.downloadUrl });
       expect(readUpdateCache(path)).toEqual({
@@ -118,8 +118,8 @@ describe("update cache", () => {
     });
   });
 
-  it("rejects a cache with a non-numeric timestamp", () => {
-    withTempDir((dir) => {
+  it("rejects a cache with a non-numeric timestamp", async () => {
+    await withTempDir((dir) => {
       const path = join(dir, "update-check.json");
       writeUpdateCache(path, { checkedAt: 0, latest: "1.2.0", downloadUrl: null });
       const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;

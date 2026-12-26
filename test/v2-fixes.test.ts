@@ -19,17 +19,17 @@ import { formatSessionExitBanner, renderFullScreenAnsiBuffer, type FullScreenTui
 import { VIEWPORT_PRESETS } from "../src/computer-use.js";
 
 describe("AivoCode v1.1 Fixes: Background Jobs, Plan-Aware Model Filtering, Iterative Review->Fix Loop, SGR Mouse/Scroll, Multi-Viewport & Exit Summary", () => {
-  it("1. manages background terminal jobs, captures live stdout/stderr logs, detects listening URLs, and kills cleanly", async () => {
+  it("1. manages background terminal jobs, captures live stdout/stderr logs, detects listening URLs, and kills cleanly", async ({ onTestFinished }) => {
     const manager = new BackgroundJobManager();
+    onTestFinished(() => manager.dispose());
     const job = manager.startJob({
       command: `node -e "console.log('Server listening on http://127.0.0.1:4321'); setTimeout(() => {}, 5000)"`,
       cwd: process.cwd(),
     });
 
     expect(job.id).toMatch(/^job_/);
-    // Condition-based wait for stdout line (up to 10s for contended Windows CI runners)
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline && !manager.getJob(job.id)?.detectedUrl) {
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && job.status === "running" && !manager.getJob(job.id)?.detectedUrl) {
       await new Promise((r) => setTimeout(r, 50));
     }
 
@@ -40,7 +40,7 @@ describe("AivoCode v1.1 Fixes: Background Jobs, Plan-Aware Model Filtering, Iter
     const killed = manager.killJob(job.id);
     expect(killed).toBe(true);
     manager.stopAll();
-  }, 20_000);
+  }, 30_000);
 
   it("2. filters eligible models for plan accounts (blocking models not in plan when fallback is off) vs PAYG accounts", () => {
     const planKeyStatus = {

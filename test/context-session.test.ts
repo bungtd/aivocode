@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -54,6 +54,33 @@ describe("Context manager, @file mentions, compaction, and JSONL sessions", () =
     expect(afterTokens).toBeLessThan(beforeTokens / 3);
     expect(compacted[compacted.length - 1]?.content).toBe("Updated bar.ts");
     expect(compacted[0]?.content).toContain("[Compacted Session Summary]");
+  });
+
+  it("reads cached session counts and falls back for old or appended transcripts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aivo-count-"));
+    try {
+      const store = new SessionStore(dir);
+      const session = store.createSession({ model: "model", wire: "chat", cwd: dir });
+      session.messages.push({ role: "user", content: "Halo ☀️\n".repeat(12_000) });
+      store.saveSession(session);
+      const path = join(dir, session.id + ".jsonl");
+      const [header, ...lines] = readFileSync(path, "utf8").split("\n");
+      const meta = JSON.parse(header!);
+      expect(meta.messageCount).toBe(1);
+      expect(meta.transcriptBytes).toBe(Buffer.byteLength(lines.join("\n")));
+      expect(store.listSessions(1, dir)[0]?.messageCount).toBe(1);
+      const another = '{"type":"message","message":{"role":"assistant","content":"ok"}}';
+      appendFileSync(path, "\r\n" + another);
+      expect(store.listSessions(1, dir)[0]?.messageCount).toBe(2);
+      expect(store.loadSession(session.id)?.messages).toHaveLength(2);
+      const legacy = JSON.stringify({ type: "meta", model: "a".repeat(4095) + "✨", cwd: dir });
+      writeFileSync(path, legacy + "\r\n" + lines.join("\n") + " \t\r\n" + another);
+      expect(store.listSessions(1, dir)[0]?.messageCount).toBe(2);
+      expect(store.listSessions(1, dir)[0]?.model.endsWith("✨")).toBe(true);
+      expect(store.listSessions(1, join(dir, "elsewhere"))).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("persists, lists, loads, and forks JSONL sessions", () => {

@@ -53,7 +53,7 @@ export function runSessionsSubcommand(ctx: SessionsCommandContext): number {
   }
 
   if (sub === "fork") {
-    const targetId = tokens[1]?.trim() || ctx.sessionId || sessionStore.listSessions(1)[0]?.id;
+    const targetId = tokens[1]?.trim() || ctx.sessionId || sessionStore.listSessions(1, ctx.cwd)[0]?.id;
     if (!targetId) {
       ctx.writeOut("No saved sessions found to fork.");
       return 1;
@@ -98,7 +98,7 @@ export function runSessionsSubcommand(ctx: SessionsCommandContext): number {
   }
 
   if (sub === "export") {
-    const targetId = tokens[1]?.trim() || ctx.sessionId || sessionStore.listSessions(1)[0]?.id;
+    const targetId = tokens[1]?.trim() || ctx.sessionId || sessionStore.listSessions(1, ctx.cwd)[0]?.id;
     if (!targetId) {
       ctx.writeOut("No saved sessions found to export.");
       return 1;

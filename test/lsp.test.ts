@@ -12,10 +12,7 @@ const FIXTURE = fileURLToPath(new URL("./fixtures/lsp-server.mjs", import.meta.u
 const managers: LspManager[] = [];
 
 afterEach(async () => {
-  for (const manager of managers.splice(0)) manager.dispose();
-  // Windows keeps the language-server child's file handles open briefly after
-  // dispose(); yielding here keeps rmSync from racing the OS.
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await Promise.all(managers.splice(0).map((manager) => manager.disposeAndWait()));
 });
 
 function createManager(cwd: string): LspManager {
@@ -99,10 +96,10 @@ describe("LSP code intelligence", () => {
 
   it("starts a stdio server and exposes diagnostics, hover, definitions, references and symbols", async () => {
     const dir = mkdtempSync(join(tmpdir(), "aivo-lsp-"));
+    const manager = createManager(dir);
     try {
       const file = join(dir, "a.ts");
       writeFileSync(file, "export function mockFn() {\n  return 1;\n}\n", "utf8");
-      const manager = createManager(dir);
       expect(manager.hasServers()).toBe(true);
       expect(manager.formatStatus()).toContain("mock");
 
@@ -126,18 +123,18 @@ describe("LSP code intelligence", () => {
       const workspace = await manager.workspaceSymbols("mock");
       expect(workspace[0]?.symbols[0]?.name).toBe("mockFn");
       expect(manager.getStatuses()[0]?.state).toBe("ready");
-      manager.dispose();
     } finally {
+      await manager.disposeAndWait();
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
-  });
+  }, 20_000);
 
   it("registers lsp_* tools and formats results for the agent", async () => {
     const dir = mkdtempSync(join(tmpdir(), "aivo-lsp-tools-"));
+    const manager = createManager(dir);
     try {
       const file = join(dir, "a.ts");
       writeFileSync(file, "export function mockFn() {\n  return 1;\n}\n", "utf8");
-      const manager = createManager(dir);
       const tools = createToolset({
         cwd: dir,
         mode: "auto",
@@ -192,9 +189,28 @@ describe("LSP code intelligence", () => {
       expect(edit.isError).toBeFalsy();
       expect(edit.output).toContain("LSP diagnostics");
       expect(edit.output).toContain("mock diagnostic");
-      manager.dispose();
     } finally {
+      await manager.disposeAndWait();
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
-  });
+  }, 20_000);
+
+  it("cancels initialization on restart and does not revive a disposed manager", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aivo-lsp-restart-"));
+    const manager = createManager(dir);
+    try {
+      const file = join(dir, "a.ts");
+      writeFileSync(file, "export const a = 1");
+      const interrupted = expect(manager.diagnostics(file)).rejects.toThrow(/disposed/i);
+      await manager.restart("mock");
+      await interrupted;
+      expect(manager.getStatuses()[0]?.state).toBe("idle");
+      expect((await manager.diagnostics(file)).diagnostics).toHaveLength(1);
+      await manager.disposeAndWait();
+      await expect(manager.diagnostics(file)).rejects.toThrow(/disposed/i);
+    } finally {
+      await manager.disposeAndWait();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }, 20_000);
 });

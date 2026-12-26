@@ -444,6 +444,12 @@ const WIN32_DPI_PREAMBLE = [
 ].join(" ");
 
 export function findHeadlessBrowserBinary(): string | null {
+  const configured = process.env.AIVO_BROWSER_PATH?.trim();
+  if (configured && isAbsolute(configured)) {
+    try {
+      if (statSync(configured, { throwIfNoEntry: false })?.isFile()) return configured;
+    } catch { /* Continue with standard paths if the override is inaccessible. */ }
+  }
   const candidates =
     process.platform === "win32"
       ? [

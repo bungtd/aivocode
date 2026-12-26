@@ -37,6 +37,11 @@ export function isPathInside(root: string, target: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !rel.startsWith("..\\");
 }
 
+/** Match the actual project root, including symlinked roots and Windows path casing. */
+export function sameWorkspace(left: string, right: string): boolean {
+  return relative(policyRealPath(left), policyRealPath(right)) === "";
+}
+
 /** Normalized workspace-relative path using forward slashes (or "." for the root). */
 export function toWorkspaceRelative(root: string, target: string): string {
   const rel = relative(resolve(root), resolve(target)).replace(/\\/g, "/");

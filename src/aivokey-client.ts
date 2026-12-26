@@ -592,6 +592,7 @@ export async function fetchModels(
     }
     const res = await fetchFn(endpointUrl(baseUrl, "models"), {
       method: "GET",
+      redirect: "error",
       headers,
       signal: timeout.signal,
     });
@@ -634,6 +635,7 @@ export async function inspectKey(
   try {
     res = await fetchFn(endpointUrl(baseUrl, "key"), {
       method: "GET",
+      redirect: "error",
       headers: {
         ...clientHeaders(),
         authorization: `Bearer ${apiKey}`,
@@ -642,8 +644,8 @@ export async function inspectKey(
       signal: timeout.signal,
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`GET /v1/key failed (${res.status}): ${text || res.statusText}`);
+      void res.body?.cancel().catch(() => {});
+      throw new Error(`GET /v1/key failed (HTTP ${res.status})`);
     }
   } catch (err) {
     timeout.clear();
@@ -663,7 +665,10 @@ export async function inspectKey(
   } finally {
     timeout.clear();
   }
-  const mode = raw.mode === "plan" ? "plan" : "payg";
+  if (!raw || (raw.mode !== "plan" && raw.mode !== "payg")) {
+    throw new Error("GET /v1/key returned an invalid account response");
+  }
+  const mode = raw.mode;
   const balanceMicro = safeBigInt(raw.balance_micro);
   const fallbackEnabled = raw.fallback_enabled === true;
 

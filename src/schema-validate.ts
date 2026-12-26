@@ -4,6 +4,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { compileSchema, isPlainObject, type Schema, type SchemaObject } from "./schema-check.js";
 
 export interface LoadedOutputSchema {
   schema: Record<string, unknown>;
@@ -18,12 +19,8 @@ export type ExtractedJsonResult =
   | { ok: true; value: unknown; rawJson: string }
   | { ok: false; error: string };
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 function deepEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
+  if (a === b) return true;
   if (typeof a !== typeof b || a === null || b === null) return false;
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
@@ -69,7 +66,7 @@ function matchesSingleType(value: unknown, expected: string): boolean {
     case "object":
       return isPlainObject(value);
     default:
-      return true;
+      return false;
   }
 }
 
@@ -99,7 +96,7 @@ export function loadOutputSchema(rawArg: string, cwd: string): LoadedOutputSchem
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(rawJson.replace(/^\uFEFF/, ""));
   } catch (err) {
     throw new Error(
       `Invalid JSON in output schema (${source}): ${err instanceof Error ? err.message : String(err)}`,
@@ -108,6 +105,7 @@ export function loadOutputSchema(rawArg: string, cwd: string): LoadedOutputSchem
   if (!isPlainObject(parsed)) {
     throw new Error(`Output schema (${source}) must be a JSON object.`);
   }
+  compileSchema(parsed);
   return { schema: parsed, source };
 }
 
@@ -121,13 +119,8 @@ export function extractJsonCandidate(rawText: string): ExtractedJsonResult {
     return { ok: false, error: "Model returned empty output; expected valid JSON." };
   }
 
-  const candidates: string[] = [];
-  if (
-    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-    (trimmed.startsWith("[") && trimmed.endsWith("]"))
-  ) {
-    candidates.push(trimmed);
-  }
+  // JSON permits scalar values too. Prefer the entire answer over a nested object.
+  const candidates: string[] = [trimmed];
 
   const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
   let match: RegExpExecArray | null;
@@ -139,19 +132,15 @@ export function extractJsonCandidate(rawText: string): ExtractedJsonResult {
     candidates.push(fenced[i]!);
   }
 
-  // Fallback: outermost `{ ... }` or `[ ... ]` slice
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
-  }
-  const firstBracket = trimmed.indexOf("[");
-  const lastBracket = trimmed.lastIndexOf("]");
-  if (firstBracket !== -1 && lastBracket > firstBracket) {
-    candidates.push(trimmed.slice(firstBracket, lastBracket + 1));
+  // With surrounding prose, preserve the outer container. Never accept an
+  // inner object from a truncated array or a malformed enclosing document.
+  const start = trimmed.search(/[\[{]/);
+  if (start !== -1 && !fenced.length) {
+    const end = trimmed.lastIndexOf(trimmed[start] === "[" ? "]" : "}");
+    if (end > start && !/[{}\[\]]/.test(trimmed.slice(end + 1))) candidates.push(trimmed.slice(start, end + 1));
   }
 
-  for (const candidate of candidates) {
+  for (const candidate of new Set(candidates)) {
     try {
       const value = JSON.parse(candidate) as unknown;
       return { ok: true, value, rawJson: candidate };
@@ -163,171 +152,143 @@ export function extractJsonCandidate(rawText: string): ExtractedJsonResult {
   return { ok: false, error: "Could not parse valid JSON from model response." };
 }
 
-function validateNode(
-  value: unknown,
-  schema: Record<string, unknown>,
-  path: string,
-  errors: string[],
-  depth: number,
-): void {
-  if (depth > 32) {
-    errors.push(`${path}: maximum schema nesting depth exceeded`);
-    return;
+// Use decimal places from the JSON representation to avoid binary rounding
+// errors such as 0.3 % 0.1. This is exact for the values JSON.parse produced.
+function isMultipleOf(n: number, by: number): boolean {
+  function decimal(value: number) {
+    const [mantissa, exponent = "0"] = value.toString().split("e");
+    const [whole, fraction = ""] = mantissa!.split(".");
+    return { digits: BigInt(whole + fraction), scale: Number(exponent) - fraction.length };
   }
+  const a = decimal(n);
+  const b = decimal(by);
+  const shift = a.scale - b.scale;
+  return (a.digits * 10n ** BigInt(Math.max(0, shift))) % (b.digits * 10n ** BigInt(Math.max(0, -shift))) === 0n;
+}
 
-  if (Object.prototype.hasOwnProperty.call(schema, "const")) {
-    if (!deepEqual(value, schema.const)) {
-      errors.push(`${path}: expected constant ${JSON.stringify(schema.const)}`);
-    }
-  }
-
-  if (Array.isArray(schema.enum)) {
-    if (!schema.enum.some((entry) => deepEqual(value, entry))) {
-      errors.push(`${path}: value must be one of ${JSON.stringify(schema.enum)}`);
-    }
-  }
-
-  if (typeof schema.type === "string") {
-    if (!matchesSingleType(value, schema.type)) {
-      errors.push(`${path}: expected ${schema.type}, got ${jsonTypeOf(value)}`);
-      return;
-    }
-  } else if (Array.isArray(schema.type)) {
-    const allowed = schema.type.filter((t): t is string => typeof t === "string");
-    if (allowed.length > 0 && !allowed.some((t) => matchesSingleType(value, t))) {
-      errors.push(`${path}: expected one of [${allowed.join(", ")}], got ${jsonTypeOf(value)}`);
-      return;
-    }
-  }
-
-  if (typeof value === "string") {
-    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
-      errors.push(`${path}: string length ${value.length} < minLength ${schema.minLength}`);
-    }
-    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
-      errors.push(`${path}: string length ${value.length} > maxLength ${schema.maxLength}`);
-    }
-    if (typeof schema.pattern === "string") {
-      try {
-        const re = new RegExp(schema.pattern);
-        if (!re.test(value)) {
-          errors.push(`${path}: string does not match pattern /${schema.pattern}/`);
-        }
-      } catch {
-        /* ignore invalid regex in user schema */
-      }
-    }
-  }
-
-  if (typeof value === "number" && Number.isFinite(value)) {
-    if (typeof schema.minimum === "number" && value < schema.minimum) {
-      errors.push(`${path}: ${value} < minimum ${schema.minimum}`);
-    }
-    if (typeof schema.maximum === "number" && value > schema.maximum) {
-      errors.push(`${path}: ${value} > maximum ${schema.maximum}`);
-    }
-    if (typeof schema.exclusiveMinimum === "number" && value <= schema.exclusiveMinimum) {
-      errors.push(`${path}: ${value} <= exclusiveMinimum ${schema.exclusiveMinimum}`);
-    }
-    if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) {
-      errors.push(`${path}: ${value} >= exclusiveMaximum ${schema.exclusiveMaximum}`);
-    }
-  }
-
-  if (Array.isArray(value)) {
-    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
-      errors.push(`${path}: array length ${value.length} < minItems ${schema.minItems}`);
-    }
-    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
-      errors.push(`${path}: array length ${value.length} > maxItems ${schema.maxItems}`);
-    }
-    if (isPlainObject(schema.items)) {
-      for (let i = 0; i < value.length; i++) {
-        validateNode(value[i], schema.items, `${path}[${i}]`, errors, depth + 1);
-      }
-    }
-  }
-
-  if (isPlainObject(value)) {
-    if (Array.isArray(schema.required)) {
-      for (const reqKey of schema.required) {
-        if (typeof reqKey === "string" && !Object.prototype.hasOwnProperty.call(value, reqKey)) {
-          errors.push(`${path}.${reqKey}: missing required property`);
-        }
-      }
-    }
-
-    const props = isPlainObject(schema.properties) ? schema.properties : {};
-    for (const [k, propSchema] of Object.entries(props)) {
-      if (Object.prototype.hasOwnProperty.call(value, k) && isPlainObject(propSchema)) {
-        validateNode(value[k], propSchema, `${path}.${k}`, errors, depth + 1);
-      }
-    }
-
-    if (schema.additionalProperties === false) {
-      for (const k of Object.keys(value)) {
-        if (!Object.prototype.hasOwnProperty.call(props, k)) {
-          errors.push(`${path}.${k}: additional property is not allowed`);
-        }
-      }
-    } else if (isPlainObject(schema.additionalProperties)) {
-      for (const k of Object.keys(value)) {
-        if (!Object.prototype.hasOwnProperty.call(props, k)) {
-          validateNode(value[k], schema.additionalProperties, `${path}.${k}`, errors, depth + 1);
-        }
-      }
-    }
-  }
-
-  if (Array.isArray(schema.allOf)) {
-    for (const branch of schema.allOf) {
-      if (isPlainObject(branch)) {
-        validateNode(value, branch, path, errors, depth + 1);
-      }
-    }
-  }
-
-  if (Array.isArray(schema.anyOf)) {
-    const branches = schema.anyOf.filter(isPlainObject);
-    if (branches.length > 0) {
-      const matched = branches.some((branch) => {
-        const sub: string[] = [];
-        validateNode(value, branch, path, sub, depth + 1);
-        return sub.length === 0;
-      });
-      if (!matched) {
-        errors.push(`${path}: value does not satisfy any branch in anyOf`);
-      }
-    }
-  }
-
-  if (Array.isArray(schema.oneOf)) {
-    const branches = schema.oneOf.filter(isPlainObject);
-    if (branches.length > 0) {
-      let matchCount = 0;
-      for (const branch of branches) {
-        const sub: string[] = [];
-        validateNode(value, branch, path, sub, depth + 1);
-        if (sub.length === 0) matchCount++;
-      }
-      if (matchCount !== 1) {
-        errors.push(`${path}: expected value to match exactly 1 branch in oneOf (matched ${matchCount})`);
-      }
-    }
-  }
+function canonicalKey(value: unknown, depth = 0): string {
+  if (depth > 64) throw new Error("Maximum item depth exceeded.");
+  if (Array.isArray(value)) return "[" + value.map((v) => canonicalKey(v, depth + 1)).join(",") + "]";
+  if (!isPlainObject(value)) return JSON.stringify(value);
+  return "{" + Object.keys(value).sort().map((key) =>
+    JSON.stringify(key) + ":" + canonicalKey(value[key], depth + 1)).join(",") + "}";
 }
 
 /** Validates a parsed JSON value against a JSON Schema subset with path-precise errors. */
 export function validateAgainstJsonSchema(
   value: unknown,
-  schema: Record<string, unknown>,
+  schema: SchemaObject,
   rootPath: string = "$",
 ): JsonSchemaValidationResult {
   const errors: string[] = [];
-  validateNode(value, schema, rootPath, errors, 0);
+  try {
+    const { patterns, refs } = compileSchema(schema);
+    let visits = 0;
+    function visit(v: unknown, node: Schema, path: string, out: string[], depth: number): void {
+      if (depth > 128 || ++visits > 100_000) throw new Error("Schema validation complexity limit exceeded.");
+      if (out.length >= 32 || node === true) return;
+      if (node === false) {
+        out.push(`${path}: value is not allowed`);
+        return;
+      }
+      const check = (child: unknown) => visit(v, child as Schema, path, out, depth + 1);
+      const matches = (child: unknown, item: unknown = v) => {
+        const sub: string[] = [];
+        visit(item, child as Schema, path, sub, depth + 1);
+        return !sub.length;
+      };
+      const fail = (reason: string) => {
+        if (out.length < 32) out.push(`${path}: ${reason}`);
+      };
+      const ref = refs.get(node);
+      if (ref !== undefined) check(ref);
+      if (node.type !== undefined) {
+        const allowed = Array.isArray(node.type) ? node.type : [node.type];
+        if (!allowed.some((t) => matchesSingleType(v, t))) {
+          fail(`expected ${allowed.join(" or ")}, got ${jsonTypeOf(v)}`);
+          return;
+        }
+      }
+      if (Object.hasOwn(node, "const") && !deepEqual(v, node.const)) fail(`expected constant ${JSON.stringify(node.const)}`);
+      if (Array.isArray(node.enum) && !node.enum.some((item) => deepEqual(v, item))) {
+        fail(`value must be one of ${JSON.stringify(node.enum)}`);
+      }
+      if (typeof v === "string") {
+        if (node.minLength !== undefined || node.maxLength !== undefined) {
+          let length = 0;
+          for (const _point of v) length++;
+          if (typeof node.minLength === "number" && length < node.minLength) fail(`string length ${length} < minLength ${node.minLength}`);
+          if (typeof node.maxLength === "number" && length > node.maxLength) fail(`string length ${length} > maxLength ${node.maxLength}`);
+        }
+        if (patterns.get(node)?.test(v) === false) fail(`string does not match pattern /${node.pattern}/`);
+      }
+      if (typeof v === "number") {
+        if (!Number.isFinite(v)) fail("non-finite number");
+        else {
+          if (typeof node.minimum === "number" && v < node.minimum) fail(`${v} < minimum ${node.minimum}`);
+          if (typeof node.maximum === "number" && v > node.maximum) fail(`${v} > maximum ${node.maximum}`);
+          if (typeof node.exclusiveMinimum === "number" && v <= node.exclusiveMinimum) fail(`${v} <= exclusiveMinimum ${node.exclusiveMinimum}`);
+          if (typeof node.exclusiveMaximum === "number" && v >= node.exclusiveMaximum) fail(`${v} >= exclusiveMaximum ${node.exclusiveMaximum}`);
+          if (typeof node.multipleOf === "number" && !isMultipleOf(v, node.multipleOf)) fail(`expected a multiple of ${node.multipleOf}`);
+        }
+      }
+      if (Array.isArray(v)) {
+        if (typeof node.minItems === "number" && v.length < node.minItems) fail(`array length ${v.length} < minItems ${node.minItems}`);
+        if (typeof node.maxItems === "number" && v.length > node.maxItems) fail(`array length ${v.length} > maxItems ${node.maxItems}`);
+        const seen = node.uniqueItems ? new Set<string>() : null;
+        const prefix = Array.isArray(node.prefixItems) ? node.prefixItems : [];
+        let count = 0;
+        for (let i = 0; i < v.length && out.length < 32; i++) {
+          const child = i < prefix.length ? prefix[i] : node.items;
+          if (child !== undefined) visit(v[i], child, `${path}[${i}]`, out, depth + 1);
+          if (node.contains !== undefined && matches(node.contains, v[i])) count++;
+          if (seen) {
+            const key = canonicalKey(v[i]);
+            if (seen.has(key)) fail(`duplicate item at index ${i} (uniqueItems)`);
+            seen.add(key);
+          }
+        }
+        if (node.contains !== undefined && (count < (typeof node.minContains === "number" ? node.minContains : 1)
+            || (typeof node.maxContains === "number" && count > node.maxContains))) fail(`contains matched ${count} item(s)`);
+      }
+      if (isPlainObject(v)) {
+        const keys = Object.keys(v);
+        if (typeof node.minProperties === "number" && keys.length < node.minProperties) fail(`fewer than ${node.minProperties} properties`);
+        if (typeof node.maxProperties === "number" && keys.length > node.maxProperties) fail(`more than ${node.maxProperties} properties`);
+        if (Array.isArray(node.required)) {
+          for (const name of node.required) {
+            if (!Object.hasOwn(v, name) && out.length < 32) out.push(`${path}.${name}: missing required property`);
+          }
+        }
+        const props = isPlainObject(node.properties) ? node.properties : {};
+        for (const key of keys) {
+          if (out.length >= 32) break;
+          const at = `${path}.${key}`;
+          if (node.propertyNames !== undefined) visit(key, node.propertyNames as Schema, at, out, depth + 1);
+          const declared = Object.hasOwn(props, key);
+          const child = declared ? props[key] : node.additionalProperties;
+          if (!declared && child === false) out.push(`${at}: additional property is not allowed`);
+          else if (child !== undefined) visit(v[key], child as Schema, at, out, depth + 1);
+        }
+      }
+      if (Array.isArray(node.allOf)) node.allOf.forEach(check);
+      if (Array.isArray(node.anyOf) && !node.anyOf.some((branch) => matches(branch))) fail("value does not satisfy any branch in anyOf");
+      if (Array.isArray(node.oneOf)) {
+        const count = node.oneOf.filter((branch) => matches(branch)).length;
+        if (count !== 1) fail(`expected exactly one matching branch in oneOf (matched ${count})`);
+      }
+      if (node.not !== undefined && matches(node.not)) fail("matches a prohibited schema");
+      if (node.if !== undefined) {
+        const branch = matches(node.if) ? node.then : node.else;
+        if (branch !== undefined) check(branch);
+      }
+    }
+    visit(value, schema, rootPath, errors, 0);
+  } catch (err) {
+    errors.push(err instanceof Error ? err.message : "Could not validate schema.");
+  }
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
-
 /** Appends strict structured JSON output instructions to a user prompt. */
 export function buildStructuredOutputInstruction(schema: Record<string, unknown>): string {
   return [

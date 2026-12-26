@@ -55,7 +55,7 @@ function sourceToLines(source: unknown): string[] {
 export function parseNotebook(raw: string): NotebookDocument {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
   } catch (err) {
     throw new NotebookError(
       `Invalid notebook JSON: ${err instanceof Error ? err.message : String(err)}`,
@@ -70,11 +70,20 @@ export function parseNotebook(raw: string): NotebookDocument {
   }
   const cells: NotebookCell[] = [];
   for (const rawCell of doc.cells) {
-    if (typeof rawCell !== "object" || rawCell === null) continue;
+    if (typeof rawCell !== "object" || rawCell === null) {
+      throw new NotebookError(`Invalid cell ${cells.length + 1}.`);
+    }
     const cell = rawCell as Record<string, unknown>;
     const type = cell.cell_type;
-    if (type !== "code" && type !== "markdown" && type !== "raw") continue;
+    if (type !== "code" && type !== "markdown" && type !== "raw") {
+      throw new NotebookError(`Unsupported cell type at cell ${cells.length + 1}.`);
+    }
+    if (typeof cell.source !== "string" &&
+        !(Array.isArray(cell.source) && cell.source.every((line) => typeof line === "string"))) {
+      throw new NotebookError(`Invalid source at cell ${cells.length + 1}.`);
+    }
     cells.push({
+      ...cell,
       cell_type: type,
       id: typeof cell.id === "string" ? cell.id : undefined,
       metadata:
@@ -95,6 +104,7 @@ export function parseNotebook(raw: string): NotebookDocument {
     });
   }
   return {
+    ...doc,
     cells,
     metadata:
       typeof doc.metadata === "object" && doc.metadata !== null && !Array.isArray(doc.metadata)
@@ -106,35 +116,8 @@ export function parseNotebook(raw: string): NotebookDocument {
 }
 
 export function serializeNotebook(doc: NotebookDocument): string {
-  const cells = doc.cells.map((cell) => {
-    if (cell.cell_type === "code") {
-      return {
-        cell_type: "code",
-        ...(cell.id ? { id: cell.id } : {}),
-        metadata: cell.metadata,
-        execution_count: cell.execution_count ?? null,
-        outputs: cell.outputs ?? [],
-        source: cell.source,
-      };
-    }
-    return {
-      cell_type: cell.cell_type,
-      ...(cell.id ? { id: cell.id } : {}),
-      metadata: cell.metadata,
-      source: cell.source,
-      ...(cell.attachments ? { attachments: cell.attachments } : {}),
-    };
-  });
-  return JSON.stringify(
-    {
-      cells,
-      metadata: doc.metadata,
-      nbformat: doc.nbformat,
-      nbformat_minor: doc.nbformat_minor,
-    },
-    null,
-    1,
-  ) + "\n";
+  // Retain extension fields on the document and on each cell.
+  return JSON.stringify(doc, null, 1) + "\n";
 }
 
 export function cellSource(cell: NotebookCell): string {
@@ -185,8 +168,8 @@ export interface NotebookEditOptions {
   cellType?: NotebookCellType;
 }
 
-export function editNotebookCell(path: string, options: NotebookEditOptions): string {
-  const doc = readNotebook(path);
+export function editNotebookCell(target: string | NotebookDocument, options: NotebookEditOptions): string {
+  const doc = typeof target === "string" ? readNotebook(target) : target;
   const index = options.cell - 1;
   if (!Number.isInteger(options.cell) || index < 0 || index >= doc.cells.length) {
     throw new NotebookError(
@@ -194,7 +177,7 @@ export function editNotebookCell(path: string, options: NotebookEditOptions): st
     );
   }
   const cell = doc.cells[index]!;
-  if (options.source !== undefined) {
+  if (options.source !== undefined && options.source.replace(/\r\n/g, "\n") !== cellSource(cell)) {
     cell.source = sourceToLines(options.source);
     if (cell.cell_type === "code") {
       // Editing a code cell invalidates its previous execution output.
@@ -212,7 +195,7 @@ export function editNotebookCell(path: string, options: NotebookEditOptions): st
       cell.outputs = [];
     }
   }
-  writeNotebook(path, doc);
+  if (typeof target === "string") writeNotebook(target, doc);
   return `Updated cell ${options.cell} (${cell.cell_type}, ${cellSource(cell).split("\n").length} line(s)).`;
 }
 
@@ -223,8 +206,8 @@ export interface NotebookInsertOptions {
   cellType?: NotebookCellType;
 }
 
-export function insertNotebookCell(path: string, options: NotebookInsertOptions): string {
-  const doc = readNotebook(path);
+export function insertNotebookCell(target: string | NotebookDocument, options: NotebookInsertOptions): string {
+  const doc = typeof target === "string" ? readNotebook(target) : target;
   const position = options.index - 1;
   if (!Number.isInteger(options.index) || position < 0 || position > doc.cells.length) {
     throw new NotebookError(
@@ -240,12 +223,12 @@ export function insertNotebookCell(path: string, options: NotebookInsertOptions)
     ...(type === "code" ? { execution_count: null, outputs: [] } : {}),
   };
   doc.cells.splice(position, 0, cell);
-  writeNotebook(path, doc);
+  if (typeof target === "string") writeNotebook(target, doc);
   return `Inserted ${type} cell at position ${options.index} (notebook now has ${doc.cells.length} cells).`;
 }
 
-export function deleteNotebookCell(path: string, cellIndex: number): string {
-  const doc = readNotebook(path);
+export function deleteNotebookCell(target: string | NotebookDocument, cellIndex: number): string {
+  const doc = typeof target === "string" ? readNotebook(target) : target;
   const index = cellIndex - 1;
   if (!Number.isInteger(cellIndex) || index < 0 || index >= doc.cells.length) {
     throw new NotebookError(
@@ -253,7 +236,7 @@ export function deleteNotebookCell(path: string, cellIndex: number): string {
     );
   }
   const [removed] = doc.cells.splice(index, 1);
-  writeNotebook(path, doc);
+  if (typeof target === "string") writeNotebook(target, doc);
   return `Deleted cell ${cellIndex} (${removed?.cell_type ?? "unknown"}; notebook now has ${doc.cells.length} cells).`;
 }
 

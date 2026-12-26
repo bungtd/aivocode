@@ -11,7 +11,10 @@
  * shared workspace instead of breaking the turn.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { isUtf8 } from "node:buffer";
+import type { CheckpointManager } from "./checkpoint.js";
+import { captureFile, type FileSnapshot } from "./workspace-files.js";
 import { basename, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -60,22 +63,24 @@ export interface WorktreeOptions {
 function runGit(
   args: string[],
   cwd: string,
-  options: { input?: string; trim?: boolean } = {},
-): { ok: boolean; stdout: string; stderr: string } {
+  options: { input?: string | Buffer; trim?: boolean } = {},
+): { ok: boolean; stdout: string; stderr: string; bytes: Buffer } {
   const result = spawnSync("git", args, {
     cwd,
-    encoding: "utf8",
+    encoding: "buffer",
     windowsHide: true,
     timeout: 60_000,
     maxBuffer: 64 * 1024 * 1024,
     ...(options.input !== undefined ? { input: options.input } : {}),
   });
   const trim = options.trim ?? true;
-  const stdout = trim ? (result.stdout ?? "").trim() : (result.stdout ?? "");
+  const bytes = result.stdout ?? Buffer.alloc(0);
+  const stdout = bytes.toString("utf8");
   return {
     ok: result.status === 0,
-    stdout,
-    stderr: (result.stderr ?? "").trim(),
+    bytes,
+    stdout: trim ? stdout.trim() : stdout,
+    stderr: result.error?.message ?? result.stderr?.toString("utf8").trim() ?? "",
   };
 }
 
@@ -104,7 +109,7 @@ export function createWorktree(options: WorktreeOptions): WorktreeInfo | null {
   const repoRoot = findGitRoot(options.cwd);
   if (!repoRoot || !hasCommits(repoRoot)) return null;
 
-  const head = runGit(["rev-parse", "HEAD"], repoRoot);
+  const head = runGit(["rev-parse", "--verify", "--end-of-options", `${options.startPoint ?? "HEAD"}^{commit}`], repoRoot);
   if (!head.ok) return null;
 
   const root = options.root ?? join(tmpdir(), "aivokey-worktrees", sanitizeLabel(basename(repoRoot)));
@@ -112,7 +117,7 @@ export function createWorktree(options: WorktreeOptions): WorktreeInfo | null {
   const suffix = randomBytes(4).toString("hex");
   const branch = `aivo/${label}-${suffix}`;
   const worktreePath = join(root, `${label}-${suffix}`);
-  const startPoint = options.startPoint ?? "HEAD";
+  const startPoint = head.stdout;
 
   const created = runGit(
     ["worktree", "add", "-b", branch, worktreePath, startPoint],
@@ -151,7 +156,7 @@ export function worktreeChangeDetails(info: WorktreeInfo): WorktreeChange[] {
       if (code === "R" || code === "C") {
         const oldPath = tokens[++i] ?? "";
         const newPath = tokens[++i] ?? "";
-        if (oldPath && !seen.has(oldPath)) {
+        if (code === "R" && oldPath && !seen.has(oldPath)) {
           seen.add(oldPath);
           changes.push({ path: oldPath, status: "D " });
         }
@@ -185,7 +190,7 @@ export function worktreeChangeDetails(info: WorktreeInfo): WorktreeChange[] {
           seen.add(path);
           changes.push({ path, status: "A " });
         }
-        if (origPath && !seen.has(origPath)) {
+        if (status[0] === "R" && origPath && !seen.has(origPath)) {
           seen.add(origPath);
           changes.push({ path: origPath, status: "D " });
         }
@@ -203,88 +208,83 @@ export function worktreeChanges(info: WorktreeInfo): string[] {
   return [...new Set(worktreeChangeDetails(info).map((change) => change.path))];
 }
 
-/** Unified diff of everything the subagent changed (both uncommitted and committed since baseCommit). */
-export function worktreeDiff(info: WorktreeInfo): string {
-  runGit(["add", "-A"], info.path);
-  // Patches are whitespace-significant; trailing newlines must be preserved.
-  const staged = runGit(["diff", "--cached", "--binary", info.baseCommit], info.path, { trim: false });
-  return staged.stdout;
+/** Stage only in the disposable checkout. Never substitute an empty patch for a failed Git command. */
+function stagedPatch(info: WorktreeInfo): Buffer {
+  const add = runGit(["add", "-A"], info.path);
+  if (!add.ok) throw new Error(`Could not stage worktree: ${add.stderr}`);
+  const diff = runGit(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", info.baseCommit], info.path);
+  if (!diff.ok) throw new Error(`Could not read worktree patch: ${diff.stderr}`);
+  return diff.bytes;
 }
 
-/**
- * Copies changed/added files from the worktree into the primary workspace.
- *
- * Uses `git diff --binary` + `git apply --3way` so partial changes merge when
- * possible. Conflicts leave the primary workspace untouched for that file and
- * are reported back to the caller.
- */
-export function mergeWorktree(info: WorktreeInfo): WorktreeMergeResult {
-  const details = worktreeChangeDetails(info);
-  if (details.length === 0) {
-    return { merged: [], conflicts: [], added: [], summary: "No changes to merge." };
-  }
-  const changes = [...new Set(details.map((change) => change.path))];
+export function worktreeDiff(info: WorktreeInfo): string {
+  return stagedPatch(info).toString("utf8");
+}
 
-  const diff = worktreeDiff(info);
-  if (!diff) {
-    return { merged: [], conflicts: [], added: [], summary: "No textual changes to merge." };
-  }
-
-  const apply = runGit(["apply", "--3way", "--whitespace=nowarn"], info.repoRoot, {
-    input: diff,
-  });
-  if (!apply.ok) {
-    const previewLines = diff.split(/\r?\n/);
-    const cappedLines = previewLines.slice(0, 200).join("\n");
-    const diffPreview =
-      cappedLines.length > 16_384
-        ? cappedLines.slice(0, 16_384) + "\n… (diff truncated)"
-        : previewLines.length > 200
-          ? cappedLines + `\n… (+${previewLines.length - 200} more lines)`
-          : cappedLines;
+/** Apply an all-or-nothing patch to working files only. The primary Git index belongs to the user. */
+export function mergeWorktree(info: WorktreeInfo, checkpoints?: CheckpointManager): WorktreeMergeResult {
+  const changes: string[] = [];
+  const added: string[] = [];
+  const originals = new Map<string, FileSnapshot>();
+  let preview = "";
+  try {
+    const patch = stagedPatch(info);
+    if (!patch.length) return { merged: [], conflicts: [], added: [], summary: "No changes to merge." };
+    preview = patch.subarray(0, 16_384).toString("utf8").split(/\r?\n/).slice(0, 200).join("\n");
+    const names = runGit(["diff", "--cached", "--no-renames", "--name-status", "-z", info.baseCommit], info.path);
+    if (!names.ok || !isUtf8(names.bytes)) throw new Error(names.stderr || "Cannot read worktree filenames.");
+    const parts = names.stdout.split("\0");
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const path = parts[i + 1]!;
+      if (!path) throw new Error("Empty worktree path.");
+      changes.push(path);
+      if (parts[i] === "A") added.push(path);
+    }
+    if (!changes.length) throw new Error("No matching paths for this patch.");
+    // No --3way: it can stage changes and leave conflict markers in the user's files.
+    const args = ["apply", "--whitespace=nowarn"];
+    const check = runGit([...args, "--check"], info.repoRoot, { input: patch });
+    if (!check.ok) throw new Error(check.stderr || "Patch rejected.");
+    if (checkpoints) {
+      for (const path of changes) {
+        const abs = join(info.repoRoot, path);
+        // Both sides must be regular files or absent for reversible checkpoints.
+        captureFile(join(info.path, path));
+        originals.set(abs, captureFile(abs));
+      }
+    }
+    const applied = runGit(args, info.repoRoot, { input: patch });
+    if (!applied.ok) throw new Error(applied.stderr || "Patch rejected.");
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
     return {
-      merged: [],
-      conflicts: changes,
-      added: [],
-      summary: `Could not merge ${changes.length} file(s) automatically (preserved worktree at ${info.path} on branch ${info.branch}): ${apply.stderr || "patch rejected"}`,
-      worktreePath: info.path,
-      branch: info.branch,
-      diffPreview,
+      merged: [], conflicts: changes.length ? changes : ["(worktree)"], added: [],
+      summary: `Could not merge worktree. Preserved ${info.path} on branch ${info.branch}: ${reason}`,
+      worktreePath: info.path, branch: info.branch, diffPreview: preview,
     };
   }
-
-  const added = details
-    .filter((change) => change.status === "??" || change.status.startsWith("A"))
-    .map((change) => change.path);
-  const merged = changes.filter((path) => !added.includes(path));
+  checkpoints?.recordAppliedFiles(originals);
+  const created = new Set(added);
+  const merged = changes.filter((path) => !created.has(path));
   return {
-    merged,
-    conflicts: [],
-    added,
+    merged, conflicts: [], added,
     summary: `Merged ${merged.length} changed and ${added.length} new file(s) from ${info.branch}.`,
   };
 }
 
-/** Removes a worktree and its branch. Safe to call multiple times. */
+/** Only Git may remove a checkout. Never recursively erase a path after Git declined removal. */
 export function removeWorktree(info: WorktreeInfo, force = false): void {
-  runGit(["worktree", "remove", ...(force ? ["--force"] : []), info.path], info.repoRoot);
-  if (existsSync(info.path)) {
-    try {
-      rmSync(info.path, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup; `git worktree prune` handles the metadata later.
-    }
+  const removed = runGit(["worktree", "remove", ...(force ? ["--force"] : []), info.path], info.repoRoot);
+  if (removed.ok && info.branch.startsWith("aivo/")) {
+    runGit(["branch", "-D", info.branch], info.repoRoot);
   }
-  runGit(["branch", "-D", info.branch], info.repoRoot);
-  runGit(["worktree", "prune"], info.repoRoot);
 }
-
 export interface WorktreeRunContext {
   /** Path the subagent should use as its workspace. */
   cwd: string;
   info: WorktreeInfo | null;
   /** Merges changes back and cleans up the worktree (preserves worktree on conflict). */
-  finish: () => WorktreeMergeResult;
+  finish: (checkpoints?: CheckpointManager) => WorktreeMergeResult;
   /** Discards the worktree without merging (for failed or aborted runs). */
   abort: () => void;
 }
@@ -315,12 +315,12 @@ export function withWorktree(options: WorktreeOptions): WorktreeRunContext {
   return {
     cwd: effectiveCwd,
     info,
-    finish: () => {
+    finish: (checkpoints) => {
       if (finished) {
         return { merged: [], conflicts: [], added: [], summary: "Worktree already finished." };
       }
       finished = true;
-      const result = mergeWorktree(info);
+      const result = mergeWorktree(info, checkpoints);
       // Never delete a worktree when merge conflicts occur — preserve branch & files for recovery!
       if (result.conflicts.length === 0) {
         removeWorktree(info, true);
