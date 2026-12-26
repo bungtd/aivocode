@@ -392,6 +392,8 @@ export class BrowserSession {
       "--disable-gpu",
       "--no-first-run",
       "--no-default-browser-check",
+      // The disposable automation profile should never prompt for the user's macOS keychain.
+      ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
       "--disable-background-networking",
       "--disable-extensions",
       "--disable-sync",

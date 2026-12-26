@@ -5,9 +5,9 @@ export default defineConfig({
   test: {
     setupFiles: ["./test/setup.ts"],
     // Test files also spawn Git, browsers, shells, MCP servers and plugin workers.
-    // On Windows, saturating every core can starve those subprocesses at startup.
-    ...(process.platform === "win32"
-      ? { minWorkers: 1, maxWorkers: Math.min(3, Math.max(1, availableParallelism() - 1)) }
+    // Leave capacity for the subprocesses on Windows and macOS CI runners.
+    ...(process.platform === "win32" || process.platform === "darwin"
+      ? { minWorkers: 1, maxWorkers: Math.min(process.platform === "darwin" ? 2 : 3, Math.max(1, availableParallelism() - 1)) }
       : {}),
   },
 });

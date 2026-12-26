@@ -1,6 +1,6 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, extname, join, resolve } from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { LspServerConfig } from "./config.js";
 import { buildChildEnv, expandSafeEnvVars } from "./env-utils.js";
@@ -176,30 +176,16 @@ function defaultExtensions(name: string, command: string): string[] {
   return [];
 }
 
-function commandLooksAvailable(
-  command: string,
-  cwd?: string,
-  allowWorkspaceBinaries = false,
-): boolean {
-  const resolved = resolveExecutable(command, allowWorkspaceBinaries ? cwd : undefined);
-  if (!resolved) return false;
-  const probeEnv = buildChildEnv();
-  const isWinShim = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolved);
-  const result = isWinShim
-    ? spawnSync(`${quoteWindowsShellArg(resolved)} --version`, {
-        timeout: 5_000,
-        windowsHide: true,
-        stdio: "ignore",
-        shell: true,
-        env: probeEnv,
-      })
-    : spawnSync(resolved, ["--version"], {
-        timeout: 5_000,
-        windowsHide: true,
-        stdio: "ignore",
-        env: probeEnv,
-      });
-  return !result.error && result.status === 0;
+// Discovery must be side-effect free. In particular, version-manager shims
+// may download a toolchain or wait for stdin even when invoked with --version.
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return false;
+    if (process.platform !== "win32") accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const WINDOWS_EXTENSIONS = [".cmd", ".exe", ".bat", ""];
@@ -210,18 +196,21 @@ const POSIX_EXTENSIONS = [""];
  * optionally the workspace's `node_modules/.bin` (only when `cwd` is explicitly
  * provided for a trusted workspace). Returns undefined when nothing matches.
  */
-export function resolveExecutable(command: string, cwd?: string): string | undefined {
+export function resolveExecutable(command: string, cwd?: string, untrustedRoot?: string): string | undefined {
   if (command.includes("/") || command.includes("\\")) {
-    return existsSync(command) ? command : undefined;
+    return isExecutableFile(command) ? command : undefined;
   }
   const extensions = process.platform === "win32" ? WINDOWS_EXTENSIONS : POSIX_EXTENSIONS;
   const localBins = cwd ? [join(cwd, "node_modules", ".bin")] : [];
   const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":");
   for (const dir of [...localBins, ...pathDirs]) {
-    if (!dir) continue;
+    if (!isAbsolute(dir)) continue;
     for (const ext of extensions) {
       const candidate = join(dir, command + ext);
-      if (existsSync(candidate)) return candidate;
+      if (!isExecutableFile(candidate)) continue;
+      // Package managers may have injected the repository's .bin into PATH.
+      if (untrustedRoot && (isPathInside(untrustedRoot, dir) || isPathInside(untrustedRoot, candidate))) continue;
+      return candidate;
     }
   }
   return undefined;
@@ -852,10 +841,12 @@ export class LspManager {
       // `<cwd>/node_modules/.bin` only when the workspace is explicitly trusted).
       const allowWorkspace = this.opts.allowWorkspaceBinaries === true;
       for (const candidate of AUTO_SERVERS) {
-        if (!commandLooksAvailable(candidate.command, this.opts.cwd, allowWorkspace)) continue;
-        const resolved =
-          resolveExecutable(candidate.command, allowWorkspace ? this.opts.cwd : undefined) ??
-          candidate.command;
+        const resolved = resolveExecutable(
+          candidate.command,
+          allowWorkspace ? this.opts.cwd : undefined,
+          allowWorkspace ? undefined : this.opts.cwd,
+        );
+        if (!resolved) continue;
         entries.push({
           name: candidate.name,
           config: {

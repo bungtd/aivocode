@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -91,6 +91,30 @@ describe("LSP code intelligence", () => {
       else process.env.PATH = previousPath;
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       rmSync(binDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it("discovers executables without launching them and ignores untrusted PATH shims", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aivo-lsp-path-"));
+    const binDir = join(dir, "node_modules", ".bin");
+    const marker = join(dir, "started");
+    const previous = process.env.PATH;
+    try {
+      mkdirSync(binDir, { recursive: true });
+      const windows = process.platform === "win32";
+      writeFileSync(join(binDir, windows ? "gopls.cmd" : "gopls"),
+        windows ? `@echo off\r\necho started>"${marker}"\r\n` : `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
+      process.env.PATH = binDir;
+      for (const trusted of [false, true]) {
+        const manager = new LspManager({ cwd: dir, allowWorkspaceBinaries: trusted });
+        managers.push(manager);
+        expect(manager.getServerForFile(join(dir, "main.go"))).toBe(trusted ? "gopls" : undefined);
+      }
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.PATH;
+      else process.env.PATH = previous;
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 

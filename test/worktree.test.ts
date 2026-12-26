@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { CheckpointManager } from "../src/checkpoint.js";
@@ -94,9 +94,10 @@ describe("Git worktree isolation", () => {
     writeFileSync(join(a.cwd, "new.bin"), Buffer.from([0, 255, 42, 1]));
     expect(a.finish(cp).conflicts).toEqual([]);
     expect(git(repo, ["write-tree"])).toBe(index);
-    expect(cp.listModifiedFiles().map((f) => f.replace(/\\/g, "/")).sort()).toEqual(
-      [target, join(repo, "new.bin")].map((f) => f.replace(/\\/g, "/")).sort(),
-    );
+    // Git expands Windows 8.3 names and resolves symlinked temp directories.
+    // Compare both sets by their existing filesystem paths, including the full parent path.
+    const canonical = (paths: string[]) => paths.map((path) => realpathSync.native(path)).sort();
+    expect(canonical(cp.listModifiedFiles())).toEqual(canonical([target, join(repo, "new.bin")]));
     cp.undoLastTurn();
     expect(readFileSync(target)).toEqual(original);
     expect(existsSync(join(repo, "new.bin"))).toBe(false);
